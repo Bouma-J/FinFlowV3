@@ -194,7 +194,7 @@ export function FinancialStatementsEditor({
                 </span>
               </label>
             </div>
-            {span != null && <p className="muted small">Durée : {span} mois.</p>}
+            {span != null && <p className="muted small">Durée de {span.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} mois.</p>}
             <label className="field">
               <span>Commentaire de l'exercice</span>
               <textarea rows={2} value={row.comment} onChange={(event) => update(index, { comment: event.target.value })} />
@@ -314,7 +314,9 @@ export function StatementComparisonTable({ statements, currency }: { statements:
     <div className="statement-compare">
       {pairs.map((pair) => (
         <table key={`${pair.currentLabel}-${pair.previousLabel}`}>
-          <caption>Comparaison {pair.currentLabel} / {pair.previousLabel}</caption>
+          <caption>Comparaison {pair.currentLabel} / {pair.previousLabel}
+            {!pair.comparable && <span className="muted small"> · Périodes non comparables pour le chiffre d’affaires et le résultat. Seuls les soldes de clôture sont comparés.</span>}
+          </caption>
           <thead>
             <tr>
               <th>Poste</th>

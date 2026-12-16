@@ -260,7 +260,9 @@ def test_identical_statements_have_identical_results_and_cash_bridge(basis):
     analysis, metrics = calculate("CORPORATE", turnover=D("1000000"), cogs=D("400000"),
                                   new_installment=D("10000"), analysis_details=details)
     assert analysis.net_result == D("520000")
-    assert metrics["statement_result_gap"] == metrics["result_growth"] == 0
+    assert metrics["statement_result_gap"] == 0
+    assert metrics["result_growth"] is None
+    assert metrics["statement_period"]["comparable"] is False
     assert metrics["cash_before_debt"] == D("519850")
     assert metrics["repayment_capacity"] == D("519850")
     assert "bfr_change" not in details
@@ -319,10 +321,28 @@ def test_terminal_capital_requires_monthly_capacity_and_funds_at_maturity(mechan
         metrics = compute_metrics(analysis, AnalysisThreshold(), configuration={"legacy": True})
         assert metrics["total_cash_effort"] == D("100000")
         assert metrics["peak_cash_payment"] == D("1200000")
+        assert metrics["maturity_cash_payment"] == D("1200000")
+        assert metrics["peak_cash_payment_date"] == metrics["maturity_payment_date"] == "2026-12-01"
+        assert metrics["average_monthly_cash_payment"] == D("100000")
         assert metrics["forecast_calendar_funded"] is metrics["flags"]["capacity_ok"] is True
         rows[-1]["inflows"] = "119999"
         metrics = compute_metrics(analysis, AnalysisThreshold(), configuration={"legacy": True})
         assert metrics["forecast_calendar_funded"] is metrics["flags"]["capacity_ok"] is False
+
+
+def test_peak_date_and_final_payment_use_the_dated_schedule_including_savings():
+    analysis, _ = calculate(salary_income=D("250000"), new_installment=D("30000"))
+    analysis._financial_schedule = [
+        {"principal": D("30000"), "interest": D("1000"), "savings": D("5000"), "due_date": date(2026, 4, 1)},
+        {"total": D("36000"), "due_date": date(2026, 5, 1)},
+        {"total": D("28000"), "due_date": date(2026, 6, 1)},
+    ]
+    with patch("apps.credits.analytics.guarantee_coverage", return_value=None):
+        metrics = compute_metrics(analysis, AnalysisThreshold(), configuration={"legacy": True})
+    assert metrics["peak_cash_payment"] == D("36000")
+    assert metrics["peak_cash_payment_date"] == "2026-04-01"
+    assert metrics["maturity_cash_payment"] == D("28000")
+    assert metrics["maturity_payment_date"] == "2026-06-01"
 
 
 @pytest.mark.parametrize("details", [

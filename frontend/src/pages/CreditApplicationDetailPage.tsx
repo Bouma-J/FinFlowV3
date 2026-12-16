@@ -13,7 +13,6 @@ import {
   ChevronDown,
   ClipboardCheck,
   ClipboardList,
-  Factory,
   Download,
   FilePenLine,
   FileSignature,
@@ -23,7 +22,6 @@ import {
   HandCoins,
   History,
   Landmark,
-  Leaf,
   LineChart,
   MapPin,
   NotebookPen,
@@ -32,7 +30,6 @@ import {
   RefreshCw,
   Scale,
   Send,
-  ShieldAlert,
   ShieldCheck,
   Store,
   Trash2,
@@ -48,12 +45,14 @@ import {
   useContext,
   useEffect,
   useState,
+  type ComponentProps,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "@/api/client";
+import { FinancialAnalysisSummary, FinancialStressComparison } from "@/components/FinancialAnalysisDecision";
 import { FinancialAnalysisReadout } from "@/components/FinancialAnalysisReadout";
 import { pathLabel, resolveAnalysisPath, resolveStatementBasis, sectionAllowed } from "@/components/analysisPath";
 import {
@@ -553,11 +552,6 @@ function scrollToSection(id: string) {
     ?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-function pct(value: string | number | null): string {
-  if (value === null || value === undefined || value === "") return "—";
-  return `${Number(value).toFixed(2)} %`;
-}
-
 function mNum(
   metrics: FinancialAnalysis["metrics"] | undefined,
   key: string,
@@ -566,17 +560,18 @@ function mNum(
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+const ratioFormat = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 2 });
 function fPct(v: number | null): string {
-  return v === null ? "—" : `${v.toFixed(2)} %`;
+  return v === null ? "—" : `${ratioFormat.format(v)} %`;
 }
 function fX(v: number | null): string {
-  return v === null ? "—" : `${v.toFixed(2)}×`;
+  return v === null ? "—" : `${ratioFormat.format(v)} ×`;
 }
 function fDays(v: number | null): string {
   return v === null ? "—" : `${Math.round(v)} j`;
 }
 function fRatio(v: number | null): string {
-  return v === null ? "—" : v.toFixed(2);
+  return v === null ? "—" : ratioFormat.format(v);
 }
 
 function boolTone(
@@ -868,24 +863,29 @@ export function AnalysisDetail({
   });
   const flags = analysis.flags;
   const m = analysis.metrics;
+  const statementPeriod = m.statement_period as { start?: string; end?: string } | undefined;
+  const periodLabel = path === "STATEMENTS" && statementPeriod?.start && statementPeriod.end
+    ? `arrêté du ${formatDate(statementPeriod.start)} au ${formatDate(statementPeriod.end)}`
+    : `période déclarée · ${FINANCE_LABELS.reference_period[analysis.reference_period] || analysis.reference_period}`;
   const rl = (v: string) =>
     v ? (FINANCE_LABELS.risk_level[v] ?? v) : undefined;
   const ql = (v: string) =>
     v ? (FINANCE_LABELS.quality_level[v] ?? v) : undefined;
-  const hasSector =
-    !!analysis.sector ||
-    !!analysis.sector_risk_level ||
-    !!analysis.sector_comment ||
-    !!analysis.market_dynamic ||
-    !!analysis.value_chain_position;
-  const hasES =
-    !!analysis.es_category ||
-    !!analysis.es_risk_level ||
-    !!analysis.es_comment ||
-    !!analysis.es_mitigation_plan ||
-    analysis.env_permit_required ||
-    analysis.eia_required ||
-    !!analysis.jobs_created;
+  const hasSector = [
+    analysis.sector, analysis.sub_sector, analysis.sector_risk_level, analysis.sector_comment,
+    analysis.market_dynamic, analysis.value_chain_position, analysis.sector_outlook,
+    analysis.seasonality_level, analysis.competition_intensity, analysis.supplier_dependency,
+    analysis.client_concentration, analysis.input_price_sensitivity, analysis.fx_exposure,
+    analysis.regulatory_sensitivity, analysis.climate_sensitivity,
+  ].some(Boolean);
+  const hasES = [
+    analysis.es_category, analysis.es_risk_level, analysis.es_comment, analysis.es_mitigation_plan,
+    analysis.env_permit_required, analysis.eia_required, analysis.es_action_required, analysis.es_insurance,
+    analysis.waste_management, analysis.resource_use, analysis.chemicals_pesticides, analysis.nuisances_emissions,
+    analysis.working_conditions, analysis.occupational_safety, analysis.child_forced_labor_risk,
+    analysis.community_impact, analysis.land_resettlement_risk, analysis.exclusion_list_ok,
+    analysis.es_regulatory_compliance, analysis.jobs_created != null, analysis.jobs_maintained != null,
+  ].some(Boolean);
 
   return (
     <div className="analysis-item">
@@ -949,296 +949,290 @@ export function AnalysisDetail({
 
       <p className="muted small" style={{ marginTop: 0 }}>
         {pathLabel(path)}{" "}
-        · période{" "}
-        {FINANCE_LABELS.reference_period[analysis.reference_period] ||
-          analysis.reference_period}
+        · {periodLabel}
         {analysis.analysis_date
           ? ` · analyse du ${formatDate(analysis.analysis_date)}`
           : ""}
         {` · enregistrée le ${formatDate(analysis.created_at)}`}
       </p>
 
-      <div className="metric-grid">
-        <Metric label="Montant de référence de l’analyse" value={formatMoney(analysis.calculation_context?.amount ?? null, cur)} />
-        <Metric label="Capacité mensuelle retenue" value={formatMoney(analysis.repayment_capacity, cur)} />
-        <Metric label="Échéance maximale avec épargne" value={formatMoney(mNum(m, "peak_cash_payment"), cur)} />
-        <Metric label="Marge après dette et épargne" value={formatMoney(mNum(m, "safety_margin"), cur)} tone={boolTone(flags?.capacity_ok)} />
-      </div>
-      {(analysis.strengths ||
-        analysis.weaknesses ||
-        analysis.recommended_conditions ||
-        (typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan)) && (
-        <SubSection icon={NotebookPen} title="Synthèse structurée">
-          {analysis.strengths && (
-            <div className="synthesis-block synthesis-ok">
-              <strong>Points forts</strong>
-              <p className="prose">{analysis.strengths}</p>
-            </div>
-          )}
-          {analysis.weaknesses && (
-            <div className="synthesis-block synthesis-warn">
-              <strong>Points de vigilance</strong>
-              <p className="prose">{analysis.weaknesses}</p>
-            </div>
-          )}
-          {analysis.recommended_conditions && (
-            <div className="synthesis-block">
-              <strong>Conditions / recommandations</strong>
-              <p className="prose">{analysis.recommended_conditions}</p>
-            </div>
-          )}
-          {typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan && (
-            <div className="analysis-note">
-              <p className="subsection-label">Plan de suivi</p>
-              <p className="prose">{analysis.analysis_details.monitoring_plan}</p>
-            </div>
-          )}
-        </SubSection>
-      )}
+      <FinancialAnalysisSummary analysis={analysis} currency={cur} />
+      <section className="analysis-chapter" aria-label="Calcul de la capacité">
+        <h3 className="analysis-chapter-title">Calcul de la capacité de remboursement</h3>
+        <FinancialAnalysisReadout analysis={analysis} currency={cur} part="capacity" paymentCycle={paymentCycle} />
+      </section>
+      <FinancialStressComparison analysis={analysis} currency={cur} />
 
-      {analysis.comment && (
-        <SubSection icon={NotebookPen} title="Avis de l'analyste">
-          <p className="prose">{analysis.comment}</p>
-        </SubSection>
-      )}
-
-      <FinancialAnalysisReadout analysis={analysis} currency={cur} part="topics" paymentCycle={paymentCycle} />
-
-      {hasSector && sectionAllowed("fa-sector", path, analysis.protected_analysis_sections) && (
-        <SubSection icon={Factory} title="Analyse sectorielle">
-          <dl className="def-list two">
-            {analysis.sector && (
-              <Row
-                term="Secteur"
-                value={FINANCE_LABELS.sector[analysis.sector] ?? analysis.sector}
-              />
+      <section className="analysis-chapter" aria-label="Détails et justificatifs">
+        <h3 className="analysis-chapter-title">Détails et justificatifs</h3>
+        {(analysis.strengths ||
+          analysis.weaknesses ||
+          (typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan)) && (
+          <details className="financial-disclosure">
+            <summary>Synthèse structurée</summary>
+            {analysis.strengths && (
+              <div className="synthesis-block synthesis-ok">
+                <strong>Points forts</strong>
+                <p className="prose">{analysis.strengths}</p>
+              </div>
             )}
-            <Row term="Sous-secteur / filière" value={analysis.sub_sector || undefined} />
-            {analysis.value_chain_position && (
-              <Row
-                term="Chaîne de valeur"
-                value={
-                  FINANCE_LABELS.value_chain_position[
-                    analysis.value_chain_position
-                  ] ?? analysis.value_chain_position
-                }
-              />
+            {analysis.weaknesses && (
+              <div className="synthesis-block synthesis-warn">
+                <strong>Points de vigilance</strong>
+                <p className="prose">{analysis.weaknesses}</p>
+              </div>
             )}
-            {analysis.market_dynamic && (
-              <Row
-                term="Dynamique du marché"
-                value={
-                  FINANCE_LABELS.market_dynamic[analysis.market_dynamic] ??
-                  analysis.market_dynamic
-                }
-              />
+            {typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan && (
+              <div className="analysis-note">
+                <p className="subsection-label">Plan de suivi</p>
+                <p className="prose">{analysis.analysis_details.monitoring_plan}</p>
+              </div>
             )}
-            <Row term="Saisonnalité" value={rl(analysis.seasonality_level)} />
-            <Row term="Concurrence" value={rl(analysis.competition_intensity)} />
-            <Row term="Dépendance fournisseurs" value={rl(analysis.supplier_dependency)} />
-            <Row term="Concentration clientèle" value={rl(analysis.client_concentration)} />
-            <Row term="Sensibilité prix intrants" value={rl(analysis.input_price_sensitivity)} />
-            <Row term="Exposition devises / imports" value={rl(analysis.fx_exposure)} />
-            <Row term="Sensibilité réglementaire" value={rl(analysis.regulatory_sensitivity)} />
-            <Row term="Sensibilité climatique" value={rl(analysis.climate_sensitivity)} />
-            <Row term="Risque sectoriel global" value={rl(analysis.sector_risk_level)} />
-          </dl>
-          {analysis.sector_outlook && (
-            <p className="prose">
-              <strong>Perspectives : </strong>
-              {analysis.sector_outlook}
-            </p>
-          )}
-          {analysis.sector_comment && (
-            <p className="prose">{analysis.sector_comment}</p>
-          )}
-        </SubSection>
-      )}
-
-      {hasES && sectionAllowed("fa-es", path, analysis.protected_analysis_sections) && (
-        <SubSection
-          icon={Leaf}
-          title="Analyse environnementale & sociale (E&S)"
-        >
-          <dl className="def-list two">
-            {analysis.es_category && (
-              <Row
-                term="Catégorie E&S"
-                value={
-                  FINANCE_LABELS.es_category[analysis.es_category] ??
-                  analysis.es_category
-                }
-              />
-            )}
-            <Row
-              term="Liste d'exclusion"
-              value={analysis.exclusion_list_ok ? "Conforme" : "Non conforme"}
-            />
-            <Row
-              term="Conformité réglementaire E&S"
-              value={analysis.es_regulatory_compliance ? "Oui" : "Non"}
-            />
-            <Row
-              term="Autorisation environnementale"
-              value={
-                analysis.env_permit_required
-                  ? analysis.env_permit_obtained
-                    ? `Obtenue${analysis.permit_reference ? ` (${analysis.permit_reference})` : ""}`
-                    : "Requise — non obtenue"
-                  : "Non requise"
-              }
-            />
-            <Row
-              term="Étude d'impact (EIE)"
-              value={
-                analysis.eia_required
-                  ? analysis.eia_done
-                    ? "Réalisée"
-                    : "Requise — non réalisée"
-                  : "Non requise"
-              }
-            />
-            <Row term="Gestion des déchets" value={ql(analysis.waste_management)} />
-            <Row term="Usage eau / énergie" value={ql(analysis.resource_use)} />
-            <Row term="Produits chimiques / pesticides" value={ql(analysis.chemicals_pesticides)} />
-            <Row term="Nuisances / pollution" value={ql(analysis.nuisances_emissions)} />
-            <Row term="Conditions de travail" value={ql(analysis.working_conditions)} />
-            <Row term="Sécurité & santé au travail" value={ql(analysis.occupational_safety)} />
-            <Row term="Risque travail enfants / forcé" value={rl(analysis.child_forced_labor_risk)} />
-            <Row term="Impact communautés" value={ql(analysis.community_impact)} />
-            <Row term="Enjeux fonciers / réinstallation" value={rl(analysis.land_resettlement_risk)} />
-            <Row
-              term="Emplois créés"
-              value={
-                analysis.jobs_created !== null
-                  ? `${analysis.jobs_created}${
-                      analysis.jobs_women !== null || analysis.jobs_youth !== null
-                        ? ` (dont ${analysis.jobs_women ?? 0} F / ${analysis.jobs_youth ?? 0} jeunes)`
-                        : ""
-                    }`
-                  : undefined
-              }
-            />
-            <Row
-              term="Emplois maintenus"
-              value={
-                analysis.jobs_maintained !== null
-                  ? String(analysis.jobs_maintained)
-                  : undefined
-              }
-            />
-            <Row
-              term="Plan d'action E&S exigé"
-              value={analysis.es_action_required ? "Oui" : "Non"}
-            />
-            <Row
-              term="Assurances E&S"
-              value={analysis.es_insurance ? "Oui" : "Non"}
-            />
-            <Row term="Risque E&S global" value={rl(analysis.es_risk_level)} />
-          </dl>
-          {analysis.es_mitigation_plan && (
-            <p className="prose">
-              <strong>Plan d'atténuation (PGES) : </strong>
-              {analysis.es_mitigation_plan}
-            </p>
-          )}
-          {analysis.es_comment && (
-            <p className="prose">{analysis.es_comment}</p>
-          )}
-        </SubSection>
-      )}
-
-      {analysis.documents.length > 0 && (
-        <SubSection icon={Paperclip} title="Pièces justificatives">
-          <div className="doc-row">
-            {analysis.documents.map((d) => (
-              <DocLink key={d.id} label={d.label || "Document"} url={d.file} />
-            ))}
-          </div>
-        </SubSection>
-      )}
-
-      <section className="analysis-chapter">
-        <h3 className="analysis-chapter-title">Indicateurs et ratios</h3>
-        <FinancialAnalysisReadout analysis={analysis} currency={cur} part="indicators" paymentCycle={paymentCycle} />
-        {analysis.score_breakdown && analysis.score_breakdown.total !== null && analysis.score_breakdown.total !== undefined && (
-          <ScorePanel breakdown={analysis.score_breakdown} />
+          </details>
         )}
-        {analysis.score_breakdown?.total === null && !!analysis.score_breakdown.missing_metrics?.length && (
-          <p className="form-error">Score non calculable : {analysis.score_breakdown.missing_metrics.join(", ")}. Complétez les indicateurs exigés par la grille.</p>
+
+        {analysis.comment && (
+          <details className="financial-disclosure">
+            <summary>Avis de l'analyste</summary>
+            <p className="prose">{analysis.comment}</p>
+          </details>
         )}
-        <div className="analysis-block">
-          <h4 className="subsection-title">Ratios approfondis</h4>
-          <div className="metric-grid">
-            {isCorp ? (
-              <>
-                <Metric label="DSCR global" value={fX(mNum(m, "global_dscr"))} tone={boolTone(flags?.dscr_ok)} />
-                <Metric label="Couverture charges fin." value={fX(mNum(m, "interest_coverage"))} tone={boolTone(flags?.interest_coverage_ok)} />
-                <Metric label="Autonomie financière" value={fPct(mNum(m, "financial_autonomy"))} tone={boolTone(flags?.autonomy_ok)} />
-                <Metric label="Gearing (dettes fin./CP)" value={fRatio(mNum(m, "gearing"))} tone={boolTone(flags?.gearing_ok)} />
-                <Metric label="Liquidité générale" value={fRatio(mNum(m, "current_ratio"))} tone={boolTone(flags?.current_ratio_ok)} />
-                <Metric label="Liquidité réduite" value={fRatio(mNum(m, "quick_ratio"))} />
-                <Metric label="Fonds de roulement (FR)" value={formatMoney(mNum(m, "working_capital"), cur)} />
-                <Metric label="Trésorerie nette (TN)" value={formatMoney(mNum(m, "treasury_net"), cur)} />
-                <Metric label="BFR (jours de CA)" value={fDays(mNum(m, "bfr_days"))} />
-                <Metric label="Délai clients (DSO)" value={fDays(mNum(m, "dso_days"))} />
-                <Metric label="Délai fournisseurs (DPO)" value={fDays(mNum(m, "dpo_days"))} />
-                <Metric label="Rotation stocks (DIO)" value={fDays(mNum(m, "dio_days"))} />
-                <Metric label="Rentabilité financière (ROE)" value={fPct(mNum(m, "roe"))} />
-                <Metric label="Rentabilité économique (ROA)" value={fPct(mNum(m, "roa"))} />
-                <Metric label="Seuil rentabilité (ventilation validée)" value={formatMoney(mNum(m, "break_even_turnover"), cur)} />
-                <Metric label="Croissance du CA" value={fPct(mNum(m, "turnover_growth"))} />
-                <Metric label="Croissance du résultat" value={fPct(mNum(m, "result_growth"))} />
-              </>
-            ) : isGroupement ? (
-              <>
-                <Metric label="Taux d'endettement global" value={fPct(mNum(m, "debt_ratio"))} tone={boolTone(flags?.debt_ratio_ok)} />
-                <Metric label="Revenus collectifs historiques" value={formatMoney(mNum(m, "collective_income"), cur)} />
-                <Metric label="Charges collectives" value={formatMoney(mNum(m, "collective_charges"), cur)} />
-                <Metric label="Capacité nette retenue" value={formatMoney(mNum(m, "repayment_capacity"), cur)} tone={boolTone(flags?.capacity_ok)} />
-                <Metric label="Participation des cotisants" value={fPct(mNum(m, "contribution_concentration"))} />
-                <Metric label="Part du principal cotisant" value={fPct(mNum(m, "largest_contributor_share"))} />
-              </>
-            ) : (
-              <>
-                <Metric label="Taux d'endettement global" value={fPct(mNum(m, "debt_ratio"))} tone={boolTone(flags?.debt_ratio_ok)} />
-                <Metric label="Reste à vivre / personne" value={formatMoney(mNum(m, "disposable_per_capita"), cur)} tone={boolTone(flags?.living_wage_ok)} />
-                {Number(analysis.net_salary) > 0 && (
-                  <Metric label="Quotité cessible disponible" value={formatMoney(mNum(m, "transferable_quota_available"), cur)} tone={boolTone(flags?.quota_ok)} />
-                )}
-                {mNum(m, "turnover_growth") != null && (
-                  <Metric label="Croissance du CA d'activité" value={fPct(mNum(m, "turnover_growth"))} />
-                )}
-                {mNum(m, "result_growth") != null && (
-                  <Metric label="Croissance du résultat d'activité" value={fPct(mNum(m, "result_growth"))} />
-                )}
-              </>
+
+        <FinancialAnalysisReadout analysis={analysis} currency={cur} part="topics" paymentCycle={paymentCycle} />
+
+        {hasSector && sectionAllowed("fa-sector", path, analysis.protected_analysis_sections) && (
+          <details className="financial-disclosure">
+            <summary>Analyse sectorielle</summary>
+            <dl className="def-list two">
+              {analysis.sector && (
+                <Row
+                  term="Secteur"
+                  value={FINANCE_LABELS.sector[analysis.sector] ?? analysis.sector}
+                />
+              )}
+              <Row term="Sous-secteur / filière" value={analysis.sub_sector || undefined} />
+              {analysis.value_chain_position && (
+                <Row
+                  term="Chaîne de valeur"
+                  value={
+                    FINANCE_LABELS.value_chain_position[
+                      analysis.value_chain_position
+                    ] ?? analysis.value_chain_position
+                  }
+                />
+              )}
+              {analysis.market_dynamic && (
+                <Row
+                  term="Dynamique du marché"
+                  value={
+                    FINANCE_LABELS.market_dynamic[analysis.market_dynamic] ??
+                    analysis.market_dynamic
+                  }
+                />
+              )}
+              <Row term="Saisonnalité" value={rl(analysis.seasonality_level)} />
+              <Row term="Concurrence" value={rl(analysis.competition_intensity)} />
+              <Row term="Dépendance fournisseurs" value={rl(analysis.supplier_dependency)} />
+              <Row term="Concentration clientèle" value={rl(analysis.client_concentration)} />
+              <Row term="Sensibilité prix intrants" value={rl(analysis.input_price_sensitivity)} />
+              <Row term="Exposition devises / imports" value={rl(analysis.fx_exposure)} />
+              <Row term="Sensibilité réglementaire" value={rl(analysis.regulatory_sensitivity)} />
+              <Row term="Sensibilité climatique" value={rl(analysis.climate_sensitivity)} />
+              <Row term="Risque sectoriel global" value={rl(analysis.sector_risk_level)} />
+            </dl>
+            {analysis.sector_outlook && (
+              <p className="prose">
+                <strong>Perspectives : </strong>
+                {analysis.sector_outlook}
+              </p>
             )}
-            <Metric label="Couverture par garanties" value={fPct(mNum(m, "guarantee_coverage"))} tone={boolTone(flags?.guarantee_ok)} />
-          </div>
-        </div>
-        <SubSection icon={ShieldAlert} title="Stress test et sensibilité">
-          <div className="metric-grid">
-            {isCorp ? (
-              <Metric label="DSCR sous stress" value={analysis.dscr_stress ?? "—"} tone={boolTone(flags?.dscr_stress_ok)} />
-            ) : (
-              <Metric label="Taux d'endettement sous stress" value={pct(analysis.debt_ratio_stress)} tone={boolTone(flags?.debt_ratio_stress_ok)} />
+            {analysis.sector_comment && (
+              <p className="prose">{analysis.sector_comment}</p>
             )}
-          </div>
-          <p className="muted small" style={{ marginTop: 8 }}>
-            Scénario : baisse de {analysis.thresholds?.stress_pct ?? 20} % des {isCorp ? "ventes" : isGroupement ? "recettes collectives" : "revenus / ventes d'activité"}, charges maintenues{Number(analysis.analysis_details?.purchase_stress_pct) > 0 ? `, achats +${analysis.analysis_details?.purchase_stress_pct} %` : ""}.
-          </p>
-          {typeof analysis.analysis_details?.stress_assumptions === "string" && analysis.analysis_details.stress_assumptions && (
-            <div className="analysis-note">
-              <p className="subsection-label">Hypothèses défavorables</p>
-              <p className="prose">{analysis.analysis_details.stress_assumptions}</p>
+          </details>
+        )}
+
+        {hasES && sectionAllowed("fa-es", path, analysis.protected_analysis_sections) && (
+          <details className="financial-disclosure">
+            <summary>Analyse environnementale & sociale (E&S)</summary>
+            <dl className="def-list two">
+              {analysis.es_category && (
+                <Row
+                  term="Catégorie E&S"
+                  value={
+                    FINANCE_LABELS.es_category[analysis.es_category] ??
+                    analysis.es_category
+                  }
+                />
+              )}
+              <Row
+                term="Liste d'exclusion"
+                value={analysis.exclusion_list_ok ? "Conforme" : "Non conforme"}
+              />
+              <Row
+                term="Conformité réglementaire E&S"
+                value={analysis.es_regulatory_compliance ? "Oui" : "Non"}
+              />
+              <Row
+                term="Autorisation environnementale"
+                value={
+                  analysis.env_permit_required
+                    ? analysis.env_permit_obtained
+                      ? `Obtenue${analysis.permit_reference ? ` (${analysis.permit_reference})` : ""}`
+                      : "Requise — non obtenue"
+                    : "Non requise"
+                }
+              />
+              <Row
+                term="Étude d'impact (EIE)"
+                value={
+                  analysis.eia_required
+                    ? analysis.eia_done
+                      ? "Réalisée"
+                      : "Requise — non réalisée"
+                    : "Non requise"
+                }
+              />
+              <Row term="Gestion des déchets" value={ql(analysis.waste_management)} />
+              <Row term="Usage eau / énergie" value={ql(analysis.resource_use)} />
+              <Row term="Produits chimiques / pesticides" value={ql(analysis.chemicals_pesticides)} />
+              <Row term="Nuisances / pollution" value={ql(analysis.nuisances_emissions)} />
+              <Row term="Conditions de travail" value={ql(analysis.working_conditions)} />
+              <Row term="Sécurité & santé au travail" value={ql(analysis.occupational_safety)} />
+              <Row term="Risque travail enfants / forcé" value={rl(analysis.child_forced_labor_risk)} />
+              <Row term="Impact communautés" value={ql(analysis.community_impact)} />
+              <Row term="Enjeux fonciers / réinstallation" value={rl(analysis.land_resettlement_risk)} />
+              <Row
+                term="Emplois créés"
+                value={
+                  analysis.jobs_created !== null
+                    ? `${analysis.jobs_created}${
+                        analysis.jobs_women !== null || analysis.jobs_youth !== null
+                          ? ` (dont ${analysis.jobs_women ?? 0} F / ${analysis.jobs_youth ?? 0} jeunes)`
+                          : ""
+                      }`
+                    : undefined
+                }
+              />
+              <Row
+                term="Emplois maintenus"
+                value={
+                  analysis.jobs_maintained !== null
+                    ? String(analysis.jobs_maintained)
+                    : undefined
+                }
+              />
+              <Row
+                term="Plan d'action E&S exigé"
+                value={analysis.es_action_required ? "Oui" : "Non"}
+              />
+              <Row
+                term="Assurances E&S"
+                value={analysis.es_insurance ? "Oui" : "Non"}
+              />
+              <Row term="Risque E&S global" value={rl(analysis.es_risk_level)} />
+            </dl>
+            {analysis.es_mitigation_plan && (
+              <p className="prose">
+                <strong>Plan d'atténuation (PGES) : </strong>
+                {analysis.es_mitigation_plan}
+              </p>
+            )}
+            {analysis.es_comment && (
+              <p className="prose">{analysis.es_comment}</p>
+            )}
+          </details>
+        )}
+
+        {analysis.documents.length > 0 && (
+          <details className="financial-disclosure">
+            <summary>Pièces justificatives</summary>
+            <div className="doc-row">
+              {analysis.documents.map((d) => (
+                <DocLink key={d.id} label={d.label || "Document"} url={d.file} />
+              ))}
             </div>
+          </details>
+        )}
+
+        <details className="financial-disclosure">
+          <summary>Ratios approfondis et score</summary>
+          {analysis.score_breakdown && analysis.score_breakdown.total !== null && analysis.score_breakdown.total !== undefined && (
+            <ScorePanel breakdown={analysis.score_breakdown} />
           )}
-        </SubSection>
+          {analysis.score_breakdown?.total === null && !!analysis.score_breakdown.missing_metrics?.length && (
+            <p className="form-error">Score non calculable : {analysis.score_breakdown.missing_metrics.join(", ")}. Complétez les indicateurs exigés par la grille.</p>
+          )}
+          <div className="analysis-block">
+            <div className="metric-grid">
+              {isCorp ? (
+                <>
+                  <Metric label="DSCR global" value={fX(mNum(m, "global_dscr"))} tone={boolTone(flags?.dscr_ok)} />
+                  <Metric label="Couverture charges fin." value={fX(mNum(m, "interest_coverage"))} tone={boolTone(flags?.interest_coverage_ok)} />
+                  <Metric label="Autonomie financière" value={fPct(mNum(m, "financial_autonomy"))} tone={boolTone(flags?.autonomy_ok)} />
+                  <Metric label="Gearing (dettes fin./CP)" value={fRatio(mNum(m, "gearing"))} tone={boolTone(flags?.gearing_ok)} />
+                  <Metric label="Liquidité générale" value={fRatio(mNum(m, "current_ratio"))} tone={boolTone(flags?.current_ratio_ok)} />
+                  <Metric label="Liquidité réduite" value={fRatio(mNum(m, "quick_ratio"))} />
+                  <Metric label="Fonds de roulement (FR)" value={formatMoney(mNum(m, "working_capital"), cur)} />
+                  <Metric label="Besoin en fonds de roulement (BFR)" value={formatMoney(mNum(m, "bfr"), cur)} />
+                  <Metric label="Trésorerie nette (TN)" value={formatMoney(mNum(m, "treasury_net"), cur)} />
+                  <Metric label="BFR (jours de CA)" value={fDays(mNum(m, "bfr_days"))} />
+                  <Metric label="Délai clients (DSO)" value={fDays(mNum(m, "dso_days"))} />
+                  <Metric label="Délai fournisseurs (DPO)" value={fDays(mNum(m, "dpo_days"))} />
+                  <Metric label="Rotation stocks (DIO)" value={fDays(mNum(m, "dio_days"))} />
+                  <Metric label="Rentabilité financière (ROE)" value={fPct(mNum(m, "roe"))} />
+                  <Metric label="Rentabilité économique (ROA)" value={fPct(mNum(m, "roa"))} />
+                  <Metric label="Seuil rentabilité (ventilation validée)" value={formatMoney(mNum(m, "break_even_turnover"), cur)} />
+                  <Metric label="Croissance du CA" value={fPct(mNum(m, "turnover_growth"))} />
+                  <Metric label="Croissance du résultat" value={fPct(mNum(m, "result_growth"))} />
+                </>
+              ) : isGroupement ? (
+                <>
+                  <Metric label="Taux d'endettement global" value={fPct(mNum(m, "debt_ratio"))} tone={boolTone(flags?.debt_ratio_ok)} />
+                  <Metric label="Revenus collectifs historiques" value={formatMoney(mNum(m, "collective_income"), cur)} />
+                  <Metric label="Charges collectives" value={formatMoney(mNum(m, "collective_charges"), cur)} />
+                  <Metric label="Capacité nette retenue" value={formatMoney(mNum(m, "repayment_capacity"), cur)} tone={boolTone(flags?.capacity_ok)} />
+                  <Metric label="Participation des cotisants" value={fPct(mNum(m, "contribution_concentration"))} />
+                  <Metric label="Part du principal cotisant" value={fPct(mNum(m, "largest_contributor_share"))} />
+                </>
+              ) : (
+                <>
+                  <Metric label="Taux d'endettement global" value={fPct(mNum(m, "debt_ratio"))} tone={boolTone(flags?.debt_ratio_ok)} />
+                  <Metric label="Reste à vivre / personne" value={formatMoney(mNum(m, "disposable_per_capita"), cur)} tone={boolTone(flags?.living_wage_ok)} />
+                  {Number(analysis.net_salary) > 0 && (
+                    <Metric label="Quotité cessible disponible" value={formatMoney(mNum(m, "transferable_quota_available"), cur)} tone={boolTone(flags?.quota_ok)} />
+                  )}
+                  {mNum(m, "turnover_growth") != null && (
+                    <Metric label="Croissance du CA d'activité" value={fPct(mNum(m, "turnover_growth"))} />
+                  )}
+                  {mNum(m, "result_growth") != null && (
+                    <Metric label="Croissance du résultat d'activité" value={fPct(mNum(m, "result_growth"))} />
+                  )}
+                </>
+              )}
+              <Metric label="Couverture par garanties" value={fPct(mNum(m, "guarantee_coverage"))} tone={boolTone(flags?.guarantee_ok)} />
+            </div>
+          </div>
+        </details>
+        <details className="financial-disclosure">
+          <summary>Rapprochements, formules et indicateurs enregistrés</summary>
+          <FinancialAnalysisReadout analysis={analysis} currency={cur} part="evidence" paymentCycle={paymentCycle} />
+        </details>
       </section>
     </div>
   );
+}
+
+function ArchivedFinancialAnalysis(props: ComponentProps<typeof AnalysisDetail>) {
+  const [open, setOpen] = useState(false);
+  const { analysis } = props;
+  return <details className="financial-disclosure" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{formatDate(analysis.created_at)} · {analysis.created_by_display || "Auteur inconnu"}
+      {analysis.is_draft && " · Brouillon"}
+      {analysis.recommendation && ` · ${FINANCE_LABELS.recommendation[analysis.recommendation] || analysis.recommendation}`}
+    </summary>
+    {open && <AnalysisDetail {...props} />}
+  </details>;
 }
 
 function FinancialAnalysesSection({
@@ -1260,6 +1254,12 @@ function FinancialAnalysesSection({
   onRetry: () => void;
   paymentCycle?: { client: number | null; supplier: number | null };
 }) {
+  const ordered = [...analyses].sort((left, right) =>
+    right.created_at.localeCompare(left.created_at)
+    || right.id.localeCompare(left.id));
+  const primary = ordered.find(a => a.is_reference && !a.is_draft)
+    ?? ordered.find(a => !a.is_draft) ?? ordered[0];
+  const history = ordered.filter(a => a.id !== primary?.id);
   return (
     <ViewSection
       id="sec-financial"
@@ -1282,19 +1282,15 @@ function FinancialAnalysesSection({
         ) : undefined
       }
     >
-      {error ? <div role="alert"><p className="form-error">Impossible de charger les analyses financières.</p><button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>Réessayer</button></div> : loading ? <p className="muted">Chargement des analyses financières…</p> : analyses.length === 0 ? (
+      {error ? <div role="alert"><p className="form-error">Impossible de charger les analyses financières.</p><button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>Réessayer</button></div> : loading ? <p className="muted">Chargement des analyses financières…</p> : !primary ? (
         <p className="muted small">Aucune analyse financière enregistrée.</p>
       ) : (
         <div className="analysis-list">
-          {[...analyses].sort((left, right) => Number(right.is_reference) - Number(left.is_reference) || String(left.created_at).localeCompare(String(right.created_at))).map((a) => (
-            <AnalysisDetail
-              key={a.id}
-              analysis={a}
-              currency={currency}
-              appId={appId}
-              paymentCycle={paymentCycle}
-            />
-          ))}
+          <AnalysisDetail key={primary.id} analysis={primary} currency={currency} appId={appId} paymentCycle={paymentCycle} />
+          {history.length > 0 && <section aria-label="Autres analyses du dossier">
+            <h3 className="analysis-chapter-title">Autres analyses du dossier ({history.length})</h3>
+            {history.map(a => <ArchivedFinancialAnalysis key={a.id} analysis={a} currency={currency} appId={appId} paymentCycle={paymentCycle} />)}
+          </section>}
         </div>
       )}
     </ViewSection>
@@ -2015,12 +2011,16 @@ export function CreditApplicationDetailPage() {
 
   const { data: financials, isLoading: financialLoading, isError: financialError, refetch: refetchFinancials } = useQuery({
     queryKey: ["financial-analysis", id],
-    queryFn: async () =>
-      (
-        await api.get<Paginated<FinancialAnalysis>>("/financial-analyses/", {
-          params: { application: id },
-        })
-      ).data,
+    queryFn: async ({ signal }) => {
+      const results = new Map<string, FinancialAnalysis>();
+      for (let page = 1; ; page++) {
+        const { data } = await api.get<Paginated<FinancialAnalysis>>("/financial-analyses/", {
+          params: { application: id, page, page_size: 100 }, signal,
+        });
+        for (const analysis of data.results) results.set(analysis.id, analysis);
+        if (!data.next) return { results: [...results.values()] };
+      }
+    },
     enabled: !!id,
   });
 

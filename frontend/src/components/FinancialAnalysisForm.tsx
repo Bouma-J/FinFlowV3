@@ -67,6 +67,7 @@ import {
 import {
   readStatements,
   referenceFieldOverrides,
+  referenceStatement,
   statementError,
   type FinancialStatement,
   type StatementPiece,
@@ -547,6 +548,18 @@ export function FinancialAnalysisForm({
   const campaignSurplus = campaignRevenue == null && campaignCharges == null ? null : (campaignRevenue ?? 0) - (campaignCharges ?? 0);
   const campaignMonthly = campaignSurplus == null || !application.duration_months ? null : campaignSurplus / application.duration_months;
   const operatingPurpose = application.purpose_type === "WORKING_CAPITAL" || application.purpose_type === "TREASURY" || application.purpose_type === "STOCK";
+  const stressNames = [
+    ...(cycleAllowed ? ["purchase_stress_pct"] : []),
+    ...(cycleAllowed && Number(details.purchase_stress_pct) > 0 ? ["stress_monthly_purchases"] : []),
+    ...(cycleAllowed || operatingPurpose ? ["receivable_delay_days"] : []),
+    ...(cycleAllowed && Number(details.receivable_delay_days) > 0 ? ["stress_monthly_credit_sales"] : []),
+  ];
+  const needsStressBase = (creationOpen || campaignOpen || groupHasActivity) &&
+    (Number(details.purchase_stress_pct) > 0 || Number(details.receivable_delay_days) > 0);
+  const stressInputs = stressNames.length > 0 && <>
+    {needsStressBase && <p className="muted small">Pour chiffrer chaque choc demandé, indiquez les achats ou les ventes à crédit du scénario retenu en moyenne par mois. Saisissez zéro si le montant vérifié est nul.</p>}
+    {supplements(stressNames, operatingPurpose ? ["receivable_delay_days"] : [])}
+  </>;
   const investmentPurpose = application.purpose_type === "EQUIPMENT" || application.purpose_type === "REAL_ESTATE";
   const showForecastPlan = path !== "SALARY" || investmentPurpose || ["IN_FINE", "BULLET"].includes(application.repayment_mechanism) || Array.isArray(details.cashflow) && details.cashflow.length > 0;
   const salesWindowStart = detailNumber("analysis_period_start");
@@ -761,6 +774,8 @@ export function FinancialAnalysisForm({
   // Récapitulatif calculé en direct (le backend recalcule à l'enregistrement).
   const recap = useMemo(() => {
     // Entreprise
+    const advances = isCorporate && statementBasis === "STATEMENTS"
+      ? Math.max(0, Number(referenceStatement(statements)?.balance.customer_advances || 0)) : 0;
     const gross = val("turnover") - val("cogs");
     const opex =
       val("op_rent") + val("op_salaries") + val("op_utilities") +
@@ -844,9 +859,10 @@ export function FinancialAnalysisForm({
     const activityHaircut = activityCounted && !activityFormal && activityNet > 0;
     const mainActivityRetained = activityCounted ? (activityHaircut ? activityNet * weight / 100 : activityNet) : 0;
     if (activityCounted) retained += mainActivityRetained;
-    const otherActivityNet = completeActivityNet(readActivityLines(details)) * monthlyFactor;
-    const otherHaircut = otherActivityNet > 0;
-    const otherActivityRetained = otherHaircut ? otherActivityNet * weight / 100 : otherActivityNet;
+    const otherActivities = readActivityLines(details);
+    const otherActivityNet = completeActivityNet(otherActivities) * monthlyFactor;
+    const otherActivityRetained = completeActivityNet(otherActivities, weight) * monthlyFactor;
+    const otherHaircut = otherActivityRetained < otherActivityNet;
     const householdInformalRetained = informalMonthly * weight / 100;
     const hasOtherActivity = readActivityLines(details).some((row) => row.label.trim() !== "" && (row.turnover.trim() !== "" || row.expenses.trim() !== ""));
     retained += otherActivityRetained;
@@ -867,7 +883,7 @@ export function FinancialAnalysisForm({
       equity: assets - debts,
        bfr:
          val("stock_value") + val("receivables") + val("other_current_assets") -
-         val("supplier_debt") - val("tax_social_debt") - val("other_current_debt"),
+         val("supplier_debt") - val("tax_social_debt") - val("other_current_debt") - advances,
       income,
       householdIncome,
       householdMonthly: householdIncome * monthlyFactor,
@@ -880,6 +896,7 @@ export function FinancialAnalysisForm({
       activityMonthlyPurchases,
       activityMonthlyExpenses,
       activityMonthlyNet,
+      activityPeriodNet: val("activity_turnover") - countedExpenses,
       activityMargin,
       weight,
       mainActivityRetained,
@@ -907,7 +924,7 @@ export function FinancialAnalysisForm({
       })(),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [numbers, isCorporate, dependents, individualProfile, hasSideActivity, period, details, externalCredits, configuration.data, analysisBool.activity_is_formal, dossierProfile, application.tax_regime, application.activity_nature, informalActivity, campaignOpen, campaignMonthly]);
+  }, [numbers, isCorporate, statementBasis, statements, dependents, individualProfile, hasSideActivity, period, details, externalCredits, configuration.data, analysisBool.activity_is_formal, dossierProfile, application.tax_regime, application.activity_nature, informalActivity, campaignOpen, campaignMonthly]);
   const inventoryStock = informalActivity && serviceGoodsOpen ? stockInventoryTotal(readProductRows(details)) : null;
   useEffect(() => {
     if (inventoryStock == null) return;
@@ -1233,7 +1250,10 @@ export function FinancialAnalysisForm({
           />
           {!informalActivity && !formalDatedActivity && (
             <p className="muted small" style={{ marginBottom: 0 }}>
-              Les revenus et charges d&apos;exploitation sont saisis sur la période ({FINANCE_LABELS.reference_period[period]}). Défaut : {isCorporate ? "annuelle (personne morale)" : isGroupement ? "mensuelle (groupement)" : "mensuelle (personne physique)"}. Les bilans et patrimoines sont des soldes à la date d&apos;arrêté. Les mensualités de dettes et prévisions de trésorerie restent mensuelles.
+              {path === "STATEMENTS"
+                ? `La mensualisation suit les dates de l’exercice retenu. Si sa durée est inconnue, elle utilise la période du dossier (${FINANCE_LABELS.reference_period[period]}).`
+                : `Les revenus et charges d’exploitation sont saisis sur la période (${FINANCE_LABELS.reference_period[period]}). La période par défaut est ${isCorporate ? "annuelle pour une personne morale" : isGroupement ? "mensuelle pour un groupement" : "mensuelle pour une personne physique"}.`}
+              {" "}Les bilans et patrimoines sont des soldes à la date d&apos;arrêté. Les mensualités de dettes et prévisions de trésorerie restent mensuelles.
             </p>
           )}
           {detailText("analysis_context_comment", "Autres détails")}
@@ -1954,6 +1974,7 @@ export function FinancialAnalysisForm({
               </label>
               {forecastTable}
               {supplements(["opening_cash_balance"])}
+              {stressInputs}
               {investmentPurpose && supplements(["maintenance_investment"])}
             </FormSection>
             {serviceGoodsOpen && <FormSection id="fa-cash-check" icon={Wallet} title="Vérification de la trésorerie à partir de la date du dernier achat" description={periodNote}>
@@ -1983,8 +2004,8 @@ export function FinancialAnalysisForm({
                 currency={cur}
                 currentLabel={analysisWindow ? `${formatDate(analysisStart)} – ${formatDate(analysisEnd)}` : "Période analysée"}
                 previousLabel={historyPrev?.period.trim() || "N-1"}
-                currentTurnover={numbers.activity_turnover.trim() === "" ? "" : String(recap.activityMonthlyTurnover)}
-                currentResult={numbers.activity_turnover.trim() === "" && recap.activityMonthlyExpenses === 0 ? "" : String(recap.activityMonthlyNet)}
+                currentTurnover={numbers.activity_turnover}
+                currentResult={numbers.activity_turnover.trim() === "" && recap.activityMonthlyExpenses === 0 ? "" : String(recap.activityPeriodNet)}
                 previousTurnover={historyPrev ? (historyPrev.turnover ?? "") : numbers.turnover_prev}
                 previousResult={historyPrev ? (historyPrev.result ?? "") : numbers.net_result_prev}
                 rows={readHistoryRows(details)}
@@ -2392,7 +2413,7 @@ export function FinancialAnalysisForm({
           {forecastTable}
           {supplements(["opening_cash_balance"])}
         </>}
-        {supplements(["purchase_stress_pct", ...((isCorporate || operatingPurpose) ? ["receivable_delay_days"] : [])], operatingPurpose ? ["receivable_delay_days"] : [])}
+        {stressInputs}
         {investmentPurpose && path !== "RECONSTITUTED" && supplements(["maintenance_investment"])}
         {!(isCorporate || isGroupement || showActivityBlock || configuration.data?.protected_analysis_sections?.includes("fa-sector")) && detailText("seasonality", "Saisonnalité")}
         </FormSection>}
@@ -3527,13 +3548,14 @@ function readActivityLines(details: AnalysisDetails): ActivityLine[] {
   }));
 }
 
-function completeActivityNet(rows: ActivityLine[]) {
+function completeActivityNet(rows: ActivityLine[], positiveWeight = 100) {
   return rows.reduce((sum, row) => {
     if (!row.label.trim() || (row.turnover.trim() === "" && row.expenses.trim() === "")) return sum;
     const turnover = row.turnover.trim() === "" ? 0 : Number(row.turnover);
     const expenses = row.expenses.trim() === "" ? 0 : Number(row.expenses);
     if (!Number.isFinite(turnover) || !Number.isFinite(expenses)) return sum;
-    return sum + turnover - expenses;
+    const net = turnover - expenses;
+    return sum + (net > 0 ? net * positiveWeight / 100 : net);
   }, 0);
 }
 

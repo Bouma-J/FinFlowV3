@@ -296,6 +296,16 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
   expect(readiness.ready, `le dossier doit être prêt à soumettre : ${blockingFailures.join(" | ")}`).toBe(true);
 
   await expect(page).toHaveURL(new RegExp(`/dossiers/${createdApplication.id}$`));
+  const financialSection = page.locator("#sec-financial");
+  await financialSection.locator('[role="button"][aria-expanded="false"]').click();
+  const decision = financialSection.getByRole("region", { name: "Synthèse pour décision" });
+  await expect(decision).toBeVisible();
+  await expect(decision.getByText("Capacité mensuelle avant le nouveau crédit").locator("..").locator("dd"))
+    .toHaveText(/400\s000 XOF/);
+  await expect(financialSection.getByRole("region", { name: "Test de résistance" }).getByRole("row", { name: /Taux d’endettement/ })).toBeVisible();
+  const evidence = financialSection.getByRole("region", { name: "Détails et justificatifs" });
+  await evidence.locator("summary", { hasText: "Revenus du ménage" }).click();
+  await expect(evidence.getByText("Salaire net", { exact: true })).toBeVisible();
   const readySection = page.locator("#sec-readiness");
   await expect(readySection.locator(".form-section-title")).toHaveText("Préparation à la soumission");
   await readySection.locator(".form-section-head").click();

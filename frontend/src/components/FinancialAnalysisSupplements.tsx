@@ -30,6 +30,8 @@ export const FINANCIAL_SUPPLEMENTS: Record<string, string> = {
   declared_equity: "Capitaux propres déclarés dans les états financiers",
   opening_cash_balance: "Trésorerie disponible à l'ouverture du premier mois prévisionnel",
   purchase_stress_pct: "Hausse des achats sous stress (%)",
+  stress_monthly_purchases: "Achats mensuels du scénario retenu, inclus dans les charges",
+  stress_monthly_credit_sales: "Ventes mensuelles à crédit exposées au retard du scénario",
   receivable_delay_days: "Retard clients supplémentaire sous stress (jours)",
 };
 

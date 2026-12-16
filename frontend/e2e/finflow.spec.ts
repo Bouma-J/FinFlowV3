@@ -371,6 +371,61 @@ async function openPage(page: Page, path: string) {
   await page.goto(path, { waitUntil: "domcontentloaded" });
 }
 
+test("l’historique paginé des analyses retrouve la référence et ouvre une archive après une erreur", async ({ page }) => {
+  await authenticateInBrowser(page, makeUser(["credits.view_creditapplication", "credits.view_financialanalysis"]));
+  await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: editableCreditFixture }));
+  await page.route("**/credit-applications/app-e2e/readiness/", route => route.fulfill({ json: {
+    policy: {}, show_checklist: false, checks: [],
+  } }));
+  await page.route("**/credit-applications/app-e2e/setup-review/", route => route.fulfill({ json: {
+    failures: [], authorization_failures: [], authorization_valid: false, review_current: false,
+    review: { status: "PENDING" }, authorization: { status: "PENDING" },
+  } }));
+
+  const analyses = Array.from({ length: 102 }, (_, i) => ({
+    id: `lecture-${i + 1}`, created_at: new Date(Date.UTC(2026, 0, i + 1)).toISOString(),
+    created_by_display: `Analyste ${i + 1}`, is_reference: i === 100, client_type: "INDIVIDUAL",
+    individual_profile: "SALARIE", reference_period: "MONTHLY", recommendation: "FAVORABLE",
+    analysis_details: {}, flags: {}, thresholds: {}, metrics: { flags: {} }, documents: [],
+  }));
+  let serviceAvailable = false;
+  await page.route("**/financial-analyses/?*", route => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get("application")).toBe("app-e2e");
+    const pageNumber = Number(url.searchParams.get("page") || 1);
+    const pageSize = Number(url.searchParams.get("page_size") || 25);
+    if (pageNumber > 1 && !serviceAvailable) {
+      return route.fulfill({ status: 503, json: { detail: "Service temporairement indisponible" } });
+    }
+    const start = (pageNumber - 1) * pageSize;
+    url.searchParams.set("page", String(pageNumber + 1));
+    return route.fulfill({ json: {
+      count: analyses.length, next: start + pageSize < analyses.length ? url.href : null,
+      previous: null, results: analyses.slice(start, start + pageSize),
+    } });
+  });
+
+  await openPage(page, "/dossiers/app-e2e");
+  const section = page.locator("#sec-financial");
+  await section.locator('[role="button"][aria-expanded="false"]').click();
+  await expect(section.getByRole("alert")).toContainText("Impossible de charger les analyses financières");
+  await expect(section.getByRole("link", { name: "Consulter" })).toHaveCount(0);
+  serviceAvailable = true;
+  await section.getByRole("button", { name: "Réessayer" }).click();
+  await expect(section.getByText("102 analyses réalisées au fil du circuit.")).toBeVisible();
+  await expect(section.getByRole("link", { name: "Consulter" })).toHaveAttribute("href", /lecture-101\?lecture=1$/);
+  await expect(section.getByText("Référence", { exact: true })).toBeVisible();
+  const history = section.getByRole("region", { name: "Autres analyses du dossier" });
+  await expect(history.getByRole("heading")).toHaveText("Autres analyses du dossier (101)");
+  const archive = history.locator("summary").first();
+  await expect(archive).toContainText("Analyste 102");
+  await archive.click();
+  await expect(history.getByRole("link", { name: "Consulter" })).toHaveAttribute("href", /lecture-102\?lecture=1$/);
+  await expect(history.getByRole("heading", { name: "Synthèse pour décision" })).toBeVisible();
+  await archive.click();
+  await expect(history.getByRole("link", { name: "Consulter" })).toHaveCount(0);
+});
+
 test("la connexion ouvre la page autorisée et les filtres clients déclenchent la recherche", async ({ page }) => {
   const user = makeUser(["clients.view_client"]);
   const { requests } = await installApiMocks(page, { user });
@@ -621,6 +676,99 @@ test("le tableau de bord affiche ses indicateurs et applique le filtre de pério
   });
   await page.locator(".dashboard-page input[type='date']").first().fill("2026-10-01");
   await filteredRequest;
+});
+
+test("l’analyse mixte rapproche le stock, la croissance et les seuils de décision", async ({ page }) => {
+  await authenticateInBrowser(page);
+  await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: editableCreditFixture }));
+  await page.route("**/credit-applications/app-e2e/readiness/", route => route.fulfill({ json: { policy: {}, show_checklist: false, checks: [] } }));
+  const flags = { debt_ratio_ok: false, debt_ratio_stress_ok: false, capacity_ok: true };
+  const analysis = {
+    id: "mixte", client_type: "INDIVIDUAL", individual_profile: "MIXTE", has_side_activity: true,
+    reference_period: "MONTHLY", created_at: "2026-08-01", is_reference: true, recommendation: "FAVORABLE",
+    turnover: "0", net_result: "0", activity_turnover: "120000", activity_expenses: "60000",
+    turnover_prev: "100000", net_result_prev: "50000", activity_stock_value: "50000", documents: [],
+    analysis_details: { stocks: [{ name: "Lot A", quantity: "10", unit_cost: "5000", impaired_value: "" }] },
+    metrics: {
+      flags, repayment_capacity: 300000, safety_margin: 160000, stress_residual: 100000,
+      debt_ratio: 46.67, debt_ratio_stress: 58.33, turnover_growth: 20, result_growth: 20,
+      stock_gap: 0, inventory_net_value: 50000, stock_reconciled: true,
+    },
+    thresholds: { max_debt_ratio: 40, stress_pct: 20 }, flags,
+  };
+  await page.route("**/financial-analyses/**", route => route.fulfill({ json: paginated([analysis]) }));
+  await openPage(page, "/dossiers/app-e2e");
+  const section = page.locator("#sec-financial");
+  await section.locator('[role="button"][aria-expanded="false"]').click();
+  const decision = section.getByRole("region", { name: "Synthèse pour décision" });
+  await expect(decision.getByText(/avis favorable enregistré présente un écart/)).toBeVisible();
+  await expect(decision.getByText(/46,67 % pour un plafond de 40 %/)).toBeVisible();
+  await expect(decision.getByText(/Sous stress, l’endettement atteint 58,33 %/)).toBeVisible();
+  await section.locator("summary").filter({ hasText: /^Exercice précédent$/ }).click();
+  const compare = section.getByRole("table", { name: /compte de résultat.*période en cours/i });
+  const turnover = compare.getByRole("row", { name: /Chiffre d'affaires/ });
+  await expect(turnover.getByRole("cell").first()).toHaveText(/120\s?000 XOF/);
+  await expect(turnover.getByRole("cell").last()).toHaveText("+20 %");
+  await section.locator("summary").filter({ hasText: /^Stock$/ }).click();
+  const lot = section.getByRole("row", { name: /Lot A/ });
+  await expect(lot.getByRole("cell").last()).toHaveText(/50\s?000 XOF/);
+
+  // Le plafond devient respecté en base. Le seul dépassement sous stress doit rester visible.
+  analysis.thresholds.max_debt_ratio = 50;
+  analysis.flags.debt_ratio_ok = true;
+  await page.reload();
+  const closedHeader = section.locator('[role="button"][aria-expanded="false"]');
+  await section.waitFor();
+  if (await closedHeader.count()) await closedHeader.first().click();
+  await expect(decision.getByText(/avis favorable enregistré présente un écart/)).toHaveCount(0);
+  await expect(decision.getByText(/58,33 % pour un plafond de 50 %/)).toBeVisible();
+  await expect(section.getByRole("region", { name: "Test de résistance" }).getByRole("row", { name: /Taux d’endettement/ })).toContainText(/Hors seuil/i);
+});
+
+test("le dossier signale le capital à terme omis du plan et le solde d’ouverture manquant", async ({ page }) => {
+  await authenticateInBrowser(page);
+  await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: { ...editableCreditFixture, repayment_mechanism: "BULLET" } }));
+  await page.route("**/credit-applications/app-e2e/readiness/", route => route.fulfill({ json: { policy: {}, show_checklist: false, checks: [] } }));
+  let capitalIncluded = false;
+  const flags = { debt_ratio_ok: true, capacity_ok: null, maturity_funding_ok: null };
+  await page.route("**/financial-analyses/**", route => {
+    const rows = Array.from({ length: 12 }, (_, index) => {
+      const due = index === 11 ? 1200000 : 0;
+      return {
+        month: `2026-${String(index + 1).padStart(2, "0")}`,
+        closing: capitalIncluded ? null : 100000 * (index + 1), new_service: capitalIncluded ? due : 0,
+        expected_new_service: due, service_gap: capitalIncluded ? 0 : -due,
+      };
+    });
+    return route.fulfill({ json: paginated([{
+      id: "au-terme", client_type: "INDIVIDUAL", individual_profile: "SALARIE", reference_period: "MONTHLY",
+      is_reference: true, created_at: "2026-01-01", recommendation: "FAVORABLE", documents: [], analysis_details: {},
+      flags, thresholds: { max_debt_ratio: 40 }, metrics: {
+        flags, debt_ratio: 10, safety_margin: 900000, repayment_capacity: 1000000,
+        cash_effort_basis: "term_average_with_maturity_check", average_monthly_cash_payment: 100000,
+        maturity_cash_payment: 1200000, maturity_payment_date: "2026-12-01",
+        forecast_complete: true, forecast_opening_balance: capitalIncluded ? null : 0,
+        forecast_service_reconciled: capitalIncluded, forecast_calendar_funded: null, forecast_rows: rows,
+      },
+    }]) });
+  });
+  await openPage(page, "/dossiers/app-e2e");
+  const section = page.locator("#sec-financial");
+  await section.locator('[role="button"][aria-expanded="false"]').first().click();
+  const decision = section.getByRole("region", { name: "Synthèse pour décision" });
+  await expect(decision.getByText(/avis favorable enregistré présente un écart/)).toBeVisible();
+  await expect(decision.getByText(/Échéancier à rapprocher pour 2026-12/)).toHaveText(/plan 0 XOF, échéance attendue avec épargne 1\s?200\s?000 XOF/);
+  const calendar = section.getByRole("region", { name: "Test de résistance" });
+  await expect(calendar.getByText(/plan avant rapprochement/)).toBeVisible();
+  await expect(calendar.getByText(/Solde de clôture du mois de la dernière échéance/)).toContainText(/1\s?200\s?000 XOF/);
+
+  capitalIncluded = true;
+  await page.reload();
+  await section.waitFor();
+  const closed = section.locator('[role="button"][aria-expanded="false"]');
+  if (await closed.count()) await closed.first().click();
+  await expect(decision.getByText(/solde d’ouverture du plan pour vérifier le financement du capital au terme/)).toBeVisible();
+  await expect(decision.getByText(/Échéancier à rapprocher/)).toHaveCount(0);
 });
 
 test("le détail d'un dossier charge ses synthèses et expose l'analyse au contributeur", async ({ page }) => {

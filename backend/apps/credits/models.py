@@ -1803,7 +1803,15 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
         return base
 
     @property
+    def reference_statement_period(self):
+        from .analysis_details import statement_period
+        return statement_period(self.analysis_details) if self.is_corporate else None
+
+    @property
     def reference_periods_per_year(self):
+        period = self.reference_statement_period
+        if period and period["months"] is not None:
+            return Decimal("12") / period["months"]
         return {
             self.ReferencePeriod.MONTHLY: Decimal("12"),
             self.ReferencePeriod.QUARTERLY: Decimal("4"),
@@ -2013,10 +2021,13 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
 
     @property
     def bfr(self):
+        from .analysis_details import statement_customer_advances
+        # Les avances figurent déjà au passif court terme de l'état et financent l'exploitation.
+        advances = statement_customer_advances(self.analysis_details) if self.is_corporate else Decimal("0")
         return (
             _dec(self.stock_value) + _dec(self.receivables)
             + _dec(self.other_current_assets) - _dec(self.supplier_debt)
-            - _dec(self.tax_social_debt) - _dec(self.other_current_debt)
+            - _dec(self.tax_social_debt) - _dec(self.other_current_debt) - advances
         )
 
     @property

@@ -30,15 +30,19 @@ function numeric(value: unknown): number | null {
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
 }
+function monthSummary(months: string[]) {
+  if (months.length <= 5) return months.join(", ");
+  return `${months.length} mois concernés, de ${months[0]} à ${months[months.length - 1]}`;
+}
 function Theme({ title, children }: { title: string; children: ReactNode }) {
-  return <section className="analysis-theme"><h3 className="analysis-chapter-title">{title}</h3>{children}</section>;
+  return <details className="financial-disclosure"><summary>{title}</summary><div className="analysis-theme">{children}</div></details>;
 }
 
 function FormulaDisclosure({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="analysis-block">
-      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpen((current) => !current)}>
+      <button type="button" className="btn btn-ghost btn-sm" aria-expanded={open} onClick={() => setOpen((current) => !current)}>
         {open ? "Masquer les formules" : "Afficher les formules"}
       </button>
       {open && children}
@@ -308,11 +312,15 @@ function moneyCell(value: number | null, currency: string) {
   return value == null ? "—" : formatMoney(value, currency);
 }
 
+function formatVariation(percent: number | null) {
+  if (percent == null) return "—";
+  const text = percent.toLocaleString("fr-FR", { maximumFractionDigits: 2 });
+  return `${percent > 0 ? "+" : ""}${text} %`;
+}
+
 function variation(current: number | null, previous: number | null) {
   if (current == null || previous == null || previous === 0) return "—";
-  const percent = ((current - previous) / Math.abs(previous)) * 100;
-  const text = percent.toLocaleString("fr-FR", { maximumFractionDigits: 1 });
-  return `${percent > 0 ? "+" : ""}${text} %`;
+  return formatVariation(((current - previous) / Math.abs(previous)) * 100);
 }
 
 function spread(current: number | null, previous: number | null) {
@@ -325,7 +333,7 @@ function ReadTable({ caption, headers, rows }: { caption: string; headers: strin
     <table className="table">
       <caption>{caption}</caption>
       <thead><tr>{headers.map((label, index) => <th scope="col" key={`${label}-${index}`}>{label}</th>)}</tr></thead>
-      <tbody>{rows.map((row, index) => <tr key={index}>{row.map((cell, cellIndex) => <td key={cellIndex} className={cellIndex ? "num" : undefined}>{cell}</td>)}</tr>)}</tbody>
+      <tbody>{rows.map(([label, ...values], index) => <tr key={index}><th scope="row">{label}</th>{values.map((cell, cellIndex) => <td key={cellIndex} className="num">{cell}</td>)}</tr>)}</tbody>
     </table>
   </div>;
 }
@@ -333,16 +341,20 @@ function ReadTable({ caption, headers, rows }: { caption: string; headers: strin
 function ComparativeTables({ analysis: a, currency, only }: { analysis: FinancialAnalysis; currency: string; only: "statement" | "history" | "sales" | "cash" | "products" | "stocks" }) {
   const details = a.analysis_details;
   const metric = (key: string) => numeric(a.metrics[key]);
-  const currentTurnover = numeric(a.turnover);
+  const individualActivity = a.client_type === "INDIVIDUAL" && (a.has_side_activity || a.individual_profile === "MIXTE" || a.individual_profile === "INDEPENDANT");
+  const currentTurnover = numeric(individualActivity ? a.activity_turnover : a.turnover);
   const previousTurnover = numeric(a.turnover_prev);
-  const currentResult = numeric(a.net_result);
+  const activityExpenses = numeric(a.activity_expenses);
+  const currentResult = individualActivity
+    ? currentTurnover != null && activityExpenses != null ? currentTurnover - activityExpenses : null
+    : numeric(a.net_result);
   const previousResult = numeric(a.net_result_prev);
   const statement = [
     currentTurnover != null || previousTurnover != null
-      ? ["Chiffre d'affaires", moneyCell(currentTurnover, currency), moneyCell(previousTurnover, currency), moneyCell(spread(currentTurnover, previousTurnover), currency), variation(currentTurnover, previousTurnover)]
+      ? ["Chiffre d'affaires", moneyCell(currentTurnover, currency), moneyCell(previousTurnover, currency), moneyCell(spread(currentTurnover, previousTurnover), currency), formatVariation(metric("turnover_growth"))]
       : null,
     currentResult != null || previousResult != null
-      ? ["Résultat net", moneyCell(currentResult, currency), moneyCell(previousResult, currency), moneyCell(spread(currentResult, previousResult), currency), variation(currentResult, previousResult)]
+      ? ["Résultat net", moneyCell(currentResult, currency), moneyCell(previousResult, currency), moneyCell(spread(currentResult, previousResult), currency), formatVariation(metric("result_growth"))]
       : null,
   ].filter((row): row is string[] => row != null);
 
@@ -421,9 +433,9 @@ function ComparativeTables({ analysis: a, currency, only }: { analysis: Financia
   const stockRows = stocks.map((row) => {
     const quantity = numeric(row.quantity);
     const cost = numeric(row.unit_cost);
-    const impairment = numeric(row.impaired_value);
+    const impairment = numeric(row.impaired_value) ?? 0;
     const gross = quantity != null && cost != null ? quantity * cost : null;
-    return [row.name || "—", quantity == null ? "—" : quantity.toLocaleString("fr-FR"), moneyCell(cost, currency), moneyCell(impairment, currency), moneyCell(gross != null && impairment != null ? gross - impairment : null, currency)];
+    return [row.name || "—", quantity == null ? "—" : quantity.toLocaleString("fr-FR"), moneyCell(cost, currency), moneyCell(impairment, currency), moneyCell(gross == null ? null : gross - impairment, currency)];
   });
 
   if (only === "statement") return <ReadTable caption="Compte de résultat — période en cours et période précédente" headers={["Rubrique", "Période en cours", "Période précédente", "Écart", "Variation"]} rows={statement} />;
@@ -434,10 +446,10 @@ function ComparativeTables({ analysis: a, currency, only }: { analysis: Financia
   if (only === "sales") return <ReadTable caption="Chiffre d'affaires retenu — écart avec le montant retenu" headers={["Source", "Montant", "Écart avec le retenu", "Écart"]} rows={salesRows} />;
   if (only === "cash") return <ReadTable caption="Trésorerie depuis le dernier achat" headers={["Poste", "Montant"]} rows={cashRows} />;
   if (only === "products") return <>
-    <ReadTable caption="Fiches produits — le chiffre d'affaires retenu est la quantité vendue" headers={["Nature", "Article", "Unité", "Produite", "Vendue", "Coût unitaire", "Prix de vente", "CA retenu", "Marge"]} rows={productRows} />
+    <ReadTable caption="Fiches produits · chiffre d’affaires des quantités vendues" headers={["Nature", "Article", "Unité", "Produite", "Vendue", "Coût unitaire", "Prix de vente", "CA retenu", "Marge"]} rows={productRows} />
     {productionOverrun && <p className="form-error">Des ventes dépassent la production de la période. Le surplus vient d'un stock déjà constitué, ou l'écart reste à expliquer.</p>}
   </>;
-  return <ReadTable caption="Stock — valeur nette, quantité × coût moins dépréciation" headers={["Article", "Quantité", "Coût unitaire", "Dépréciation", "Valeur nette"]} rows={stockRows} />;
+  return <ReadTable caption="Stock · quantité × coût unitaire moins dépréciation (zéro si laissée vide)" headers={["Article", "Quantité", "Coût unitaire", "Dépréciation", "Valeur nette"]} rows={stockRows} />;
 }
 
 function DatedPeriodReadout({
@@ -500,17 +512,166 @@ function DatedPeriodReadout({
   );
 }
 
-export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentCycle }: { analysis: FinancialAnalysis; currency: string; part: "topics" | "indicators"; paymentCycle?: { client: number | null; supplier: number | null } }) {
+export function financialStressAssumptions(a: FinancialAnalysis, currency: string): string[] {
+  const stress = a.metrics.stress_assumptions as Record<string, unknown> | undefined;
+  if (!stress) return ["Le détail des hypothèses appliquées est indisponible."];
+  const notes: string[] = [];
+  const drop = numeric(stress.revenue_drop_pct);
+  if (drop != null) notes.push(`Baisse des revenus ou recettes de ${drop.toLocaleString("fr-FR")} %.`);
+  const increase = numeric(stress.purchase_increase_pct);
+  if (increase != null && increase > 0) {
+    if (numeric(stress.monthly_purchase_shock) == null) notes.push(`Hausse des achats de ${increase} % demandée. La base d’achats manque pour chiffrer le scénario.`);
+    else notes.push(`Achats majorés de ${increase.toLocaleString("fr-FR")} % sur une base mensuelle de ${formatMoney(numeric(stress.monthly_purchase_base), currency)}, soit ${formatMoney(numeric(stress.monthly_purchase_shock), currency)} de coût supplémentaire par mois.`);
+  }
+  const days = numeric(stress.collection_delay_days);
+  if (days != null && days > 0) {
+    if (numeric(stress.collection_shock) == null) notes.push(`Retard clients de ${days} jours demandé. Les ventes à crédit restent à renseigner.`);
+    else notes.push(`Décalage clients de ${days} jours sur ${formatMoney(numeric(stress.monthly_credit_sales_base), currency)} par mois${stress.credit_sales_basis === "turnover_proxy" ? " (estimé à partir du chiffre d’affaires)" : ""}, soit ${formatMoney(numeric(stress.collection_shock), currency)} de trésorerie différée.`);
+  }
+  return notes;
+}
+
+export function financialAnalysisWarnings(a: FinancialAnalysis, currency: string): string[] {
   const m = a.metrics;
+  const flags: Record<string, boolean | null> = { ...a.flags, ...m.flags };
+  const warnings: string[] = [];
+  const baseBreaches: string[] = [];
+  const measure = (value: number, unit: string) => unit === "money" ? formatMoney(value, currency) : `${value.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} ${unit}`;
+  const thresholds: [string, string, string, string, string, string][] = [
+    ["debt_ratio_ok", "debt_ratio", "max_debt_ratio", "Taux d’endettement", "plafond", "%"],
+    ["dscr_ok", "global_dscr", "min_dscr", "Couverture du service de la dette", "minimum", "×"],
+    ["living_wage_ok", "disposable_per_capita", "min_living_wage_per_capita", "Reste à vivre par personne", "minimum", "money"],
+    ["leverage_ok", "solvency_ratio", "max_leverage_ratio", "Dettes totales / actif", "plafond", "%"],
+    ["autonomy_ok", "financial_autonomy", "min_financial_autonomy", "Autonomie financière", "minimum", "%"],
+    ["gearing_ok", "gearing", "max_gearing", "Dettes financières / fonds propres", "plafond", "×"],
+    ["current_ratio_ok", "current_ratio", "min_current_ratio", "Liquidité générale", "minimum", "×"],
+    ["interest_coverage_ok", "interest_coverage", "min_interest_coverage", "Couverture des charges financières", "minimum", "×"],
+    ["guarantee_ok", "guarantee_coverage", "min_guarantee_coverage", "Couverture par garanties", "minimum", "%"],
+  ];
+  for (const [flag, key, threshold, label, direction, unit] of thresholds) {
+    const value = numeric(m[key]);
+    const limit = numeric(a.thresholds?.[threshold]);
+    if (flags[flag] === false && value != null && limit != null) {
+      baseBreaches.push(`${label} de ${measure(value, unit)} pour un ${direction} de ${measure(limit, unit)}.`);
+    }
+  }
+  if (m.income_positive === false) baseBreaches.push("Le revenu retenu est nul ou négatif.");
+  if (m.dscr_basis === "missing_forecast") warnings.push("La création d’activité nécessite un prévisionnel pour calculer la capacité.");
+  else if (flags.capacity_ok === false && flags.maturity_funding_ok !== false) baseBreaches.push("La capacité retenue ne couvre pas l’effort du crédit après charges et dettes existantes.");
+  if (flags.quota_ok === false) baseBreaches.push(`L’échéance mensuelle retenue de ${formatMoney(numeric(m.installment), currency)} dépasse la quotité disponible de ${formatMoney(numeric(m.transferable_quota_available), currency)}.`);
+  if (flags.maturity_funding_ok === false) baseBreaches.push("La trésorerie prévisionnelle devient négative avant ou à l’échéance finale.");
+  if (m.forecast_service_reconciled === false) {
+    const rows: Record<string, unknown>[] = Array.isArray(m.forecast_rows) ? m.forecast_rows : [];
+    const gaps = rows.filter(row => Math.abs(numeric(row.service_gap) ?? 0) > 0.01);
+    if (gaps.length === 1) {
+      const row = gaps[0];
+      baseBreaches.push(`Échéancier à rapprocher pour ${row.month} · remboursement prévu dans le plan ${formatMoney(numeric(row.new_service), currency)}, échéance attendue avec épargne ${formatMoney(numeric(row.expected_new_service), currency)}.`);
+    } else if (gaps.length > 1) {
+      baseBreaches.push(`Les remboursements du plan diffèrent de l’échéancier, épargne comprise · ${monthSummary(gaps.map(row => String(row.month)))}.`);
+    } else if (!Array.isArray(m.forecast_missing_months) || !m.forecast_missing_months.length) {
+      baseBreaches.push("Les remboursements du plan restent à rapprocher de l’échéancier du nouveau crédit, épargne comprise.");
+    }
+  }
+  if (m.cash_effort_basis === "term_average_with_maturity_check" && m.forecast_complete === true && numeric(m.forecast_opening_balance) == null) {
+    baseBreaches.push("Renseigner le solde d’ouverture du plan pour vérifier le financement du capital au terme.");
+  }
+  if (baseBreaches.length && ["FAVORABLE", "CONDITIONAL"].includes(a.recommendation)) warnings.push("L’avis favorable enregistré présente un écart avec les contrôles suivants.");
+  warnings.push(...baseBreaches);
+  const stressDebtRatio = numeric(m.debt_ratio_stress);
+  const maxDebtRatio = numeric(a.thresholds?.max_debt_ratio);
+  if (flags.debt_ratio_stress_ok === false && stressDebtRatio != null && maxDebtRatio != null) {
+    warnings.push(`Sous stress, l’endettement atteint ${measure(stressDebtRatio, "%")} pour un plafond de ${measure(maxDebtRatio, "%")}.`);
+  } else if (m.stress_income_positive === false) warnings.push("Sous stress, le revenu retenu devient nul ou négatif.");
+  const stressDscr = numeric(m.dscr_stress);
+  const minDscr = numeric(a.thresholds?.min_dscr);
+  if (flags.dscr_stress_ok === false && stressDscr != null && minDscr != null) {
+    warnings.push(`Sous stress, la couverture de la dette est de ${measure(stressDscr, "×")} pour un minimum de ${measure(minDscr, "×")}.`);
+  }
+  if (flags.capacity_stress_ok === false && numeric(m.stress_residual) != null) {
+    warnings.push(`La capacité sous stress ne couvre pas l’effort du crédit. Marge mensuelle de ${formatMoney(numeric(m.stress_residual), currency)}.`);
+  }
+  if (a.calculation_context?.employment_expiry_before_maturity && a.client_type === "INDIVIDUAL" && a.individual_profile !== "INDEPENDANT") warnings.push("Le CDD prend fin avant la dernière échéance. Vérifier les revenus au-delà de cette date.");
+  const gap = numeric(m.statement_result_gap);
+  if (gap != null && gap !== 0) warnings.push(`Le résultat calculé diffère du résultat lu dans les états de ${formatMoney(gap, currency)}.`);
+  if (Array.isArray(m.forecast_missing_months) && m.forecast_missing_months.length) warnings.push(`Mois absents du plan de trésorerie · ${monthSummary(m.forecast_missing_months)}.`);
+  if (Array.isArray(m.forecast_incomplete_months) && m.forecast_incomplete_months.length) warnings.push(`Flux incomplets · ${monthSummary(m.forecast_incomplete_months)}.`);
+  if (m.installment_known === false) warnings.push("L’échéancier ne peut pas être calculé. Les indicateurs dépendant du nouveau crédit sont indisponibles.");
+  if (m.tpe_safety_ok === false) warnings.push("L’échéance dépasse la capacité restante après retenue de prudence.");
+  if (m.debt_service_reconciled === false) warnings.push("Le total des mensualités détaillées diffère de la dette mensuelle déclarée.");
+  const stress = m.stress_assumptions as { missing_bases?: string[] } | undefined;
+  if (stress?.missing_bases?.length) warnings.push("Le scénario sous stress est incomplet. Vérifier les bases des hypothèses.");
+  return warnings;
+}
+
+function CapacityBridge({ analysis: a, currency }: { analysis: FinancialAnalysis; currency: string }) {
+  const m = a.metrics;
+  const context = a.calculation_context;
+  const corp = a.client_type === "CORPORATE";
+  const group = a.client_type === "PROFESSIONAL";
+  const n = (key: string) => numeric(m[key]);
+  const money = (key: string) => formatMoney(n(key), currency);
   const capacitySources: Record<string, string> = {
     company_cash_flow: "Trésorerie de l’entreprise avant service de la dette",
     company_prudent: "Minimum entre la trésorerie avant dette et le surplus prévisionnel",
     group_capacity: "Ressources du groupement après charges",
     household_income: "Revenus pondérés du ménage après charges",
     campaign: "Surplus de campagne mensualisé et autres ressources retenues pour ce profil",
-    creation_forecast: "Prévision de création de l’activité, après charges du ménage",
+    creation_forecast: "Excédent prévisionnel de la nouvelle activité",
   };
   const capacitySource = capacitySources[String(m.repayment_capacity_basis)];
+  const termLoan = m.cash_effort_basis === "term_average_with_maturity_check" || ["IN_FINE", "BULLET"].includes(context?.mechanism || "");
+  const forecast = m.repayment_capacity_basis === "creation_forecast";
+  const campaign = m.repayment_capacity_basis === "campaign";
+  const monthlyRows: [string, string][] = [];
+  if (forecast) {
+    monthlyRows.push(["Encaissements prévisionnels", formatMoney(a.projected_monthly_inflows, currency)],
+      ["Sorties prévisionnelles hors service de dette", formatMoney(a.projected_monthly_outflows, currency)],
+      ["Excédent de la prévision", money("forecast_monthly_surplus")]);
+    if (!corp && !group) monthlyRows.push(["Charges du ménage", money("household_charges_monthly")]);
+  } else if (campaign) {
+    monthlyRows.push(["Surplus de campagne mensualisé", money("campaign_monthly_surplus")]);
+    if (group) monthlyRows.push(
+      ["Cotisations des membres", money("monthly_collective_contributions")],
+      ["Autres recettes collectives", money("monthly_collective_other_income")],
+      ["Charges de fonctionnement du groupement", money("monthly_collective_operating_expenses")],
+    );
+    if (corp || group) monthlyRows.push(["Flux total disponible avant dette", money("repayment_cash_flow")]);
+    else monthlyRows.push(["Revenus retenus, campagne comprise", money("weighted_income")], ["Charges du ménage", money("household_charges_monthly")]);
+  } else if (corp) {
+    monthlyRows.push(["Trésorerie historique avant dette", money("cash_before_debt")]);
+    if (m.repayment_capacity_basis === "company_prudent") monthlyRows.push(["Flux prudent retenu après comparaison avec la prévision", money("repayment_cash_flow")]);
+  } else if (group) {
+    monthlyRows.push(["Total des recettes collectives", money("collective_income")], ["Dont cotisations des membres", money("monthly_collective_contributions")], ["Charges collectives", money("collective_charges")]);
+  } else {
+    monthlyRows.push(["Revenus déclarés", money("declared_income")], ["Revenus retenus après pondération", money("weighted_income")], ["Charges du ménage", money("household_charges_monthly")]);
+  }
+  monthlyRows.push(
+    ["Dette existante à rembourser", money("existing_debt_monthly")],
+    ["Capacité avant le nouveau prêt", money("repayment_capacity")],
+    [termLoan ? "Nouveau prêt · effort mensuel moyen hors épargne" : "Nouveau prêt · équivalent mensuel de l’échéance maximale hors épargne", money("installment")],
+    ["Épargne obligatoire mensualisée", money("monthly_savings")],
+    ["Effort total, dettes et épargne comprises", money("total_cash_effort")],
+    [corp || group ? "Marge disponible après crédit et épargne" : "Reste à vivre après crédit et épargne", money("safety_margin")],
+  );
+  return <div className="analysis-block">
+    {capacitySource && <p className="muted small">{capacitySource}.</p>}
+    <ReadTable caption="Calcul de la capacité mensuelle" headers={["Rubrique", "Montant par mois"]} rows={monthlyRows} />
+    {campaign && <p className="muted small">Surplus de {money("campaign_surplus")} réparti sur {String(m.campaign_duration_months ?? "—")} mois.</p>}
+    {group && !forecast && n("largest_contribution_monthly") != null && n("safety_margin") != null &&
+      <p>Marge mensuelle en cas de défaillance du principal cotisant · {formatMoney(Number(m.safety_margin) - Number(m.largest_contribution_monthly), currency)}.</p>}
+    {context && <p className="muted small">{context.legacy ? "Recalcul indicatif avec les règles disponibles" : context.frozen ? "Règles conservées à la soumission" : "Conditions actuelles du dossier"} · {formatDate(context.calculated_at)} · montant {context.amount_label} {formatMoney(context.amount, currency)} · {context.duration_months} mois · {CREDIT_LABELS.periodicity[context.periodicity] || context.periodicity} · {CREDIT_LABELS.repayment_mechanism[context.mechanism] || context.mechanism}.
+      {context.rates?.interest_rate != null && ` Taux annuel de ${context.rates.interest_rate} %. Épargne obligatoire de ${context.rates.mandatory_savings_rate ?? 0} % du capital par échéance.`}</p>}
+    {context?.legacy && <p className="form-error">Les règles de la décision initiale ne sont pas archivées. Les indicateurs enregistrés figurent dans la comparaison historique.</p>}
+    {termLoan && <p className={m.forecast_calendar_funded === true ? "muted small" : "form-error"}>
+      {m.forecast_calendar_funded === true ? "Le calendrier prévisionnel couvre le capital à terme." : m.forecast_calendar_funded === false ? "La trésorerie devient négative avant ou à l’échéance finale." : "Le financement du capital à terme reste à établir sur un calendrier complet."}
+    </p>}
+  </div>;
+}
+
+export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentCycle }: { analysis: FinancialAnalysis; currency: string; part: "topics" | "indicators" | "capacity" | "evidence"; paymentCycle?: { client: number | null; supplier: number | null } }) {
+  if (part === "capacity") return <CapacityBridge analysis={a} currency={currency} />;
+  const m = a.metrics;
+  const context = a.calculation_context;
   const n = (key: string) => numeric(m[key]);
   const money = (key: string) => formatMoney(n(key), currency);
   const corp = a.client_type === "CORPORATE";
@@ -521,33 +682,23 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     hasSideActivity: a.has_side_activity,
     statementBasis: corp ? resolveStatementBasis(a.analysis_details) : "RECONSTITUTED",
   });
-  const context = a.calculation_context;
   const period = ({ MONTHLY: "mois", QUARTERLY: "trimestre", ANNUAL: "année" } as Record<string, string>)[a.reference_period] || a.reference_period;
   const format = (value: unknown, type = "money") => value == null || value === "" ? "Non renseigné"
     : type === "bool" ? (value ? "Oui" : "Non")
     : type === "text" ? String(value)
-    : type === "count" ? String(value)
+    : type === "count" ? numeric(value)?.toLocaleString("fr-FR", { maximumFractionDigits: 2 }) ?? "—"
     : type === "percent" ? `${numeric(value)?.toLocaleString("fr-FR") ?? "—"} %`
     : formatMoney(numeric(value), currency);
   const fields = (items: Field[]) => <dl className="def-list two">{items.map(([key, label, type]) => <div key={key}><dt>{label}</dt><dd>{format(a[key], type)}</dd></div>)}</dl>;
   const card = (label: string, key: string) => <div className="metric" key={key}><span className="metric-label">{label}</span><span className="metric-value">{money(key)}</span></div>;
   const rows = Array.isArray(m.forecast_rows) ? m.forecast_rows as Record<string, unknown>[] : [];
-  const warnings: string[] = [];
-  if (context?.employment_expiry_before_maturity && (path === "SALARY" || path === "MIXED")) warnings.push("Le CDD prend fin avant la dernière échéance. Vérifiez la source de remboursement au-delà de la fin du contrat.");
-  if (numeric(m.statement_result_gap) != null && Number(m.statement_result_gap) !== 0) warnings.push(`Résultat calculé moins résultat lu dans les états : ${money("statement_result_gap")}. Rapprochez ces montants avant soumission.`);
-  if (Array.isArray(m.forecast_missing_months) && m.forecast_missing_months.length) warnings.push(`Mois absents du plan de trésorerie : ${m.forecast_missing_months.join(", ")}.`);
-  if (Array.isArray(m.forecast_incomplete_months) && m.forecast_incomplete_months.length) warnings.push(`Encaissements ou sorties à renseigner pour : ${m.forecast_incomplete_months.join(", ")}.`);
-  if (m.installment_known === false) warnings.push("Échéancier non calculable : les indicateurs dépendant de la nouvelle échéance sont indisponibles. Vérifier les conditions du crédit.");
-  if (m.income_positive === false) warnings.push("Revenu retenu nul ou négatif : le taux d'endettement n'est pas interprétable et la capacité ne peut pas être qualifiée favorable.");
-  if (a.flags.capacity_ok === false) warnings.push("Les ressources disponibles ne couvrent pas l'effort total du crédit après charges et dettes existantes.");
-  if (["FAVORABLE", "CONDITIONAL"].includes(a.recommendation) && (a.flags.capacity_ok === false || a.flags.dscr_ok === false || m.income_positive === false)) warnings.push("Divergence avec l'avis enregistré : l'analyste a donné un avis favorable ou favorable sous conditions, mais le recalcul signale une capacité ou une couverture du service de la dette insuffisante. L'avis enregistré et les résultats recalculés doivent être rapprochés avant une nouvelle décision.");
-  if (m.tpe_safety_ok === false) warnings.push("La nouvelle échéance dépasse la capacité restante après retenue de prudence. Le taux d'endettement de la filiale reste le critère de décision.");
+  const forecastInputs = new Map(detailRows(a.analysis_details, "cashflow").map((row) => [row.month, row]));
 
   const cashBasis = m.dscr_basis === "forecast" ? "prévision de création" : m.dscr_basis === "campaign" ? "campagne" : "flux d’exploitation";
   const coverageRatio = { key: "global_dscr", label: `DSCR global · ${cashBasis}`, formula: `Trésorerie retenue avant dette ${money("repayment_cash_flow")} / service global ${money("global_debt_service")} par mois`, unit: "×", threshold: "min_dscr", min: true, flag: "dscr_ok" };
   const specs: { key: string; label: string; formula: string; unit?: string; threshold?: string; min?: boolean; flag?: string }[] = corp ? [
     coverageRatio,
-    { key: "dscr_stress", label: "DSCR sous stress", formula: "Flux disponible sous baisse du CA, hausse des achats et retard clients / service global", unit: "×", threshold: "min_dscr", min: true, flag: "dscr_stress_ok" },
+    { key: "dscr_stress", label: "DSCR sous stress", formula: "Flux disponible selon les hypothèses appliquées / service global mensuel", unit: "×", threshold: "min_dscr", min: true, flag: "dscr_stress_ok" },
     { key: "financial_autonomy", label: "Autonomie financière", formula: "Fonds propres reconstitués / actif × 100", unit: "%", threshold: "min_financial_autonomy", min: true, flag: "autonomy_ok" },
     { key: "gearing", label: "Gearing brut", formula: "Encours financier (hors comptes d'associés) / fonds propres positifs", unit: "×", threshold: "max_gearing", flag: "gearing_ok" },
     { key: "current_ratio", label: "Liquidité générale", formula: "Actif courant / passif courant (part financière court terme incluse)", unit: "×", threshold: "min_current_ratio", min: true, flag: "current_ratio_ok" },
@@ -599,8 +750,11 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   const balanceExtras = supplementList(["opening_receivables", "opening_supplier_debt", "declared_equity", "bfr_change", "maintenance_investment"]);
   const stockExtra = supplementList(["opening_stock"]);
   const forecastExtra = supplementList(["opening_cash_balance"]);
-  const hasStatement = [a.turnover, a.turnover_prev, a.net_result, a.net_result_prev].some((value) => value != null && value !== "" && Number(value) !== 0);
-  const hasHistory = detailRows(a.analysis_details, "history").length > 0;
+  const history = detailRows(a.analysis_details, "history");
+  const hasHistory = history.length > 0;
+  const hasStatement = (path === "RECONSTITUTED" || path === "ACTIVITY" || path === "MIXED") &&
+    ([a.turnover_prev, a.net_result_prev].some((value) => numeric(value) != null && Number(value) !== 0) ||
+     history.some((row) => numeric(row.turnover) != null || numeric(row.net_result) != null));
   const hasSales = detailRows(a.analysis_details, "products").length > 0 || detailRows(a.analysis_details, "sales_observations").length > 0 || n("tpe_monthly_sales") != null || numeric(a.analysis_details?.sales_control_monthly) != null || !!detailText("business_model") || !!detailText("sales_verification") || m.tpe_sales_aligned === false || m.sales_reconciled === false || m.product_details_complete === false;
   const hasProductionStock = PRODUCTION_STOCKS.some((stock) => numeric(a.analysis_details?.[stock.key]) != null);
   const hasStock = detailRows(a.analysis_details, "stocks").length > 0 || !!detailText("stock_risks") || !!stockExtra || hasProductionStock || a.stock_count_verified === true || m.stock_reconciled === false || m.stock_details_complete === false;
@@ -610,7 +764,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   const externalCredits = savedExternalCredits(a.analysis_details).filter(identifiesLoan);
   const hasExistingDebt = !externalCredits.length && (!!a.existing_debt_institution || Number(a.existing_debt_initial_amount) > 0 || Number(a.existing_debt_monthly) > 0 || Number(a.ongoing_credit_balance) > 0);
   const hasBureau = a.credit_bureau_checked || a.has_payment_incidents || a.active_loans_count > 0 || !!a.incidents_comment || !!detailText("bureau_reference") || !!detailText("bureau_discrepancies");
-  const hasDebts = detailRows(a.analysis_details, "debts").length > 0 || externalCredits.length > 0 || hasExistingDebt || hasBureau || a.prior_loans_count > 0 || m.debt_details_complete === false || m.outstanding_reconciled === false || (!hasBank && !!bankBehavior);
+  const hasDebts = detailRows(a.analysis_details, "debts").length > 0 || externalCredits.length > 0 || hasExistingDebt || hasBureau || a.prior_loans_count > 0 || m.debt_details_complete === false || m.debt_service_reconciled === false || m.outstanding_reconciled === false || (!hasBank && !!bankBehavior);
   const hasForecast = n("forecast_opening_balance") != null || !!forecastExtra || rows.length > 0 || detailRows(a.analysis_details, "cashflow").length > 0 || numeric(a.projected_monthly_inflows) != null && Number(a.projected_monthly_inflows) !== 0 || numeric(a.projected_monthly_outflows) != null && Number(a.projected_monthly_outflows) !== 0 || !!a.cashflow_comment || !!detailText("seasonality") || m.forecast_service_reconciled === false;
   const modeSentence = [
     a.analysis_details?.cash_detail_mode === "DETAIL" ? "Trésorerie : détail, zéro compris." : a.analysis_details?.cash_detail_mode === "LEGACY" ? "Trésorerie : agrégat historique." : a.analysis_details?.cash_detail_mode ? "Trésorerie : détail non nul, sinon agrégat historique." : "",
@@ -623,6 +777,92 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   const activityMargin = retainedActivityMargin(a.analysis_details?.products, a.activity_turnover, a.activity_expenses);
   const groupOpen = group && groupActivityOpen(a.analysis_details, a.group_activity_turnover, a.group_activity_expenses);
   const groupStatements = groupOpen && resolveStatementBasis(a.analysis_details) === "STATEMENTS";
+  const statementPeriod = m.statement_period as { start?: string; end?: string; months?: number; comparable?: boolean | null } | undefined;
+  const evidence = <>
+    <div className="analysis-block">
+      {corp && <div className="metric-grid">
+        <div className="metric"><span className="metric-label">Chiffre d’affaires de la période</span><span className="metric-value">{formatMoney(a.turnover, currency)}</span></div>
+        <div className="metric"><span className="metric-label">Résultat de la période</span><span className="metric-value">{formatMoney(a.net_result, currency)}</span></div>
+      </div>}
+      {corp && <p className="muted small">
+        {statementPeriod?.start && statementPeriod.end ? `Exercice du ${formatDate(statementPeriod.start)} au ${formatDate(statementPeriod.end)}.` : `Période de référence du dossier · ${period}.`}
+        {statementPeriod?.comparable === false && " Les périodes sont de durées différentes, incomplètement datées ou se chevauchent. La variation entre ces exercices est indisponible."}
+      </p>}
+      {n("tpe_safety_pct") != null && <>
+        <h5>Retenue de prudence</h5>
+        <p className="muted small">Base : capacité avant le nouveau crédit, dettes existantes déjà déduites. Les échéances en cours ne sont pas retirées une seconde fois. Cette retenue n'est pas le taux d'endettement.</p>
+        <div className="metric-grid">
+          {card(`Retenue ${n("tpe_safety_pct")} %`, "tpe_safety_provision")}
+          {card("Disponible pour la nouvelle échéance", "tpe_safety_available")}
+          <div className={`metric ${m.tpe_safety_ok === true ? "metric-ok" : m.tpe_safety_ok === false ? "metric-warn" : ""}`}><span className="metric-label">Couverture de la nouvelle échéance</span><span className="metric-value">{n("tpe_safety_coverage") == null ? "—" : `${n("tpe_safety_coverage")} ×`}</span></div>
+        </div>
+      </>}
+      {corp && n("equity_gap") != null && <div className="metric-grid">{card("Écart fonds propres reconstitués − déclarés", "equity_gap")}</div>}
+      {!corp && !group && (a.has_side_activity || a.individual_profile === "INDEPENDANT" || a.individual_profile === "MIXTE") && <div className="metric-grid">{card("Résultat net d'activité / mois avant pondération", "activity_net")}{card("Actif de l'activité", "activity_assets")}{card("BFR simplifié de l'activité", "activity_working_capital_need")}</div>}
+      {(path === "RECONSTITUTED" || path === "ACTIVITY" || path === "MIXED" || (path === "GROUP" && groupOpen && !groupStatements)) && (a.analysis_details?.sales_method || purchaseMethodCodes(a.analysis_details).length > 0 || n("tpe_monthly_sales") != null || detailRows(a.analysis_details, "suppliers").length > 0 || detailRows(a.analysis_details, "purchase_history").length > 0 || detailRows(a.analysis_details, "supplier_payments").length > 0 || !!detailText("purchase_comment")) && <>
+        <h5>Reconstitution TPE</h5>
+        <p className="muted small">Méthode de ventes : {({ CAHIER: "cahier ou factures", BANK: "relevés ou Mobile Money", THREE_DAYS: "trois jours observés", HYPOTHESIS: "trois hypothèses", STOCK: "inventaire", OTHER: "autre" } as Record<string, string>)[String(a.analysis_details?.sales_method || "")] || "non utilisée"}. Méthode d&apos;achats : {purchaseMethodCodes(a.analysis_details).filter((code) => !(informalActivity && (code === "INVOICES" || code === "LEDGER"))).map((code) => PURCHASE_METHOD_LABELS[code]).join(", ") || "non utilisée"}.</p>
+        <div className="metric-grid">
+          {card("CA journalier retenu", "tpe_retained_daily_sales")}
+          {card("CA mensuel retenu", "tpe_monthly_sales")}
+          {card("CA déclaré ramené au mois", "tpe_declared_monthly_sales")}
+          {card("Écart de chiffre d'affaires", "tpe_sales_gap")}
+          {card("Achats mensuels retenus", "tpe_monthly_purchases")}
+          {n("tpe_purchases_invoices") != null && card("Achats selon les factures", "tpe_purchases_invoices")}
+          {n("tpe_purchases_ledger") != null && card("Achats selon le cahier", "tpe_purchases_ledger")}
+          {n("tpe_purchases_cost_rate") != null && card("Achats selon le taux de coût", "tpe_purchases_cost_rate")}
+          {card("Achats déclarés ramenés au mois", "tpe_declared_monthly_purchases")}
+        </div>
+        {detailRows(a.analysis_details, "suppliers").length > 0 && <div className="table-scroll"><table className="table"><thead><tr><th scope="col">Fournisseur</th><th scope="col">Lieu</th><th scope="col">Produit</th><th scope="col">Part</th><th scope="col">Montant</th><th scope="col">Paiement</th><th scope="col">Délai</th></tr></thead><tbody>{detailRows(a.analysis_details, "suppliers").map((row, index) => <tr key={index}><td>{row.name || "—"}</td><td>{row.place || "—"}</td><td>{row.product || "—"}</td><td>{row.share ? `${row.share} %` : "—"}</td><td>{moneyCell(numeric(row.amount), currency)}</td><td>{row.payment_mode === "CASH" ? "Comptant" : row.payment_mode === "CREDIT" ? "À crédit" : "—"}</td><td>{row.delay_days ? `${row.delay_days} j` : "—"}</td></tr>)}</tbody></table></div>}
+        {detailRows(a.analysis_details, "supplier_payments").length > 0 && <>
+          <p className="subsection-label">Paiement fournisseurs</p>
+          <SupplierPaymentTable rows={detailRows(a.analysis_details, "supplier_payments")} mode={detailText("analysis_period_mode")} start={detailText("analysis_period_start")} end={detailText("analysis_period_end")} currency={currency} />
+        </>}
+        {detailRows(a.analysis_details, "purchase_history").length > 0 && <>
+          <p className="subsection-label">Historique des achats{(detailText("purchase_period_start") || detailText("purchase_period_end")) ? ` · ${formatDate(detailText("purchase_period_start"))} – ${formatDate(detailText("purchase_period_end"))}` : ""}</p>
+          <PurchaseHistoryTable rows={detailRows(a.analysis_details, "purchase_history")} start={detailText("purchase_period_start")} end={detailText("purchase_period_end")} mode={detailText("analysis_period_mode")} currency={currency} />
+        </>}
+        <Note label="Commentaire sur les achats" text={detailText("purchase_comment")} />
+        {n("tpe_margin_rate_pct") != null && <p className="muted small">Taux de marge issu des fiches produits : {n("tpe_margin_rate_pct")} %. Taux de coût : {n("tpe_cost_rate_pct") ?? "—"} %.</p>}
+        {n("tpe_tmc_total") != null && <div className="metric-grid">{card("TMC total des institutions", "tpe_tmc_total")}{card("Soldes bancaires détaillés", "tpe_bank_balance_total")}{card("Moyenne des TMC mensuels", "tpe_average_tmc")}</div>}
+      </>}
+      {(path === "RECONSTITUTED" || path === "ACTIVITY" || path === "MIXED" || (path === "GROUP" && groupOpen && !groupStatements)) && <div className="metric-grid">{card("Écart ventes reconstituées − CA déclaré", "sales_gap")}{card("Écart inventaire net − stock déclaré", "stock_gap")}{card("Écart encours détaillés − encours déclaré", "outstanding_gap")}{card("Impayés détaillés", "detailed_debt_arrears")}{card("Marge reconstituée par produits", "reconstituted_margin")}</div>}
+      {!!rows.length && <div className="metric-grid">{card("Trésorerie d'ouverture", "forecast_opening_balance")}{card("Plus faible flux mensuel", "forecast_lowest_flow")}{card("Plus faible solde de clôture", "forecast_lowest_balance")}{card("Trésorerie de clôture finale", "forecast_closing_balance")}</div>}
+      {!!rows.length && <p className="muted small">Mois à flux négatif : {n("forecast_negative_flow_months") ?? "—"}. Mois à trésorerie de clôture négative : {n("forecast_cash_deficit_months") ?? "Non calculable"}.</p>}
+
+    </div>
+    <FormulaDisclosure>
+      <h4 className="subsection-title">Formules, seuils et interprétation</h4>
+      <p className="muted small">« — » indique une donnée absente, une base non positive ou un calcul non applicable, jamais un zéro implicite. Les seuils sont ceux du dossier.</p>
+      <div className="table-scroll"><table className="table"><thead><tr>{["Indicateur", "Valeur", "Base de calcul", "Seuil", "Lecture"].map((label) => <th scope="col" key={label}>{label}</th>)}</tr></thead><tbody>{specs.map((spec) => {
+        const value = n(spec.key);
+        const threshold = spec.threshold ? a.thresholds?.[spec.threshold] : undefined;
+        const status = spec.flag ? m.flags?.[spec.flag] : undefined;
+        return <tr key={spec.key}><th scope="row">{spec.label}</th><td>{spec.unit ? value == null ? "—" : `${value.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} ${spec.unit}` : formatMoney(value, currency)}</td><td>{spec.formula}</td><td>{threshold == null ? "Non défini" : `${spec.min ? "≥" : "≤"} ${threshold.toLocaleString("fr-FR")} ${spec.unit || currency}`}</td><td>{status === false ? "Non conforme" : status === true ? "Conforme" : value == null ? "Non calculable" : "Informatif"}</td></tr>;
+      })}</tbody></table></div>
+    </FormulaDisclosure>
+    {a.recorded_indicators && <div className="analysis-block">
+      <h4 className="subsection-title">Comparaison avec les derniers indicateurs enregistrés</h4>
+      <p className="muted small">Enregistrement du {formatDate(a.recorded_indicators.updated_at)}. La consultation affiche les calculs courants sans réécrire cet historique.</p>
+      <div className="table-scroll"><table className="table">
+        <thead><tr><th scope="col">Indicateur</th><th scope="col">Enregistré</th><th scope="col">Calcul courant</th></tr></thead>
+        <tbody>{([
+          ["new_installment", "Échéance institution maximale, hors épargne"],
+          ["repayment_capacity", "Capacité mensuelle avant nouveau crédit"],
+          ["debt_ratio", corp ? "Dettes totales / actif (%)" : "Service de la dette / revenu retenu (%)"],
+          ["dscr", "Couverture du service de la dette (×)"],
+          ["internal_score", "Score (/100)"],
+        ] as const).filter(([key]) => key !== "dscr" || corp || group || ["forecast", "campaign"].includes(String(m.dscr_basis))).map(([key, label]) => {
+          const kind = key === "new_installment" || key === "repayment_capacity" ? "money" : "count";
+          const recorded = a.recorded_indicators?.[key];
+          return <tr key={key}><th scope="row">{label}</th><td>{recorded == null ? "Non enregistré" : format(recorded, kind)}</td><td>{format(a[key], kind)}</td></tr>;
+        })}</tbody>
+      </table></div>
+    </div>}
+  </>;
+
+  if (part === "evidence") return evidence;
+  if (part === "indicators") return <><CapacityBridge analysis={a} currency={currency} />{financialAnalysisWarnings(a, currency).map((warning) => <p key={warning} className="form-error">{warning}</p>)}{evidence}</>;
   const showIndividualStatements = !corp && !group && (savedStatements.length > 0 || a.analysis_details?.statement_basis === "STATEMENTS");
   if (corp || showIndividualStatements || groupStatements) add("États financiers", <>
     {corp && showProductionIdentity && <div className="product-line">
@@ -851,7 +1091,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
 
   add("Exercice précédent", <>
     <p className="muted small">Les deux périodes du compte de résultat doivent avoir la même durée. Une case vide reste vide.</p>
-    <ComparativeTables analysis={a} currency={currency} only="statement" />
+    {hasStatement && <ComparativeTables analysis={a} currency={currency} only="statement" />}
     <ComparativeTables analysis={a} currency={currency} only="history" />
     {lineNotes("history", "period")}
   </>, hasStatement || hasHistory);
@@ -880,6 +1120,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     </dl>}
     {alert(m.debt_details_complete === false, "Des lignes d'engagements sont incomplètes. Le total reste inconnu ; compléter les montants, y compris les zéros vérifiés.")}
     {alert(m.outstanding_reconciled === false, "Écart à expliquer : engagements détaillés et encours déclaré.")}
+    {alert(m.debt_service_reconciled === false, "Le total des mensualités détaillées diffère de la mensualité déclarée.")}
     {hasBureau && <dl className="def-list two">
       <div><dt>Engagements externes renseignés</dt><dd>{a.active_loans_count}</dd></div>
       <div><dt>Centrale des risques / BIC</dt><dd>{a.credit_bureau_checked ? `Consultée${a.credit_bureau_date ? ` le ${shortDate(a.credit_bureau_date)}` : ""}` : "Non consultée"}</dd></div>
@@ -907,10 +1148,24 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     {forecastExtra}
     {!!rows.length && <>
       <ForecastChart rows={rows} currency={currency} />
-      <div className="table-scroll"><table className="table"><caption>Plan mensuel, dette et investissement déduits ; comparaison à l'échéancier simulé sur les mois saisis</caption><thead><tr>{["Mois", "Ouverture", "Flux net", "Clôture", "Nouveau crédit saisi", "Échéancier attendu", "Écart"].map((label, index) => <th scope="col" key={`${label}-${index}`}>{label}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={index}><td>{String(row.month || "Mois manquant")}</td>{["opening", "net_flow", "closing", "new_service", "expected_new_service", "service_gap"].map((key) => <td key={key} className="num">{formatMoney(numeric(row[key]), currency)}</td>)}</tr>)}</tbody></table></div>
+      <ReadTable
+        caption="Trésorerie mensuelle et rapprochement avec l’échéancier du nouveau prêt"
+        headers={["Mois", "Ouverture", "Encaissements", "Sorties d’exploitation", "Investissement", "Dette existante", "Nouveau crédit saisi", "Flux net", "Clôture", "Échéancier attendu", "Écart d’échéance"]}
+        rows={rows.map((row) => {
+          const month = String(row.month || "");
+          const input = forecastInputs.get(month);
+          return [month || "Mois manquant", moneyCell(numeric(row.opening), currency),
+            moneyCell(numeric(input?.inflows), currency), moneyCell(numeric(input?.outflows), currency),
+            moneyCell(numeric(input?.investment) ?? (input ? 0 : null), currency),
+            moneyCell(numeric(input?.existing_service) ?? (input && !Number(a.existing_debt_monthly) ? 0 : null), currency),
+            ...["new_service", "net_flow", "closing", "expected_new_service", "service_gap"].map((key) => moneyCell(numeric(row[key]), currency))];
+        })}
+      />
       {lineNotes("cashflow", "month")}
     </>}
     {!rows.length && <FinancialAnalysisDetails name="cashflow" value={a.analysis_details || {}} currency={currency} expanded />}
+    {Array.isArray(m.forecast_missing_months) && m.forecast_missing_months.length > 0 && <p className="form-error">Mois à ajouter au plan · {m.forecast_missing_months.join(", ")}.</p>}
+    {Array.isArray(m.forecast_incomplete_months) && m.forecast_incomplete_months.length > 0 && <p className="form-error">Flux à compléter · {m.forecast_incomplete_months.join(", ")}.</p>}
     <Note label="Saisonnalité" text={detailText("seasonality")} />
     <Note label="Commentaire sur la trésorerie" text={a.cashflow_comment || ""} />
     {alert(rows.length > 0 && m.forecast_opening_balance == null, "Trésorerie cumulée indisponible : le solde d'ouverture ou un mois successif manque. Un flux négatif n'est pas nécessairement un solde de trésorerie négatif.")}
@@ -1025,106 +1280,8 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     {leftovers.map(([key, value]) => <Note key={key} label={key} text={String(value)} />)}
   </>, true);
 
-  const topics = <>
+  return <>
     <Note label="Autres détails du contexte" text={detailText("analysis_context_comment")} />
     {blocks.map((block) => <Theme key={block.title} title={block.title}>{block.body}</Theme>)}
   </>;
-
-
-  const indicators = <>
-    <div className="analysis-block">
-      <h4 className="subsection-title">Synthèse de capacité — montants mensuels</h4>
-      {capacitySource && <p className="muted small">Base du calcul courant de la capacité : {capacitySource}. Les dettes existantes sont déduites.</p>}
-      {m.dscr_basis === "missing_forecast" && <p className="form-error">La création d’activité exige une prévision. Complétez les entrées et sorties pour valider la capacité.</p>}
-      {context && <p className="muted small">{context.legacy ? "Recalcul indicatif d'un dossier historique" : context.frozen ? "Recalcul selon les règles conservées à la soumission" : "Calcul selon les conditions actuelles du dossier"} du {formatDate(context.calculated_at)} · montant {context.amount_label} : {formatMoney(context.amount, currency)} · durée {context.duration_months} mois · {CREDIT_LABELS.periodicity[context.periodicity] || context.periodicity} · {CREDIT_LABELS.repayment_mechanism[context.mechanism] || context.mechanism}.
-        {context.rates.interest_rate != null && ` Taux annuel ${context.rates.interest_rate} %, épargne obligatoire ${context.rates.mandatory_savings_rate ?? 0} % du capital par échéance.`}</p>}
-      {context?.legacy && <p className="form-error" role="note">Les règles utilisées lors de la décision initiale n'ont pas été archivées pour ce dossier historique. Ce recalcul ne reconstitue pas la décision passée ; les indicateurs enregistrés sont consultables séparément ci-dessous.</p>}
-      <div className="metric-grid">
-        {corp ? <>
-          <div className="metric"><span className="metric-label">CA / {period}</span><span className="metric-value">{formatMoney(a.turnover, currency)}</span></div>
-          <div className="metric"><span className="metric-label">{path === "STATEMENTS" ? "Résultat de l'exercice retenu" : "Résultat reconstitué"} / {period}</span><span className="metric-value">{formatMoney(a.net_result, currency)}</span></div>
-          <div className={`metric ${a.flags.dscr_ok === true ? "metric-ok" : a.flags.dscr_ok === false ? "metric-warn" : ""}`}><span className="metric-label">DSCR global</span><span className="metric-value">{n("global_dscr") == null ? "—" : `${n("global_dscr")} ×`}</span></div>
-        </> : group ? <>
-          <div className="metric"><span className="metric-label">Membres / cotisants actifs</span><span className="metric-value">{a.members_count ?? "—"} / {a.active_contributing_members ?? "—"}</span></div>
-          {card("Recettes collectives / mois", "collective_income")}
-          {card("Charges collectives / mois", "collective_charges")}
-        </> : <>{card("Revenus déclarés / mois", "declared_income")}{card("Revenus retenus après pondération / mois", "weighted_income")}{card("Charges du ménage / mois", "household_charges_monthly")}</>}
-        {m.dscr_basis === "forecast" && !corp && <div className={`metric ${a.flags.dscr_ok === true ? "metric-ok" : a.flags.dscr_ok === false ? "metric-warn" : ""}`}><span className="metric-label">DSCR sur la prévision</span><span className="metric-value">{n("global_dscr") == null ? "—" : `${n("global_dscr")} ×`}</span></div>}
-        {card("Capacité avant nouveau crédit, dette existante déduite", "repayment_capacity")}
-        {card("Équivalent mensuel de la nouvelle échéance institution maximale", "installment")}
-        {card("Épargne obligatoire — équivalent mensuel", "monthly_savings")}
-        {card("Effort total : dettes existantes + nouveau crédit + épargne", "total_cash_effort")}
-        <div className={`metric ${a.flags.capacity_ok === true ? "metric-ok" : a.flags.capacity_ok === false ? "metric-warn" : ""}`}><span className="metric-label">{corp || group ? "Marge de trésorerie après crédit" : "Reste à vivre après crédit et épargne"}</span><span className="metric-value">{money("safety_margin")}</span><small>{a.flags.capacity_ok == null ? "Non calculable" : a.flags.capacity_ok ? "Effort couvert" : "Effort non couvert"}</small></div>
-        {card("Effort moyen sur la durée (hors dettes existantes)", "average_monthly_cash_payment")}
-        {card("Pic d'échéance du nouveau crédit, épargne comprise", "peak_cash_payment")}
-        {group && m.repayment_capacity_basis !== "creation_forecast" && n("largest_contribution_monthly") != null && n("safety_margin") != null &&
-          <div className="metric"><span className="metric-label">Marge mensuelle si le principal cotisant cesse de payer</span><span className="metric-value">{formatMoney(Number(m.safety_margin) - Number(m.largest_contribution_monthly), currency)}</span></div>}
-      </div>
-      {["IN_FINE", "BULLET"].includes(context?.mechanism || "") && <p className={m.forecast_calendar_funded === true ? "muted small" : "form-error"}>
-        {m.forecast_calendar_funded === true ? "Capital à terme couvert par la trésorerie prévisionnelle datée." : m.forecast_calendar_funded === false ? "La trésorerie prévisionnelle devient négative avant ou à l’échéance finale." : "Le financement du capital à terme reste à établir sur le calendrier complet."}</p>}
-      {m.repayment_capacity_basis === "campaign" && <p className="muted small">Le surplus de campagne de {money("campaign_surplus")} est réparti sur {String(m.campaign_duration_months ?? "—")} mois, soit {money("campaign_monthly_surplus")} par mois. Pour une personne physique, ce montant entre dans le revenu retenu et le taux d&apos;endettement.</p>}
-      {n("tpe_safety_pct") != null && <>
-        <h5>Retenue de prudence</h5>
-        <p className="muted small">Base : capacité avant le nouveau crédit, dettes existantes déjà déduites. Les échéances en cours ne sont pas retirées une seconde fois. Cette retenue n'est pas le taux d'endettement.</p>
-        <div className="metric-grid">
-          {card(`Retenue ${n("tpe_safety_pct")} %`, "tpe_safety_provision")}
-          {card("Disponible pour la nouvelle échéance", "tpe_safety_available")}
-          <div className={`metric ${m.tpe_safety_ok === true ? "metric-ok" : m.tpe_safety_ok === false ? "metric-warn" : ""}`}><span className="metric-label">Couverture de la nouvelle échéance</span><span className="metric-value">{n("tpe_safety_coverage") == null ? "—" : `${n("tpe_safety_coverage")} ×`}</span></div>
-        </div>
-      </>}
-      {corp && <div className="metric-grid">{card("Flux mensuel avant dette, après ajustements renseignés", "cash_before_debt")}{card("Flux mensuel prudent retenu pour le DSCR", "repayment_cash_flow")}{card("Écart fonds propres reconstitués − déclarés", "equity_gap")}</div>}
-      {!corp && !group && (a.has_side_activity || a.individual_profile === "INDEPENDANT" || a.individual_profile === "MIXTE") && <div className="metric-grid">{card("Résultat net d'activité / mois avant pondération", "activity_net")}{card("Actif de l'activité", "activity_assets")}{card("BFR simplifié de l'activité", "activity_working_capital_need")}</div>}
-      {(path === "RECONSTITUTED" || path === "ACTIVITY" || path === "MIXED" || (path === "GROUP" && groupOpen && !groupStatements)) && (a.analysis_details?.sales_method || purchaseMethodCodes(a.analysis_details).length > 0 || n("tpe_monthly_sales") != null || detailRows(a.analysis_details, "suppliers").length > 0 || detailRows(a.analysis_details, "purchase_history").length > 0 || detailRows(a.analysis_details, "supplier_payments").length > 0 || !!detailText("purchase_comment")) && <>
-        <h5>Reconstitution TPE</h5>
-        <p className="muted small">Méthode de ventes : {({ CAHIER: "cahier ou factures", BANK: "relevés ou Mobile Money", THREE_DAYS: "trois jours observés", HYPOTHESIS: "trois hypothèses", STOCK: "inventaire", OTHER: "autre" } as Record<string, string>)[String(a.analysis_details?.sales_method || "")] || "non utilisée"}. Méthode d&apos;achats : {purchaseMethodCodes(a.analysis_details).filter((code) => !(informalActivity && (code === "INVOICES" || code === "LEDGER"))).map((code) => PURCHASE_METHOD_LABELS[code]).join(", ") || "non utilisée"}.</p>
-        <div className="metric-grid">
-          {card("CA journalier retenu", "tpe_retained_daily_sales")}
-          {card("CA mensuel retenu", "tpe_monthly_sales")}
-          {card("CA déclaré ramené au mois", "tpe_declared_monthly_sales")}
-          {card("Écart de chiffre d'affaires", "tpe_sales_gap")}
-          {card("Achats mensuels retenus", "tpe_monthly_purchases")}
-          {n("tpe_purchases_invoices") != null && card("Achats selon les factures", "tpe_purchases_invoices")}
-          {n("tpe_purchases_ledger") != null && card("Achats selon le cahier", "tpe_purchases_ledger")}
-          {n("tpe_purchases_cost_rate") != null && card("Achats selon le taux de coût", "tpe_purchases_cost_rate")}
-          {card("Achats déclarés ramenés au mois", "tpe_declared_monthly_purchases")}
-        </div>
-        {detailRows(a.analysis_details, "suppliers").length > 0 && <div className="table-scroll"><table className="table"><thead><tr><th scope="col">Fournisseur</th><th scope="col">Lieu</th><th scope="col">Produit</th><th scope="col">Part</th><th scope="col">Montant</th><th scope="col">Paiement</th><th scope="col">Délai</th></tr></thead><tbody>{detailRows(a.analysis_details, "suppliers").map((row, index) => <tr key={index}><td>{row.name || "—"}</td><td>{row.place || "—"}</td><td>{row.product || "—"}</td><td>{row.share ? `${row.share} %` : "—"}</td><td>{moneyCell(numeric(row.amount), currency)}</td><td>{row.payment_mode === "CASH" ? "Comptant" : row.payment_mode === "CREDIT" ? "À crédit" : "—"}</td><td>{row.delay_days ? `${row.delay_days} j` : "—"}</td></tr>)}</tbody></table></div>}
-        {detailRows(a.analysis_details, "supplier_payments").length > 0 && <>
-          <p className="subsection-label">Paiement fournisseurs</p>
-          <SupplierPaymentTable rows={detailRows(a.analysis_details, "supplier_payments")} mode={detailText("analysis_period_mode")} start={detailText("analysis_period_start")} end={detailText("analysis_period_end")} currency={currency} />
-        </>}
-        {detailRows(a.analysis_details, "purchase_history").length > 0 && <>
-          <p className="subsection-label">Historique des achats{(detailText("purchase_period_start") || detailText("purchase_period_end")) ? ` · ${formatDate(detailText("purchase_period_start"))} – ${formatDate(detailText("purchase_period_end"))}` : ""}</p>
-          <PurchaseHistoryTable rows={detailRows(a.analysis_details, "purchase_history")} start={detailText("purchase_period_start")} end={detailText("purchase_period_end")} mode={detailText("analysis_period_mode")} currency={currency} />
-        </>}
-        <Note label="Commentaire sur les achats" text={detailText("purchase_comment")} />
-        {n("tpe_margin_rate_pct") != null && <p className="muted small">Taux de marge issu des fiches produits : {n("tpe_margin_rate_pct")} %. Taux de coût : {n("tpe_cost_rate_pct") ?? "—"} %.</p>}
-        {n("tpe_tmc_total") != null && <div className="metric-grid">{card("TMC total des institutions", "tpe_tmc_total")}{card("Soldes bancaires détaillés", "tpe_bank_balance_total")}{card("Moyenne des TMC mensuels", "tpe_average_tmc")}</div>}
-      </>}
-      {(path === "RECONSTITUTED" || path === "ACTIVITY" || path === "MIXED" || (path === "GROUP" && groupOpen && !groupStatements)) && <div className="metric-grid">{card("Écart ventes reconstituées − CA déclaré", "sales_gap")}{card("Écart inventaire net − stock déclaré", "stock_gap")}{card("Écart encours détaillés − encours déclaré", "outstanding_gap")}{card("Impayés détaillés", "detailed_debt_arrears")}{card("Marge reconstituée par produits", "reconstituted_margin")}</div>}
-      {!!rows.length && <div className="metric-grid">{card("Trésorerie d'ouverture", "forecast_opening_balance")}{card("Plus faible flux mensuel", "forecast_lowest_flow")}{card("Plus faible solde de clôture", "forecast_lowest_balance")}{card("Trésorerie de clôture finale", "forecast_closing_balance")}</div>}
-      {!!rows.length && <p className="muted small">Mois à flux négatif : {n("forecast_negative_flow_months") ?? "—"}. Mois à trésorerie de clôture négative : {n("forecast_cash_deficit_months") ?? "Non calculable"}.</p>}
-      {warnings.map((warning) => <p className="form-error" role="status" key={warning}>{warning}</p>)}
-    </div>
-    <FormulaDisclosure>
-      <h4 className="subsection-title">Formules, seuils et interprétation</h4>
-      <p className="muted small">« — » indique une donnée absente, une base non positive ou un calcul non applicable, jamais un zéro implicite. Les seuils sont ceux du dossier.</p>
-      <div className="table-scroll"><table className="table"><thead><tr>{["Indicateur", "Valeur", "Base de calcul", "Seuil", "Lecture"].map((label) => <th scope="col" key={label}>{label}</th>)}</tr></thead><tbody>{specs.map((spec) => {
-        const value = n(spec.key);
-        const threshold = spec.threshold ? a.thresholds[spec.threshold] : undefined;
-        const status = spec.flag ? m.flags[spec.flag] : undefined;
-        return <tr key={spec.key}><th scope="row">{spec.label}</th><td>{spec.unit ? value == null ? "—" : `${value.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} ${spec.unit}` : formatMoney(value, currency)}</td><td>{spec.formula}</td><td>{threshold == null ? "Non défini" : `${spec.min ? "≥" : "≤"} ${threshold.toLocaleString("fr-FR")} ${spec.unit || currency}`}</td><td>{status === false ? "Non conforme" : status === true ? "Conforme" : value == null ? "Non calculable" : "Informatif"}</td></tr>;
-      })}</tbody></table></div>
-      <p className="muted small">Sous stress, les charges restent présentes : baisse du CA ou des revenus de {a.thresholds.stress_pct} %, hausse supplémentaire des achats {String(a.analysis_details?.purchase_stress_pct || 0)} %{corp ? ` et décalage clients de ${a.analysis_details?.receivable_delay_days || 0} jours` : ""}.</p>
-    </FormulaDisclosure>
-    {!corp && <p>Reste disponible mensuel sous stress : <strong>{money("stress_residual")}</strong>.</p>}
-    {a.recorded_indicators && <div className="analysis-block">
-      <h4 className="subsection-title">Comparaison avec les derniers indicateurs enregistrés</h4>
-      <p className="muted small">Enregistrement du {formatDate(a.recorded_indicators.updated_at)}. La consultation affiche les calculs courants sans réécrire cet historique.</p>
-      <div className="table-scroll"><table className="table"><thead><tr><th scope="col">Indicateur</th><th scope="col">Enregistré</th><th scope="col">Calcul courant</th></tr></thead><tbody>{([ ["new_installment", "Échéance institution maximale"], ["repayment_capacity", "Capacité mensuelle avant nouveau crédit"], ["debt_ratio", "Taux d'endettement (%)"], ["dscr", "DSCR global (×)"], ["internal_score", "Score (/100)"] ] as const).filter(([key]) => corp || key !== "dscr" || m.dscr_basis === "forecast").map(([key, label]) => <tr key={key}><th scope="row">{label}</th><td>{format(a.recorded_indicators?.[key], key === "new_installment" || key === "repayment_capacity" ? "money" : "count")}</td><td>{format(a[key], key === "new_installment" || key === "repayment_capacity" ? "money" : "count")}</td></tr>)}</tbody></table></div>
-    </div>}
-  </>;
-
-  if (part === "topics") return topics;
-  return indicators;
 }

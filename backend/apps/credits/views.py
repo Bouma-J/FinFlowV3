@@ -921,7 +921,7 @@ class FinancialAnalysisViewSet(TenantScopedViewSet):
             "application", "application__client", "created_by"
         )
         .prefetch_related("documents")
-        .all()
+        .order_by("created_at", "pk")
     )
     serializer_class = FinancialAnalysisSerializer
     permission_classes = [IsAuthenticated, MustChangePasswordGate, HasModelPermission]

@@ -175,7 +175,7 @@ function monthRows(sales: Array<number | null>, purchases: Array<number | null>,
   }
   if (month.showOther) {
     rows.push({
-      label: month.otherHaircut ? `Retenue ${weightLabel} % · autres activités` : "Autres activités retenues",
+      label: month.otherHaircut ? `Autres activités · bénéfices retenus à ${weightLabel} %, pertes intégrales` : "Autres activités retenues",
       cells: repeat(month.otherRetained),
       strong: false,
     });

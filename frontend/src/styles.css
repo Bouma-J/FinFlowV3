@@ -6272,6 +6272,61 @@ code {
   font-size: 18px;
   letter-spacing: 0;
 }
+.financial-decision-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+.financial-decision-grid > div {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+.financial-decision-grid dt,
+.financial-decision-grid small {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+.financial-decision-grid dd {
+  margin: 2px 0;
+  font-size: 1.1rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.financial-decision-alerts {
+  margin: 12px 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--warning, #b45309);
+  background: color-mix(in srgb, var(--warning, #b45309) 7%, var(--surface));
+}
+.financial-decision-alerts h4 { margin: 0; }
+.financial-decision-alerts ul,
+.financial-assumptions { margin: 6px 0; padding-left: 1.25rem; }
+.financial-comparison td { font-variant-numeric: tabular-nums; }
+.financial-breach { display: block; color: var(--danger); font-weight: 600; }
+.financial-disclosure {
+  min-width: 0;
+  margin: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0 12px;
+}
+.financial-disclosure > summary {
+  padding: 10px 0;
+  color: var(--text);
+  cursor: pointer;
+  font-weight: 600;
+}
+.financial-disclosure > summary:focus-visible { outline: 2px solid var(--brand); }
+.financial-disclosure[open] { padding-bottom: 12px; }
+@media (max-width: 600px) {
+  .analysis-item { padding: 12px; }
+  .analysis-item .analysis-head-right { flex-wrap: wrap; }
+  .financial-decision-grid > div { padding: 8px; }
+  .financial-decision-grid dd { overflow-wrap: anywhere; }
+}
 .analysis-note {
   margin-top: 12px;
   padding: 10px 14px;

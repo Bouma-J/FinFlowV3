@@ -282,9 +282,19 @@ export function moneyText(value: number | null): string | undefined {
 
 export function monthSpan(start: string, end: string): number | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end) || end < start) return null;
-  const [sy, sm, sd] = start.split("-").map(Number);
-  const [ey, em, ed] = end.split("-").map(Number);
-  return (ey - sy) * 12 + (em - sm) + (ed >= sd ? 1 : 0);
+  const first = new Date(`${start}T00:00:00Z`);
+  const last = new Date(`${end}T00:00:00Z`);
+  if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime())) return null;
+  const anniversary = (months: number) => {
+    const result = new Date(first);
+    result.setUTCMonth(first.getUTCMonth() + months + 1, 0);
+    result.setUTCDate(Math.min(first.getUTCDate(), result.getUTCDate()));
+    return result.getTime();
+  };
+  let whole = (last.getUTCFullYear() - first.getUTCFullYear()) * 12 + last.getUTCMonth() - first.getUTCMonth();
+  if (anniversary(whole) > last.getTime()) whole -= 1;
+  const anchor = anniversary(whole);
+  return whole + (last.getTime() - anchor + 86_400_000) / (anniversary(whole + 1) - anchor);
 }
 
 export function orderedStatements(statements: FinancialStatement[]): FinancialStatement[] {
@@ -498,12 +508,13 @@ export interface ComparisonLine {
 export interface StatementComparison {
   currentLabel: string;
   previousLabel: string;
+  comparable: boolean;
   lines: ComparisonLine[];
 }
 
 function durationLabel(row: FinancialStatement): string {
   const months = monthSpan(row.start_date, row.end_date);
-  return months == null ? row.label || row.end_date : `${row.label || row.end_date} · ${months} mois`;
+  return months == null ? row.label || row.end_date : `${row.label || row.end_date} · ${months.toLocaleString("fr-FR", { maximumFractionDigits: 2 })} mois`;
 }
 
 export function statementComparisons(statements: FinancialStatement[]): StatementComparison[] {
@@ -512,24 +523,27 @@ export function statementComparisons(statements: FinancialStatement[]): Statemen
   for (let index = 0; index < ordered.length - 1; index += 1) {
     const current = ordered[index];
     const previous = ordered[index + 1];
+    const months = monthSpan(current.start_date, current.end_date);
+    const comparable = months != null && months === monthSpan(previous.start_date, previous.end_date) && previous.end_date < current.start_date;
     const currentIncome = incomeTotals(current.income);
     const previousIncome = incomeTotals(previous.income);
     const currentEquity = balanceTotals(current.balance).equity;
     const previousEquity = balanceTotals(previous.balance).equity;
     const rows = [
-      ["Chiffre d'affaires", currentIncome.turnover, previousIncome.turnover],
-      ["Résultat net lu", amount(current.income.net_result_read) ?? currentIncome.netResult, amount(previous.income.net_result_read) ?? previousIncome.netResult],
-      ["Capitaux propres", currentEquity, previousEquity],
-      ["Trésorerie de clôture", amount(current.cashflow.closing_cash), amount(previous.cashflow.closing_cash)],
+      ["Chiffre d'affaires", currentIncome.turnover, previousIncome.turnover, comparable],
+      ["Résultat net lu", amount(current.income.net_result_read) ?? currentIncome.netResult, amount(previous.income.net_result_read) ?? previousIncome.netResult, comparable],
+      ["Capitaux propres", currentEquity, previousEquity, true],
+      ["Trésorerie de clôture", amount(current.cashflow.closing_cash), amount(previous.cashflow.closing_cash), true],
     ] as const;
     pairs.push({
       currentLabel: durationLabel(current),
       previousLabel: durationLabel(previous),
-      lines: rows.map(([label, left, right]) => ({
+      comparable,
+      lines: rows.map(([label, left, right, compare]) => ({
         label,
         current: left,
         previous: right,
-        gap: left != null && right != null ? Math.round((left - right) * 100) / 100 : null,
+        gap: compare && left != null && right != null ? Math.round((left - right) * 100) / 100 : null,
       })),
     });
   }

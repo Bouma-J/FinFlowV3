@@ -4,9 +4,11 @@ Les tableaux complètent les agrégats ; les écarts sont signalés et restent
 explicitement à rapprocher par l'analyste, sans écrasement de sa saisie.
 """
 import re
+from calendar import monthrange
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 
+from dateutil.relativedelta import relativedelta
 from rest_framework.exceptions import ValidationError
 
 
@@ -201,6 +203,7 @@ DETAIL_AMOUNTS = {
     "variable_operating_costs": "amount", "period_purchases": "amount",
     "opening_stock": "amount", "opening_receivables": "amount",
     "opening_supplier_debt": "amount", "purchase_stress_pct": "percent",
+    "stress_monthly_purchases": "amount", "stress_monthly_credit_sales": "amount",
     "receivable_delay_days": "amount",
     "activity_days_per_month": "amount", "retained_daily_sales": "amount",
     "sales_control_monthly": "amount",
@@ -1825,6 +1828,49 @@ def ordered_statement_exercises(details):
         return []
     return sorted((row for row in rows if isinstance(row, dict) and row.get("end_date")),
                   key=lambda row: row["end_date"], reverse=True)
+
+
+def statement_months(row):
+    """Mois calendaires complets et fraction du mois restant, dates incluses."""
+    try:
+        start = date.fromisoformat(row["start_date"])
+        end = date.fromisoformat(row["end_date"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if end < start:
+        return None
+    delta = relativedelta(end, start)
+    whole_months = delta.years * 12 + delta.months
+    anchor = start + relativedelta(months=whole_months)
+    days_this_month = monthrange(anchor.year, anchor.month)[1]
+    days_next_month = monthrange(anchor.year + anchor.month // 12, anchor.month % 12 + 1)[1]
+    days_to_next_anniversary = days_this_month - anchor.day + min(start.day, days_next_month)
+    return Decimal(whole_months) + Decimal(delta.days + 1) / days_to_next_anniversary
+
+
+def statement_period(details):
+    exercises = ordered_statement_exercises(details)
+    if not exercises or statement_result(exercises[0].get("income")) is None:
+        return None
+    current = exercises[0]
+    previous = exercises[1] if len(exercises) > 1 else {}
+    months = statement_months(current)
+    previous_months = statement_months(previous)
+    return {
+        "start": current.get("start_date") or None, "end": current["end_date"],
+        "months": months,
+        "previous_start": previous.get("start_date") or None, "previous_end": previous.get("end_date") or None,
+        "previous_months": previous_months,
+        "comparable": (
+            months is not None and months == previous_months and previous["end_date"] < current["start_date"]
+        ) if previous else None,
+    }
+
+
+def statement_customer_advances(details):
+    exercises = ordered_statement_exercises(details)
+    balance = exercises[0].get("balance") if exercises else None
+    return max(Decimal("0"), _present_sum(balance, ("customer_advances",)) or Decimal("0"))
 
 
 def statement_result(income):
