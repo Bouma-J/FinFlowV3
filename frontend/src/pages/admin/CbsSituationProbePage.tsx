@@ -51,8 +51,8 @@ type ProbeResult = {
   currency?: string;
   settled?: boolean;
   outstanding?: string;
-  days_overdue?: number;
-  overdue_amount?: string;
+  days_overdue?: number | null;
+  overdue_amount?: string | null;
   rows_count?: number;
   rows?: ProbeRow[];
   log_id?: string;

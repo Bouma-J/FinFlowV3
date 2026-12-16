@@ -118,7 +118,7 @@ def test_inactive_guarantees_excluded(tenant_a, client_a, product_a):
         assert summary["guarantees"] == []
 
 
-def test_mortgage_rank_and_insurance_alert_without_changing_coverage(tenant_a, client_a, product_a):
+def test_mortgage_prior_lien_reduces_coverage_and_preserves_insurance_alerts(tenant_a, client_a, product_a):
     with tenant_context(tenant_a.id):
         th = AnalysisThreshold.for_tenant(tenant_a.id)
         th.haircut_mortgage = Decimal("0")
@@ -148,7 +148,8 @@ def test_mortgage_rank_and_insurance_alert_without_changing_coverage(tenant_a, c
             insurance_end_date=date(2026, 6, 1),
         )
         summary = build_collateral_summary(application, th)
-        assert summary["guarantee_coverage_pct"] == "100.00"
+        assert summary["guarantee_gross_coverage_pct"] == "100.00"
+        assert summary["guarantee_coverage_pct"] == "80.00"
         text = " ".join(summary["alerts"])
         assert "2e rang" in text
         assert "inscriptions antérieures" in text
@@ -185,6 +186,18 @@ def test_empty_insurance_and_first_rank_stay_quiet(tenant_a, client_a, product_a
         assert "rang" not in text
         assert "assurance" not in text
         assert "montant assuré" not in text
+
+
+@pytest.mark.parametrize(("basis", "value", "expected"), [
+    ("GROSS", "1000000", "650000"), ("NET", "800000", "650000"), ("", "800000", "0"),
+])
+def test_mortgage_discounts_whole_asset_and_deducts_liens_once(tenant_a, basis, value, expected):
+    thresholds = AnalysisThreshold(haircut_mortgage=Decimal("10"))
+    mortgage = Guarantee(guarantee_type="MORTGAGE", current_value=Decimal(value),
+                         value_to_consider=Decimal(value), mortgage_rank="2",
+                         prior_lien_amount=Decimal("200000"), lien_valuation_basis=basis,
+                         realization_costs=Decimal("50000"))
+    assert retained_value(mortgage, thresholds) == Decimal(expected)
 
 
 def test_surety_charges_reduce_the_twelve_month_income(tenant_a, client_a, product_a):

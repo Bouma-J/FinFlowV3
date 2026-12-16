@@ -429,19 +429,21 @@ export function referenceFieldOverrides(statements: FinancialStatement[]): State
   if (!current) return { numbers, details };
   const income = current.income;
   put(numbers, "turnover", presentSum(income, ["sales_goods", "sales_manufactured", "sales_services", "accessory_products"]));
-  const purchases = presentSum(income, ["purchases_goods", "purchases_materials", "other_purchases"]);
+  put(details, "bfr_change", amount(current.cashflow.operating_bfr_change), true);
+  const purchases = presentSum(income, ["purchases_goods", "variation_goods", "purchases_materials", "variation_materials", "other_purchases", "variation_supplies"]);
   const hasCharges = CHARGE_KEYS.some((key) => amount(income[key]) != null);
   if (hasCharges) {
-    put(numbers, "cogs", purchases ?? 0);
+    put(numbers, "cogs", purchases ?? 0, true);
     put(numbers, "op_salaries", amount(income.personnel) ?? 0);
     put(numbers, "op_transport", amount(income.transport) ?? 0);
     put(numbers, "op_taxes", amount(income.taxes) ?? 0);
     put(numbers, "op_other", presentSum(income, ["external_services", "other_operating_charges"]) ?? 0);
     put(numbers, "depreciation", amount(income.operating_depreciation) ?? 0);
-    put(numbers, "financial_charges", presentSum(income, ["financial_expenses", "financial_depreciation"]) ?? 0);
+    put(numbers, "financial_charges", amount(income.financial_expenses) ?? 0);
+    put(details, "provision_expense", amount(income.financial_depreciation) ?? 0);
     for (const key of ["op_rent", "op_utilities", "op_telecom", "op_maintenance"]) numbers[key] = "0";
   } else {
-    put(numbers, "cogs", purchases);
+    put(numbers, "cogs", purchases, true);
   }
   const otherIncome = presentSum(income, ["stored_production", "capitalized_production", "operating_subsidies", "other_operating_products", "operating_charge_transfers"]);
   if (otherIncome != null) put(numbers, "other_operating_income", otherIncome);

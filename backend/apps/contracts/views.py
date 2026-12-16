@@ -253,6 +253,11 @@ class GeneratedContractViewSet(TenantScopedViewSet):
     @action(detail=True, methods=["post"])
     def upload_signed(self, request, pk=None):
         gc = self.get_object()
+        if gc.surety_engagement_id:
+            from .services import assert_surety_contract_current
+            if gc.status == GeneratedContract.Status.CANCELLED:
+                raise ValidationError("Cet acte de cautionnement a été annulé.")
+            assert_surety_contract_current(gc, gc.surety_engagement)
         serializer = SignedContractUploadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         gc.signed_file = serializer.validated_data["signed_file"]

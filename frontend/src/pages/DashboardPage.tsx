@@ -393,6 +393,45 @@ function FunnelStrip({
   );
 }
 
+function PortfolioCohorts({ data }: { data: NonNullable<DashboardData["portfolio"]["cohorts"]> }) {
+  const profiles: Record<string, string> = {
+    INDIVIDUAL: "Particulier, profil non renseigné", CORPORATE: "Entreprise", PROFESSIONAL: "Groupement",
+    SALARIE: "Salarié", MIXTE: "Revenus mixtes", INDEPENDANT: "Indépendant",
+  };
+  const rate = (value: number | string | null) =>
+    value == null ? "Indisponible" : `${Number(value).toLocaleString("fr-FR", { maximumFractionDigits: 2 })} %`;
+  return (
+    <details className="card">
+      <summary className="card-title">Qualité du portefeuille par mois d’octroi, produit et profil</summary>
+      <div className="card-body">
+        <p>Situation au {data.as_of}. Le PAR à plus de 30 jours rapporte le capital restant dû des prêts actifs en retard de plus de 30 jours au capital des prêts actifs observés dans le CBS ce jour. Une couverture incomplète limite le taux aux seuls prêts observés.</p>
+        <p>Le premier impayé compte les premières échéances payées en retard ou constatées impayées après leur date. Une échéance soldée sans date de règlement reste indéterminée. Les filtres de dates du tableau de bord portent sur la création du dossier.</p>
+        {data.totals?.map(total => <p key={total.currency}>
+          <strong>Total {total.currency}</strong> · PAR observé {rate(total.par30_observed_pct)} ·
+          {" "}{formatMoney(total.principal_at_risk, total.currency)} à risque sur {formatMoney(total.principal, total.currency)} observés
+          {" "}({total.par_observed} / {total.active} prêts actifs) · Premiers impayés : {total.first_late} / {total.first_observed} documentés ({rate(total.first_late_observed_pct)}).
+        </p>)}
+        {data.rows.length ? <div style={{ overflowX: "auto" }}><table className="table">
+          <thead><tr>
+            <th>Mois d’accord</th><th>Produit</th><th>Profil</th><th>Prêts</th>
+            <th>Prêts observés / actifs</th><th>Capital à risque / capital observé</th>
+            <th>PAR &gt; 30 jours observé</th><th>Premiers impayés / documentés</th>
+            <th>Documentés / premières échéances passées</th><th>Premières échéances inconnues</th>
+          </tr></thead>
+          <tbody>{data.rows.map(r => <tr key={[r.period, r.product_id, r.profile, r.currency].join("|")}>
+            <td>{r.period || "Date inconnue"}</td><td>{r.product}</td><td>{profiles[r.profile] || r.profile}</td>
+            <td>{r.loans}</td><td>{r.par_observed} / {r.active}</td>
+            <td>{r.par_observed ? `${formatMoney(r.principal_at_risk, r.currency)} / ${formatMoney(r.principal, r.currency)}` : "Indisponible"}</td>
+            <td>{rate(r.par30_observed_pct)}</td><td>{r.first_late} / {r.first_observed} · {rate(r.first_late_observed_pct)}</td>
+            <td>{r.first_observed} / {r.first_due}</td><td>{r.first_due_unknown}</td>
+          </tr>)}</tbody>
+        </table></div> : <p>Aucun prêt dans le périmètre sélectionné.</p>}
+        <p className="muted small">Les situations CBS mesurent la dette. La comparaison du chiffre d’affaires ou de la trésorerie d’exploitation prévus et réalisés nécessite des flux d’activité vérifiés.</p>
+      </div>
+    </details>
+  );
+}
+
 export function DashboardPage() {
   const { activeTenant, user } = useAuth();
   const { tenantName, tenantCode } = useTenantBranding();
@@ -436,12 +475,6 @@ export function DashboardPage() {
     filters.client_type,
   );
 
-  const outstanding = num(data?.portfolio.outstanding);
-  const overdue = num(data?.risk.total_overdue);
-  const parRatio =
-    outstanding + overdue > 0
-      ? (overdue / (outstanding + overdue)) * 100
-      : null;
   const s = data?.credits.summary;
   const scopeLabel = isGroup && !activeTenant
     ? "Vue consolidée Groupe"
@@ -724,8 +757,10 @@ export function DashboardPage() {
             />
             <StatCard
               icon={Banknote}
-              label="Encours"
-              value={compactMoney(data.portfolio.outstanding)}
+              label="Solde de l’échéancier local"
+              value={data.portfolio.balances_by_currency?.length
+                ? data.portfolio.balances_by_currency.map(balance => `${compactMoney(balance.outstanding)} ${balance.currency}`).join(" · ")
+                : data.portfolio.active_loans ? "Ventilation indisponible" : "0"}
               hint={`${data.portfolio.active_loans} prêt(s) actif(s)`}
               action={kpiConsult({ user, anyOf: PERM_CREDITS, to: "/prets" })}
             />
@@ -736,11 +771,7 @@ export function DashboardPage() {
               tone={
                 data.portfolio.overdue_installments > 0 ? "danger" : "default"
               }
-              hint={
-                parRatio !== null
-                  ? `PAR ${parRatio.toFixed(1)} % · ${formatMoney(overdue)}`
-                  : undefined
-              }
+              hint="Échéances marquées en retard dans FinFlow"
               action={kpiConsult({ user, anyOf: PERM_COLLECTIONS, to: "/recouvrement" })}
             />
             <StatCard
@@ -759,6 +790,7 @@ export function DashboardPage() {
             />
           </KpiSection>
 
+          {data.portfolio.cohorts && <PortfolioCohorts data={data.portfolio.cohorts} />}
           {hasAnyPerm(user, PERM_COLLECTIONS) && (
             <KpiSection
               title="Recouvrement opérationnel"

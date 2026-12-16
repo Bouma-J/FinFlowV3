@@ -80,6 +80,24 @@ def test_import_individual_maps_identity_fields(tenant_a, cbs_connector):
     assert preview["missing_required"] == []
 
 
+def test_valid_cbs_identity_requires_local_visa_when_configured(tenant_a, cbs_connector):
+    from tests.test_delivery_forms import published
+
+    user = User.objects.create(username="kyc_import", tenant=tenant_a)
+    cbs_connector.mapping_rules["simulate"]["client_est_valide_default"] = True
+    cbs_connector.save(update_fields=["mapping_rules"])
+    published(tenant_a, {"kyc": {"independent_review": True}})
+    with tenant_context(tenant_a.pk):
+        client, preview = import_client_from_cbs(
+            tenant_id=tenant_a.pk, user=user, data={"client_type": "INDIVIDUAL", "code_adherent": "A00999"}
+        )
+    assert client.cbs_est_valide is True
+    assert preview["kyc_alert"] is True
+    assert client.kyc_status == Client.KycStatus.PENDING
+    assert client.kyc_validated_at is None and client.kyc_reviewed_by_id is None
+    assert client.kyc_prepared_by_id == user.pk
+
+
 def test_import_corporate_by_identification(tenant_a, cbs_connector):
     user = User.objects.create(username="import_corp", tenant=tenant_a)
     with tenant_context(tenant_a.id):

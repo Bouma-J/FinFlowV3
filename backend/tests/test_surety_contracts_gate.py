@@ -48,12 +48,15 @@ def _engagement(tenant, app, *, amount="1000000"):
 
 
 def _contract(app, engagement, *, status=GeneratedContract.Status.GENERATED):
+    from apps.contracts.context import build_context
+
     gc = GeneratedContract(
         tenant_id=app.tenant_id,
         application=app,
         surety_engagement=engagement,
         template_name="Cautionnement",
         category="SURETY",
+        context_snapshot=build_context(app, primary_engagement=engagement),
         status=status,
     )
     gc.file.save("caution.docx", ContentFile(b"PK fake docx"), save=False)
@@ -88,6 +91,22 @@ def test_no_missing_when_signed(tenant_a, client_a, product_a):
         eng = _engagement(tenant_a, app)
         _contract(app, eng, status=GeneratedContract.Status.SIGNED)
         assert missing_surety_signed_contracts(app) == []
+        eng.amount += Decimal("100")
+        eng.save(update_fields=["amount"])
+        assert "nouvel acte requis" in missing_surety_signed_contracts(app)[0]
+
+
+def test_legacy_signed_act_is_compared_to_rendered_values(tenant_a, client_a, product_a):
+    with tenant_context(tenant_a.id):
+        app = _app(tenant_a, client_a, product_a)
+        eng = _engagement(tenant_a, app)
+        contract = _contract(app, eng, status=GeneratedContract.Status.SIGNED)
+        del contract.context_snapshot["surety_terms"]
+        contract.save(update_fields=["context_snapshot"])
+        assert missing_surety_signed_contracts(app) == []
+        contract.context_snapshot["caution_montant"] = "1"
+        contract.save(update_fields=["context_snapshot"])
+        assert missing_surety_signed_contracts(app)
 
 
 def test_readiness_includes_surety_contracts_check(tenant_a, client_a, product_a):

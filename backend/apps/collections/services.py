@@ -429,6 +429,11 @@ def fetch_cbs_overdue_for_loan(loan: Loan, as_of=None) -> dict:
         num_manuel=getattr(client, "cbs_account_number", None) or None,
         num_piece_identite=getattr(client, "national_id", None) or None,
     )
+    if not status.get("overdue_status_known", True):
+        raise CoreBankingError(
+            "Le CBS n'a fourni ni échéancier exploitable ni indicateurs "
+            "complets d'impayé ; le dossier de recouvrement n'a pas été modifié."
+        )
     days = int(status.get("days_overdue") or 0)
     amount = Decimal(str(status.get("overdue_amount") or 0))
     return {
@@ -437,13 +442,22 @@ def fetch_cbs_overdue_for_loan(loan: Loan, as_of=None) -> dict:
         "overdue_amount": amount,
         "outstanding": status.get("outstanding"),
         "oldest_due": status.get("oldest_due"),
+        "observation_source": status.get("observation_source"),
+        "observed_at": status.get("observed_at"),
+        "log_id": status.get("log_id"),
+        "currency": status.get("currency"),
+        "schedule": status.get("schedule"),
     }
 
 
 def _normalize_cbs_overdue_payload(cbs_status: dict) -> tuple[bool, int, Decimal]:
     days = int(cbs_status.get("days_overdue") or 0)
     amount = Decimal(str(cbs_status.get("overdue_amount") or 0))
-    settled = bool(cbs_status.get("settled")) or (days <= 0 and amount <= 0)
+    balance = cbs_status.get("outstanding")
+    settled = (
+        cbs_status.get("settled") is True and days == 0 and amount == 0
+        and (balance is None or Decimal(str(balance)) == 0)
+    )
     return settled, max(days, 0), max(amount, Decimal("0"))
 
 
@@ -455,26 +469,26 @@ def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
     pas utilisé pour les jours / le montant d'impayé.
     """
     as_of = as_of or date.today()
-    error = ""
-    if cbs_status is None:
-        try:
+    from apps.corebanking.services import CoreBankingError
+    try:
+        if cbs_status is None:
             cbs_status = fetch_cbs_overdue_for_loan(loan, as_of=as_of)
-        except Exception as exc:  # noqa: BLE001 — CoreBankingError ou connecteur
-            from apps.corebanking.services import CoreBankingError
-
-            if not isinstance(exc, CoreBankingError):
-                raise
-            error = str(exc)
-            case = CollectionCase.objects.filter(loan=loan).first()
-            if case:
-                case.cbs_sync_error = error[:255]
-                case.cbs_synced_at = timezone.now()
-                case.save(update_fields=["cbs_sync_error", "cbs_synced_at"])
-            return case
+        if (cbs_status.get("overdue_status_known") is False or
+                any(cbs_status.get(key) in (None, "") for key in ("days_overdue", "overdue_amount"))):
+            raise CoreBankingError("Situation des impayés non confirmée par le CBS.")
+    except CoreBankingError as exc:
+        case = CollectionCase.objects.filter(loan=loan).first()
+        if case:
+            case.cbs_sync_error = str(exc)[:255]
+            case.cbs_synced_at = timezone.now()
+            case.save(update_fields=["cbs_sync_error", "cbs_synced_at"])
+        return case
 
     settled, days_overdue, overdue_amount = _normalize_cbs_overdue_payload(
         cbs_status
     )
+    from apps.reporting.performance import record_observation
+    record_observation(loan, cbs_status)
     existing = CollectionCase.objects.filter(loan=loan).first()
     previous_amount = (
         Decimal(existing.overdue_amount) if existing is not None else None
@@ -501,14 +515,14 @@ def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
                 case,
                 previous_amount=previous_amount,
                 new_amount=Decimal("0"),
-                settled=True,
+                settled=settled,
             )
             if case.stage != CollectionCase.Stage.CLOSED:
                 change_case_stage(
                     case,
                     CollectionCase.Stage.CLOSED,
                     automatic=True,
-                    reason="Soldé au CBS",
+                    reason="Soldé au CBS" if settled else "Impayés régularisés au CBS",
                 )
         if settled and loan.status == Loan.Status.ACTIVE:
             loan.status = Loan.Status.CLOSED

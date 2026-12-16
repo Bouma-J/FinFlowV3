@@ -204,6 +204,14 @@ async function installApiMocks(
       await route.fulfill({ json: clientFixture });
       return;
     }
+    if (path === "/credit-applications/client-credits/") {
+      await route.fulfill({ json: {
+        client_id: url.searchParams.get("client"), checked_at: "2026-10-25T10:00:00Z",
+        received_count: 0, active_count: 0, settled_count: 0, defaulted_count: 0,
+        open_request_count: 0, credits: [],
+      } });
+      return;
+    }
     if (path === "/credit-applications/app-e2e/") {
       await route.fulfill({
         json: {
@@ -603,7 +611,7 @@ test("le tableau de bord affiche ses indicateurs et applique le filtre de pério
 
   await openPage(page, "/");
   await expect(page.getByRole("heading", { name: /Awa/ })).toBeVisible();
-  await expect(page.getByText("Encours", { exact: true })).toBeVisible();
+  await expect(page.getByText("Solde de l’échéancier local", { exact: true })).toBeVisible();
   await expect(page.getByText("1 prêt(s) actif(s)", { exact: true })).toBeVisible();
 
   const filteredRequest = page.waitForRequest((request) => {
@@ -634,7 +642,7 @@ test("le détail d'un dossier charge ses synthèses et expose l'analyse au contr
     amount_approved: null, interest_rate: "12", fees_rate: "0",
     mandatory_savings_rate: "0", periodicity: "MONTHLY", duration_months: 12,
     first_due_date: null, last_due_date: null, repayment_mechanism: "DEGRESSIVE",
-    purpose_type: "PERSONAL", purpose: "Trésorerie", currency: "XOF",
+    purpose_type: "TREASURY", purpose: "Trésorerie", currency: "XOF", can_add_financial_analysis: true,
     dependents_count: 2, status: "DRAFT", status_display: "Brouillon",
     created_by: user.id, submitted_by: user.id,
   };
@@ -671,6 +679,7 @@ test("le détail d'un dossier charge ses synthèses et expose l'analyse au contr
   await openPage(page, "/dossiers/app-e2e");
   await expect(page.locator(".credit-hero-ref")).toContainText("DOS-E2E-001");
   await expect(page.locator(".credit-hero-actions").getByRole("link", { name: "Ajouter une analyse" })).toBeVisible();
+  await page.getByRole("button", { name: "Garanties et cautions", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Garanties réelles", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Cautions (pilier séparé)", exact: true })).toBeVisible();
 });
@@ -695,10 +704,30 @@ test("le détail client affiche son portefeuille sans exposer la modification à
   await expect(page.getByText("Portefeuille", { exact: true })).toBeVisible();
   await expect(page.locator(".client-detail-page").getByText("Dossiers de crédit", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Modifier", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Viser le KYC" })).toHaveCount(0);
   expect(requests.some((request) => request.path === "/credit-applications/"
     && new URL(request.url).searchParams.get("client") === clientFixture.id)).toBe(true);
   expect(requests.some((request) => request.path === "/guarantees/"
     && new URL(request.url).searchParams.get("client") === clientFixture.id)).toBe(true);
+});
+
+test("le visa KYC nominatif apparaît sur la fiche après confirmation de l'API", async ({ page }) => {
+  await authenticateInBrowser(page, makeUser(["clients.view_client", "clients.change_client", "clients.validate_client_kyc"]));
+  let reviewed = false;
+  await page.route("**/api/v1/clients/client-e2e/", async (route) => {
+    if (route.request().method() === "PATCH") {
+      expect(route.request().postDataJSON()).toEqual({ independent_review: true });
+      reviewed = true;
+    }
+    await route.fulfill({ json: {
+      ...clientFixture, kyc_status: reviewed ? "VALIDATED" : "PENDING",
+      kyc_reviewer: reviewed ? "Awa Test" : null,
+      kyc_validated_at: reviewed ? "2026-12-16" : null,
+    } });
+  });
+  await openPage(page, "/clients/client-e2e");
+  await page.getByRole("button", { name: "Viser le KYC" }).click();
+  await expect(page.getByText(/Visa de Awa Test/)).toBeVisible();
 });
 
 test("la file de validations filtre les dossiers et masque un lien hors périmètre", async ({ page }) => {
@@ -1276,7 +1305,7 @@ test("l'analyse financière calcule les données saisies et enregistre la recomm
     agency: "agency-e2e", amount_requested: "1000000", amount_proposed: "1000000",
     interest_rate: "12", fees_rate: "0", mandatory_savings_rate: "0",
     periodicity: "MONTHLY", duration_months: 12, first_due_date: null, last_due_date: null,
-    repayment_mechanism: "DEGRESSIVE", purpose_type: "PERSONAL", purpose: "Trésorerie",
+    repayment_mechanism: "BULLET", purpose_type: "TREASURY", purpose: "Trésorerie", can_add_financial_analysis: true,
     currency: "XOF", dependents_count: 2, status: "DRAFT", status_display: "Brouillon",
     created_by: user.id, submitted_by: user.id,
   };
@@ -1290,12 +1319,21 @@ test("l'analyse financière calcule les données saisies et enregistre la recomm
     scoring: { grid: { engine: "LEGACY", missing_data: "RENORMALIZE", criteria: [], risk_cutoffs: [] } },
     pricing: { tariff: {}, product_defaults: {} },
   };
+  const evidenceConfiguration = { ...configuration, forms: { ...configuration.forms,
+    analysis_fields: [{ id: "source_cash", label: "Preuve du revenu", type: "text", required: true, choices: [] }],
+  } };
   let multipartBody = "";
+  await page.route(/\/api\/v1\/credit-applications\/app-e2e\/forecast-calendar\//, async (route) => {
+    expect(new URL(route.request().url()).searchParams.get("analysis_date")).toBe("2026-10-01");
+    await route.fulfill({json: [
+      {month: "2026-11", new_service: "0"}, {month: "2026-12", new_service: "1000000"},
+    ]});
+  });
   await page.route(/\/api\/v1\/credit-applications\/app-e2e\/$/, async (route) => {
     await route.fulfill({ json: application });
   });
   await page.route(/\/api\/v1\/credit-applications\/app-e2e\/configuration\//, async (route) => {
-    await route.fulfill({ json: configuration });
+    await route.fulfill({ json: evidenceConfiguration });
   });
   await page.route(/\/api\/v1\/credit-applications\/app-e2e\/collateral-summary\//, async (route) => {
     await route.fulfill({
@@ -1319,9 +1357,22 @@ test("l'analyse financière calcule les données saisies et enregistre la recomm
   });
 
   await openPage(page, "/dossiers/app-e2e/analyse-financiere");
-  await expect(page.getByRole("heading", { name: "Nouvelle analyse financière" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Nouvelle analyse financière" })).toBeVisible({ timeout: 40_000 });
   await page.getByLabel("Date de l'analyse").fill("2026-10-01");
+  const fillCalendar = page.getByRole("button", { name: "Compléter les mois et les échéances depuis le dossier" });
+  await fillCalendar.click();
+  const monthService = page.getByLabel("Échéance du nouveau crédit et épargne obligatoire", {exact: true});
+  await expect(monthService).toHaveCount(2);
+  await expect(monthService.nth(1)).toHaveValue("1000000");
+  await monthService.nth(1).fill("0");
+  const reloadCalendar = page.waitForResponse((response) => response.url().includes("/forecast-calendar/"));
+  await fillCalendar.click();
+  await reloadCalendar;
+  await expect(monthService.nth(1)).toHaveValue("0");
   await page.getByLabel("Salaire net (demandeur)").fill("800000");
+  await page.getByLabel("Preuve du revenu").fill("Relevé de septembre");
+  await page.getByLabel("Centrale des risques / BIC consultée").check();
+  await page.getByLabel("Date de consultation du BIC").fill("2026-10-01");
   await page.getByLabel("Loyer / logement").fill("120000");
   await page.getByLabel("Recommandation (obligatoire pour soumettre)").selectOption("FAVORABLE");
 
@@ -1335,8 +1386,15 @@ test("l'analyse financière calcule les données saisies et enregistre la recomm
   )?.[1];
   expect(valueFor("application")).toBe(application.id);
   expect(valueFor("analysis_date")).toBe("2026-10-01");
+  expect(JSON.parse(valueFor("analysis_details") || "{}").cashflow).toEqual([
+    {month: "2026-11", new_service: "0"}, {month: "2026-12", new_service: "0"},
+  ]);
   expect(valueFor("salary_income")).toBe("800000");
   expect(valueFor("rent_expense")).toBe("120000");
+  expect(valueFor("active_loans_count")).toBe("0");
+  expect(valueFor("credit_bureau_checked")).toBe("true");
+  expect(valueFor("credit_bureau_date")).toBe("2026-10-01");
+  expect(JSON.parse(valueFor("custom_fields")!)).toEqual({ source_cash: "Relevé de septembre" });
   expect(valueFor("recommendation")).toBe("FAVORABLE");
 });
 
@@ -1902,6 +1960,7 @@ test("l'administrateur Groupe peut basculer sur le socle partagé", async ({ pag
 
 test("le formulaire de dossier adapte l'objet CBS au mode local", async ({ page }) => {
   await authenticateInBrowser(page, makeUser(modulePermissions));
+  await page.route("**/credit-applications/client-credits/**", (route) => route.fulfill({ json: {} }));
   await openPage(page, "/dossiers/nouveau");
   await expect(page.getByRole("heading", { name: "Nouveau dossier de crédit" })).toBeVisible();
 
@@ -1912,6 +1971,7 @@ test("le formulaire de dossier adapte l'objet CBS au mode local", async ({ page 
   await page.getByPlaceholder("Matricule Core Banking, nom, dénomination ou référence…").fill("E2E");
   await clientSearch;
   await page.getByRole("button", { name: /Awa Koné E2E/ }).click();
+  await expect(page.getByText(/La vérification des crédits déjà accordés n'a pas abouti/)).toBeVisible();
   await page.getByLabel("Type de crédit").selectOption("product-e2e");
 
   const financingObject = page.getByLabel("Objet de financement CBS exact");
@@ -2531,11 +2591,11 @@ test("une agence exige son code et son nom, puis transmet ses paramètres", asyn
   await code.fill("AG-E2E-02");
   await name.fill("Agence test fonctionnel");
   await page.getByLabel("Région").fill("Centre");
-  const createRequest = page.waitForRequest((request) =>
-    request.url().endsWith("/api/v1/agencies/") && request.method() === "POST",
+  const createResponse = page.waitForResponse((response) =>
+    response.url().endsWith("/api/v1/agencies/") && response.request().method() === "POST",
   );
   await page.getByRole("button", { name: "Créer l'agence" }).click();
-  await createRequest;
+  expect((await createResponse).ok()).toBe(true);
 
   expect(createPayload).toMatchObject({
     code: "AG-E2E-02", name: "Agence test fonctionnel", region: "Centre", cbs_point_of_service_id: "",
@@ -2828,18 +2888,18 @@ test("le catalogue produits filtre et enregistre les bornes et la tarification",
   await openPage(page, "/admin/produits");
   await expect(page.getByRole("heading", { name: "Produits de crédit" })).toBeVisible();
   await expect(page.getByText("Ancien produit")).toBeVisible();
-  const filteredRequest = page.waitForRequest((request) => {
-    const url = new URL(request.url());
+  const filteredResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
     return url.pathname.endsWith("/credit-products/") && url.searchParams.get("search") === "nouveau-filtre";
   });
   await page.getByPlaceholder("Code, libellé…").fill("nouveau-filtre");
-  await filteredRequest;
+  expect((await filteredResponse).ok()).toBe(true);
   expect(productQueries.some((url) => url.searchParams.get("search") === "nouveau-filtre")).toBe(true);
 
   await page.getByRole("button", { name: "Nouveau produit" }).click();
   await page.getByLabel("Code *").fill("PROD-E2E");
   await page.getByLabel("Libellé *").fill("Produit recette");
-  await page.getByLabel("Famille *").selectOption(category.id);
+  await page.getByLabel("Identifiant produit crédit CBS").fill("611");
   await page.getByLabel("Montant min").fill("250000");
   await page.getByLabel("Montant max").fill("1500000");
   await page.getByLabel("Durée min (mois)").fill("6");
@@ -2847,15 +2907,15 @@ test("le catalogue produits filtre et enregistre les bornes et la tarification",
   await page.getByLabel("Taux annuel (%)").fill("11.75");
   await page.getByLabel("Frais de dossier (%)").fill("1.25");
   await page.getByLabel("Garantie ou caution obligatoire").check();
-  const createRequest = page.waitForRequest((request) => request.url().endsWith("/api/v1/credit-products/") && request.method() === "POST");
+  const createResponse = page.waitForResponse((response) => response.url().endsWith("/api/v1/credit-products/") && response.request().method() === "POST");
   await page.getByRole("button", { name: "Créer le produit" }).click();
-  await createRequest;
+  expect((await createResponse).ok()).toBe(true);
 
   expect(createPayload).toMatchObject({
-    code: "PROD-E2E", label: "Produit recette", category: category.id, client_type: "ALL",
+    code: "PROD-E2E", label: "Produit recette", client_type: "ALL",
     currency: "XOF", amount_min: "250000", amount_max: "1500000", duration_min_months: 6,
     duration_max_months: 24, interest_rate: "11.75", processing_fee_rate: "1.25",
-    requires_guarantee: true, cbs_credit_product: null,
+    requires_guarantee: true, cbs_product_code: "611",
   });
 });
 
@@ -3451,20 +3511,20 @@ test("le référentiel juridique crée un intervenant filtrable et l'audit affic
   await form.getByLabel("Contact").fill("Awa Koné");
   await form.getByLabel("Téléphone").fill("+22501020304");
   await form.getByLabel("E-mail").fill("cabinet@example.test");
-  const createRequest = page.waitForRequest((request) => request.url().endsWith("/api/v1/legal-parties/") && request.method() === "POST");
+  const createResponse = page.waitForResponse((response) => response.url().endsWith("/api/v1/legal-parties/") && response.request().method() === "POST");
   await page.getByRole("button", { name: "Enregistrer", exact: true }).click();
-  await createRequest;
+  expect((await createResponse).ok()).toBe(true);
   expect(createPayload).toMatchObject({
     party_type: "LAWYER", name: "Cabinet Test", registration_no: "BAR-123",
     contact_name: "Awa Koné", phone: "+22501020304", email: "cabinet@example.test", is_active: true,
   });
 
-  const filteredRequest = page.waitForRequest((request) => {
-    const url = new URL(request.url());
+  const filteredResponse = page.waitForResponse((response) => {
+    const url = new URL(response.url());
     return url.pathname.endsWith("/legal-parties/") && url.searchParams.get("search") === "Cabinet Test";
   });
   await page.getByPlaceholder("Nom, contact, barreau, téléphone…").fill("Cabinet Test");
-  await filteredRequest;
+  expect((await filteredResponse).ok()).toBe(true);
   expect(legalQueries.some((url) => url.searchParams.get("search") === "Cabinet Test")).toBe(true);
 
   await openPage(page, "/admin/audit");

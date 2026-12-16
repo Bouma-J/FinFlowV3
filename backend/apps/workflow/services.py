@@ -224,68 +224,56 @@ def _get_credit_application(instance):
     return target if isinstance(target, CreditApplication) else None
 
 
-def _active_instance(application):
-    """Dernière instance de circuit encore active pour ce dossier."""
+def latest_credit_cycle(application):
+    """Le cycle le plus récent porte les réserves jusqu'à la mise en place."""
     content_type = ContentType.objects.get_for_model(application.__class__)
     return (
         WorkflowInstance.all_tenants.filter(
             content_type=content_type,
             object_id=application.pk,
-            status__in=[
-                WorkflowInstance.Status.IN_PROGRESS,
-                WorkflowInstance.Status.AWAITING_CONDITIONS,
-            ],
+            tenant_id=application.tenant_id,
         )
-        .order_by("-created_at")
+        .order_by("-created_at", "-pk")
         .first()
     )
 
 
-def _pending_conditions_exist(application):
+def _pending_conditions_exist(application, instance=None, *, stages=(ApprovalCondition.Stage.APPROVAL,)):
     """Réserves non validées rattachées au cycle d'approbation actif.
 
     On ne considère que les réserves du cycle en cours : celles d'un cycle
     abandonné (dossier renvoyé puis re-soumis, soumission annulée) ne doivent
     pas bloquer le nouveau circuit.
     """
-    qs = ApprovalCondition.objects.filter(application=application).exclude(
+    instance = instance or latest_credit_cycle(application)
+    if instance is None or instance.status not in {
+        WorkflowInstance.Status.IN_PROGRESS,
+        WorkflowInstance.Status.AWAITING_CONDITIONS,
+        WorkflowInstance.Status.APPROVED,
+    }:
+        return False
+    if instance.status == WorkflowInstance.Status.APPROVED and application.status in ("DRAFT", "RETURNED", "CANCELLED"):
+        return False
+    return ApprovalCondition.objects.filter(application=application, task__instance=instance, stage__in=stages).exclude(
         status=ApprovalCondition.Status.VALIDATED
-    )
-    active = _active_instance(application)
-    if active is not None:
-        qs = qs.filter(task__instance=active)
-    return qs.exists()
-
-
-def _append_suspensive_conditions(application, lines):
-    """Ajoute les réserves au champ conditions suspensives du dossier."""
-    text = "\n".join(line.strip() for line in lines if line and line.strip())
-    if not text:
-        return
-    if application.suspensive_conditions:
-        application.suspensive_conditions = (
-            f"{application.suspensive_conditions.rstrip()}\n{text}"
-        )
-    else:
-        application.suspensive_conditions = text
-    application.save(update_fields=["suspensive_conditions", "updated_at"])
+    ).exists()
 
 
 def _create_conditions(task, application, user, reserves):
     now = timezone.now()
-    for line in reserves:
-        desc = line.strip()
-        if not desc:
-            continue
+    for reserve in reserves:
         ApprovalCondition.objects.create(
             tenant_id=application.tenant_id,
             application=application,
             task=task,
-            description=desc,
+            description=reserve["description"],
+            stage=reserve.get("stage", ApprovalCondition.Stage.APPROVAL),
+            responsible_id=application.submitted_by_id or application.created_by_id,
+            due_date=reserve.get("due_date"),
+            expected_evidence=reserve.get("expected_evidence", ""),
             issued_by=user,
             issued_at=now,
         )
-    _append_suspensive_conditions(application, reserves)
 
 
 @transaction.atomic
@@ -414,19 +402,8 @@ def _sync_target_status(instance):
         if new_status:
             target.status = new_status
             if new_status == CreditApplication.Status.APPROVED:
-                from apps.credits.instruction_policy import get_instruction_policy
-                from apps.credits.models import CreditInstructionPolicy
-
                 target.decision_date = timezone.now().date()
-                policy = get_instruction_policy(target.tenant_id, application=target)
-                forbid_early = (
-                    policy.amount_approved_mode
-                    == CreditInstructionPolicy.AmountApprovedMode.FORBID
-                )
-                if target.amount_approved is None or forbid_early:
-                    target.amount_approved = (
-                        target.amount_proposed or target.amount_requested
-                    )
+                target.amount_approved = instance.amount
                 if target.interest_rate is None:
                     target.interest_rate = target.product.interest_rate
             target.save()
@@ -498,6 +475,8 @@ def _sync_target_status(instance):
 
 
 def _apply_proposed_amount(instance, proposed_amount):
+    if proposed_amount <= 0:
+        raise WorkflowError("Le montant proposé doit être strictement positif.")
     if proposed_amount > instance.amount and instance.tasks.filter(status="APPROVED", step__step_kind="DECISIONAL").exists():
         raise WorkflowError("Une augmentation après décision exige un retour et un nouveau circuit d'approbation.")
     target = instance.target
@@ -514,6 +493,71 @@ def _apply_proposed_amount(instance, proposed_amount):
         from apps.credits.analysis_validation import refresh_reference_analysis
 
         refresh_reference_analysis(target)
+
+
+def _revise_credit_decision(task, application, amount, user, comment, opinion, reserves):
+    """Rejoue les contrôles sur le montant révisé avant de compter un vote."""
+    from apps.credits.analysis_validation import assert_analysis_ready_for_submission
+    from apps.credits.eligibility import assert_configured_rules
+    from apps.credits.exposure import assert_exposure
+    from apps.credits.instruction_policy import assert_policy_submit_gates
+    from apps.credits.risk import risk_level_from_analysis
+
+    instance = task.instance
+    product = application.product
+    if product.amount_min is not None and amount < product.amount_min:
+        raise WorkflowError("Le montant proposé est inférieur au minimum du produit.")
+    if product.amount_max is not None and amount > product.amount_max:
+        raise WorkflowError("Le montant proposé dépasse le maximum du produit.")
+    prior_amount = instance.amount
+    _apply_proposed_amount(instance, amount)
+    reference = assert_analysis_ready_for_submission(application)
+    assert_configured_rules(application, "SUBMIT")
+    assert_exposure(application, "SUBMIT")
+    assert_policy_submit_gates(application)
+    risk = risk_level_from_analysis(reference) or instance.risk_level
+    selected = select_definition(
+        application.tenant_id, WorkflowDefinition.TargetType.CREDIT, amount, risk, product=product,
+    )
+    if selected is None:
+        raise WorkflowError("Aucun circuit de crédit ne couvre le montant proposé.")
+
+    steps = _applicable_steps(selected, amount, risk)
+    if not any(step.step_kind == ApprovalStep.StepKind.DECISIONAL for step in steps):
+        raise WorkflowError("Le montant proposé ne dispose d'aucune étape décisionnelle.")
+    prior_steps = _applicable_steps(instance.definition, prior_amount, instance.risk_level)
+    previous_or_current = {step.pk for step in prior_steps if step.order <= instance.current_order}
+    required = {step.pk for step in steps if step.order <= instance.current_order}
+    if application.risk_level != risk:
+        application.risk_level = risk
+        application.save(update_fields=["risk_level", "updated_at"])
+    if selected.pk == instance.definition_id and previous_or_current == required:
+        if risk != instance.risk_level:
+            instance.risk_level = risk
+            instance.save(update_fields=["risk_level", "updated_at"])
+        return None
+
+    # Le nouvel ordre a ses propres avis et votes. Garder la proposition et
+    # l'ancien montant sur le cycle historique sans y enregistrer un accord.
+    from apps.credits.governance import snapshot
+    task.proposed_amount = amount
+    task.acted_by = user
+    task.acted_at = timezone.now()
+    task.status = ApprovalTask.Status.RETURNED
+    task.opinion = opinion
+    task.decision_comment = f"Réorientation vers le circuit « {selected.name} » pour {amount}. {comment}".strip()
+    if opinion == ApprovalTask.Opinion.FAVORABLE_SOUS_RESERVE:
+        _create_conditions(task, application, user, reserves)
+    task.decision_snapshot = snapshot(application)
+    task.save()
+    instance.tasks.filter(status=ApprovalTask.Status.PENDING).update(status=ApprovalTask.Status.SKIPPED)
+    instance.status = WorkflowInstance.Status.RETURNED
+    instance.amount = prior_amount
+    instance.save(update_fields=["status", "amount", "updated_at"])
+    replacement = start_workflow(application, amount, risk, definition=selected)
+    from apps.audit.events import log_workflow_event
+    log_workflow_event(application, "REROUTED", detail=task.decision_comment, user=user)
+    return replacement
 
 
 def user_can_act(user, step, application=None, amount=None):
@@ -600,8 +644,7 @@ def is_credit_committee_step(step) -> bool:
     )
 
 
-def application_has_committee_pv(application) -> bool:
-    """True si un PV de comité (catégorie PV_COMITE) est lié au dossier."""
+def _committee_documents(application):
     from apps.documents.models import Document
 
     ct = ContentType.objects.get_for_model(application.__class__)
@@ -611,17 +654,34 @@ def application_has_committee_pv(application) -> bool:
         object_id=application.pk,
         category__code="PV_COMITE",
         is_deleted=False,
-    ).exclude(file="")
+    ).exclude(file="").exclude(verification_status="REJECTED")
     today = timezone.localdate()
     documents = documents.filter(models.Q(expiry_date__isnull=True) | models.Q(expiry_date__gte=today))
     from apps.credits.instruction_policy import get_instruction_policy
 
     if get_instruction_policy(application.tenant_id, application=application).require_verified_documents:
         documents = documents.filter(verification_status="VERIFIED")
-    return documents.exists()
+    return documents
 
 
-def _require_committee_pv(task, application, decision):
+def application_has_committee_pv(application) -> bool:
+    return _committee_documents(application).exists()
+
+
+def available_committee_minutes(task, application):
+    # Les PV préparés pendant l'instruction restent sélectionnables dans le cycle.
+    # Pour un cycle commencé avant migration, les pièces antérieures à un vote
+    # comité sans lien explicite pourraient avoir déjà servi pour cette séance.
+    legacy_vote = task.instance.tasks.filter(
+        status=ApprovalTask.Status.APPROVED, committee_minutes__isnull=True,
+        step__committee_pv_required=True,
+    ).exclude(committee_record={}).aggregate(at=models.Max("acted_at"))["at"]
+    return _committee_documents(application).filter(
+        created_at__gte=legacy_vote or task.instance.created_at, committee_task__isnull=True,
+    ).order_by("-created_at", "pk")
+
+
+def _require_committee_pv(task, application, decision, minutes_id):
     """Impose le dépôt du PV avant validation d'une étape comité."""
     if decision != ApprovalTask.Status.APPROVED:
         return
@@ -631,11 +691,27 @@ def _require_committee_pv(task, application, decision):
         return
     if not task.step.committee_pv_required:
         return
-    if application_has_committee_pv(application):
-        return
+    documents = available_committee_minutes(task, application).select_for_update(of=("self",))
+    if minutes_id is not None:
+        documents = documents.filter(pk=minutes_id)
+    candidates = list(documents[:2])
+    if len(candidates) == 1:
+        minutes = candidates[0]
+        if minutes_id is None and minutes.created_at < task.created_at:
+            raise WorkflowError("Sélectionnez le procès-verbal préparé pour cette séance.")
+        if not minutes.sha256:
+            try:
+                with minutes.file.open("rb"):
+                    minutes.compute_hash()
+            except OSError as exc:
+                raise WorkflowError("Le fichier du procès-verbal est illisible.") from exc
+            minutes.save(update_fields=["sha256", "size_bytes"])
+        return minutes
+    if candidates:
+        raise WorkflowError("Sélectionnez le procès-verbal correspondant à cette séance.")
     raise WorkflowError(
         "Le procès-verbal de comité de crédit (catégorie PV_COMITE) doit "
-        "être déposé sur le dossier avant de valider cette étape."
+        "être déposé pour cette séance dans le cycle d'approbation en cours."
     )
 
 
@@ -826,8 +902,7 @@ def _validate_opinion(task, decision, opinion, reserves):
         if not opinion:
             raise WorkflowError("L'avis est obligatoire pour valider.")
         if opinion == ApprovalTask.Opinion.FAVORABLE_SOUS_RESERVE:
-            cleaned = [r.strip() for r in (reserves or []) if r and r.strip()]
-            if not cleaned:
+            if not reserves:
                 raise WorkflowError(
                     "Les réserves sont obligatoires pour un avis favorable sous réserve."
                 )
@@ -852,7 +927,7 @@ def _validate_opinion(task, decision, opinion, reserves):
 def _complete_workflow(instance):
     """Finalise le circuit ou le place en attente de réserves."""
     application = _get_credit_application(instance)
-    if application and _pending_conditions_exist(application):
+    if application and _pending_conditions_exist(application, instance):
         instance.status = WorkflowInstance.Status.AWAITING_CONDITIONS
         instance.save(update_fields=["status", "updated_at"])
         application.status = application.Status.IN_APPROVAL
@@ -882,18 +957,15 @@ def _complete_workflow(instance):
 
 def has_pending_conditions(application):
     """Indique si le dossier a des réserves non encore validées."""
-    return _pending_conditions_exist(application)
+    return _pending_conditions_exist(application, stages=(ApprovalCondition.Stage.APPROVAL, ApprovalCondition.Stage.DISBURSEMENT))
 
 
 @transaction.atomic
 def try_finalize_approval(application):
     """Passe le dossier en approuvé si toutes les réserves sont validées."""
-    if _pending_conditions_exist(application):
-        return None
-
     content_type = ContentType.objects.get_for_model(application.__class__)
     instance = (
-        WorkflowInstance.all_tenants.filter(
+        WorkflowInstance.all_tenants.select_for_update().filter(
             content_type=content_type,
             object_id=application.pk,
             status=WorkflowInstance.Status.AWAITING_CONDITIONS,
@@ -901,8 +973,11 @@ def try_finalize_approval(application):
         .order_by("-created_at")
         .first()
     )
-    if instance is None:
+    if instance is None or _pending_conditions_exist(application, instance):
         return None
+
+    if (application.amount_proposed or application.amount_requested) != instance.amount:
+        raise WorkflowError("Le montant du dossier a changé depuis le vote. Un nouvel accord est nécessaire.")
 
     from apps.credits.instruction_policy import assert_coverage_for_approval
 
@@ -924,9 +999,21 @@ def try_finalize_approval(application):
     return instance
 
 
+def _lock_open_condition(condition):
+    # Même ordre de verrous que le traitement d'une décision et d'une soumission.
+    from apps.credits.models import CreditApplication
+    CreditApplication.all_tenants.select_for_update().get(pk=condition.application_id, tenant_id=condition.tenant_id)
+    WorkflowInstance.all_tenants.select_for_update().get(pk=condition.task.instance_id)
+    condition = ApprovalCondition.objects.select_for_update().get(pk=condition.pk)
+    if not condition.actionable_cycle:
+        raise WorkflowError("Cette réserve appartient à un circuit clos.")
+    return condition
+
+
 @transaction.atomic
-def lift_condition(condition, user, comment=""):
+def lift_condition(condition, user, comment="", evidence_document_id=None):
     """Marque une réserve comme levée (chargé de dossier)."""
+    condition = _lock_open_condition(condition)
     if condition.status != ApprovalCondition.Status.PENDING:
         raise WorkflowError("Cette réserve n'est pas en attente de levée.")
 
@@ -936,13 +1023,22 @@ def lift_condition(condition, user, comment=""):
     allowed = (
         user.is_superuser
         or getattr(user, "is_group_level", False)
-        or user.id in {submitter_id, creator_id}
+        or user.id in {submitter_id, creator_id, condition.responsible_id}
     )
     if not allowed:
         raise WorkflowError(
             "Seul le chargé de dossier peut marquer une réserve comme levée."
         )
 
+    if evidence_document_id is not None:
+        from apps.documents.models import Document
+        evidence = Document.all_tenants.select_for_update().filter(
+            pk=evidence_document_id, tenant_id=application.tenant_id,
+            content_type=ContentType.objects.get_for_model(application), object_id=application.pk,
+        ).exclude(file="").exclude(verification_status="REJECTED").first()
+        if evidence is None:
+            raise WorkflowError("La pièce choisie doit être un document disponible sur ce dossier.")
+        condition.evidence_document = evidence
     condition.status = ApprovalCondition.Status.LIFTED
     condition.lifted_by = user
     condition.lifted_at = timezone.now()
@@ -954,6 +1050,7 @@ def lift_condition(condition, user, comment=""):
 @transaction.atomic
 def validate_condition(condition, user, comment=""):
     """Valide la levée d'une réserve (émetteur uniquement)."""
+    condition = _lock_open_condition(condition)
     if condition.status != ApprovalCondition.Status.LIFTED:
         raise WorkflowError(
             "Seule une réserve levée peut être validée par son émetteur."
@@ -983,6 +1080,7 @@ def return_lift(condition, user, comment=""):
     chargé de dossier peut de nouveau commenter puis re-soumettre la levée,
     autant de fois que nécessaire, jusqu'à confirmation finale.
     """
+    condition = _lock_open_condition(condition)
     if condition.status != ApprovalCondition.Status.LIFTED:
         raise WorkflowError(
             "Seule une réserve en attente de confirmation peut être renvoyée."
@@ -1018,8 +1116,13 @@ def process_decision(
     reserves=None,
     return_to_submitter=False,
     committee_record=None,
+    committee_minutes_id=None,
 ):
     """Traite une décision sur une tâche d'approbation."""
+    from apps.credits.models import CreditApplication
+
+    if task.instance.content_type_id == ContentType.objects.get_for_model(CreditApplication).pk:
+        CreditApplication.all_tenants.select_for_update().get(pk=task.instance.object_id, tenant_id=task.tenant_id)
     # Sérialise les décisions des branches parallèles avant de verrouiller la tâche.
     WorkflowInstance.all_tenants.select_for_update().get(pk=task.instance_id, tenant_id=task.tenant_id)
     task = (
@@ -1040,26 +1143,54 @@ def process_decision(
     ):
         raise WorkflowError("Le circuit n'est plus en cours.")
 
-    if not user_can_act(user, task.step, application=_get_credit_application(instance), amount=instance.amount):
+    application = _get_credit_application(instance)
+    if not user_can_act(user, task.step, application=application, amount=instance.amount):
         raise WorkflowError(
             "Vous n'êtes pas habilité à statuer sur cette étape."
         )
 
-    application = _get_credit_application(instance)
     _check_self_validation(user, instance)
-    _require_committee_pv(task, application, decision)
+    if reserves:
+        from .serializers import ReserveInputSerializer
+        payload = ReserveInputSerializer(data=reserves, many=True)
+        if not payload.is_valid():
+            raise WorkflowError("Vérifiez la description, le stade et la date des réserves.")
+        reserves = payload.validated_data
+    validated_opinion = _validate_opinion(task, decision, opinion, reserves)
+    if application is not None and decision == ApprovalTask.Status.APPROVED:
+        amount = proposed_amount if proposed_amount is not None else application.amount_proposed
+        if amount is None:
+            amount = application.amount_requested
+        if amount is None or amount <= 0:
+            raise WorkflowError("Le montant examiné doit être strictement positif.")
+        if amount != instance.amount:
+            if not user_can_act(user, task.step, application=application, amount=amount):
+                raise WorkflowError("Vous n'êtes pas habilité à statuer sur le montant proposé.")
+            replacement = _revise_credit_decision(task, application, amount, user, comment, validated_opinion, reserves)
+            if replacement is not None:
+                return replacement
+        if proposed_amount is not None and application.amount_proposed != proposed_amount:
+            _apply_proposed_amount(instance, proposed_amount)
+        task.proposed_amount = instance.amount
+    minutes = _require_committee_pv(task, application, decision, committee_minutes_id)
     if application is not None:
         from apps.credits.governance import snapshot
 
         task.decision_snapshot = snapshot(application)
+        task.decision_snapshot["examined_amount"] = str(instance.amount)
     if is_credit_committee_step(task.step) and decision != "RETURNED":
         from .committee import validate_committee
 
         unfavorable = decision == "REJECTED" or opinion == ApprovalTask.Opinion.DEFAVORABLE
         record = validate_committee(task, user, committee_record or {}, approve=not unfavorable, reject=unfavorable)
+        if minutes is not None:
+            task.committee_minutes = minutes
+            record["minutes"] = {
+                "id": str(minutes.pk), "name": minutes.name, "version": minutes.version,
+                "sha256": minutes.sha256, "amount": str(instance.amount), "task": str(task.pk),
+            }
         task.committee_record = record
 
-    validated_opinion = _validate_opinion(task, decision, opinion, reserves)
     if (
         validated_opinion == ApprovalTask.Opinion.FAVORABLE_SOUS_RESERVE
         and application is None
@@ -1168,26 +1299,13 @@ def process_decision(
         raise WorkflowError("Décision inconnue.")
 
     task.status = ApprovalTask.Status.APPROVED
-    if proposed_amount is not None:
-        task.proposed_amount = proposed_amount
-        _apply_proposed_amount(instance, proposed_amount)
-    elif application is not None and getattr(
-        application, "amount_proposed", None
-    ) is not None:
-        _apply_proposed_amount(instance, application.amount_proposed)
-    if application is not None:
-        application.refresh_from_db()
-        from apps.credits.governance import snapshot
-
-        task.decision_snapshot = snapshot(application)
     task.save()
 
     if (
         validated_opinion == ApprovalTask.Opinion.FAVORABLE_SOUS_RESERVE
         and application
     ):
-        cleaned = [r.strip() for r in (reserves or []) if r and r.strip()]
-        _create_conditions(task, application, user, cleaned)
+        _create_conditions(task, application, user, reserves)
 
     current_tasks = instance.tasks.filter(step__order=instance.current_order)
     if current_tasks.filter(status=ApprovalTask.Status.PENDING).exists():

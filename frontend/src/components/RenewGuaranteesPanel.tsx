@@ -91,6 +91,7 @@ export function RenewGuaranteesPanel({
       ).data,
     onSuccess: (_data, vars) => {
       qc.invalidateQueries({ queryKey: ["guarantees", applicationId] });
+      qc.invalidateQueries({ queryKey: ["collateral-summary", applicationId] });
       qc.invalidateQueries({
         queryKey: ["renewable-guarantees", applicationId],
       });

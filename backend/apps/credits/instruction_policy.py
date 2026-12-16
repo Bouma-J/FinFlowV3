@@ -3,7 +3,16 @@ from __future__ import annotations
 
 from apps.workflow.services import WorkflowError
 
-from .models import CreditInstructionPolicy, FinancialAnalysis
+from .models import CreditInstructionPolicy, FinancialAnalysis, PurposeType
+
+
+def financing_purpose_error(application):
+    if application.purpose_type not in PurposeType.values:
+        return "Renseignez le type de besoin dans le dossier avant la soumission."
+    if (application.verified_contribution or application.confirmed_cofinancing):
+        if not (application.funding_evidence or "").strip() or not application.funding_verified_on:
+            return "Précisez la preuve et la date pour les fonds déclarés vérifiés ou confirmés."
+    return ""
 
 
 def get_instruction_policy(tenant_id, *, application=None) -> CreditInstructionPolicy:
@@ -126,6 +135,9 @@ def build_readiness(application) -> dict:
             message="" if ok else "Le type de client ne correspond pas au produit.",
         )
 
+    purpose_error = financing_purpose_error(application)
+    add("purpose_type", "Type de besoin renseigné", not purpose_error, message=purpose_error)
+
     amount = application.amount_requested
     duration = application.duration_months
     bounds_ok = True
@@ -170,7 +182,7 @@ def build_readiness(application) -> dict:
         else "Ajoutez une analyse de référence avec recommandation.",
     )
     if reference is not None:
-        from .analysis_validation import capacity_blocks_submission
+        from .analysis_validation import assert_analysis_ready_for_submission, capacity_blocks_submission
 
         capacity_message = capacity_blocks_submission(application, reference)
         add(
@@ -179,6 +191,11 @@ def build_readiness(application) -> dict:
             not capacity_message,
             message=capacity_message,
         )
+        if analysis_ok and not capacity_message:
+            try:
+                assert_analysis_ready_for_submission(application)
+            except WorkflowError as exc:
+                add("analysis_completeness", "Contrôles de l’analyse de référence", False, message=str(exc))
 
     if reference and not policy.allow_unfavorable_analysis_submit:
         fav_ok = (

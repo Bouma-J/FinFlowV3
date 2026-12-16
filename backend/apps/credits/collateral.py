@@ -50,15 +50,29 @@ def haircut_key_for_guarantee(guarantee) -> str:
     return "haircut_other"
 
 
-def retained_value(guarantee, thresholds) -> Decimal:
-    """Valeur retenue après haircut filiale (sur current_value déjà décotée titres)."""
+def collateral_valuation(guarantee, thresholds):
+    """Décoter le bien avant de servir les inscriptions et les frais de réalisation."""
     base = _dec(guarantee.current_value)
-    key = haircut_key_for_guarantee(guarantee)
-    haircut = _haircut_pct(thresholds, key)
-    factor = (Decimal("100") - haircut) / Decimal("100")
-    if factor < 0:
-        factor = Decimal("0")
-    return (base * factor).quantize(Decimal("0.01"))
+    prior = Decimal("0")
+    issue = ""
+    if guarantee.guarantee_type == "MORTGAGE":
+        prior = max(Decimal("0"), _dec(guarantee.prior_lien_amount))
+        if guarantee.mortgage_rank in ("2", "OTHER") and guarantee.prior_lien_amount is None:
+            issue = "montant des inscriptions antérieures à renseigner"
+        elif prior and guarantee.value_to_consider is not None:
+            if guarantee.lien_valuation_basis == "NET":
+                base += prior
+            elif guarantee.lien_valuation_basis != "GROSS":
+                issue = "préciser si les inscriptions antérieures sont déjà déduites de la valeur à considérer"
+    costs = max(Decimal("0"), _dec(guarantee.realization_costs))
+    haircut = _haircut_pct(thresholds, haircut_key_for_guarantee(guarantee))
+    factor = max(Decimal("0"), Decimal("1") - haircut / 100)
+    retained = Decimal("0") if issue else max(Decimal("0"), base * factor - prior - costs)
+    return base, prior, costs, retained.quantize(Decimal("0.01")), issue
+
+
+def retained_value(guarantee, thresholds) -> Decimal:
+    return collateral_valuation(guarantee, thresholds)[3]
 
 
 def build_collateral_summary(application, thresholds=None) -> dict:
@@ -92,11 +106,14 @@ def build_collateral_summary(application, thresholds=None) -> dict:
     guarantee_rows = []
     total_retained = Decimal("0")
     total_gross = Decimal("0")
+    gross_known = True
     alerts = []
 
     for g in guarantees:
-        gross = _dec(g.current_value)
-        retained = retained_value(g, thresholds)
+        gross, priority, costs, retained, issue = collateral_valuation(g, thresholds)
+        if issue:
+            gross_known = False
+            alerts.append(f"Garantie {g.reference or g.pk} : {issue}. Couverture retenue nulle en attente de précision.")
         total_gross += gross
         total_retained += retained
         if gross <= 0:
@@ -138,7 +155,9 @@ def build_collateral_summary(application, thresholds=None) -> dict:
                 "guarantee_type_display": g.get_guarantee_type_display(),
                 "pledge_category": g.pledge_category or "",
                 "status": g.status,
-                "gross_value": str(gross),
+                "gross_value": None if issue else str(gross),
+                "prior_lien_amount": str(priority),
+                "realization_costs": str(costs) if g.realization_costs is not None else None,
                 "retained_value": str(retained),
                 "haircut_key": haircut_key_for_guarantee(g),
                 "haircut_pct": str(_haircut_pct(thresholds, haircut_key_for_guarantee(g))),
@@ -178,6 +197,7 @@ def build_collateral_summary(application, thresholds=None) -> dict:
         eng_amt = _dec(eng.amount)
         surety_total += eng_amt
         surety = eng.surety
+        total_committed = _dec(surety.total_committed)
         ceiling = _dec(getattr(surety, "commitment_ceiling", 0))
         if ceiling <= 0:
             alerts.append(
@@ -190,11 +210,11 @@ def build_collateral_summary(application, thresholds=None) -> dict:
             payments = _optional_dec(getattr(surety, "existing_monthly_payments", None))
             if charges is not None or payments is not None:
                 base = income - (charges or Decimal("0")) - (payments or Decimal("0"))
-                if eng_amt > base * Decimal("12"):
+                if total_committed > base * Decimal("12"):
                     alerts.append(
-                        f"Caution {surety.display_name} : l'engagement dépasse douze mois de revenu après charges et mensualités."
+                        f"Caution {surety.display_name} : les engagements cumulés dépassent douze mois de revenu après charges et mensualités."
                     )
-            elif eng_amt > income * Decimal("12"):
+            elif total_committed > income * Decimal("12"):
                 alerts.append(
                     f"Caution {surety.display_name} : engagement élevé vs revenu estimé."
                 )
@@ -206,9 +226,8 @@ def build_collateral_summary(application, thresholds=None) -> dict:
                 "surety_type": getattr(surety, "surety_type", "") if surety else "",
                 "amount": str(eng_amt),
                 "ceiling": str(ceiling) if surety else "0",
-                "available_ceiling": str(
-                    getattr(surety, "available_ceiling", "") or ""
-                ),
+                "total_committed": str(total_committed),
+                "available_ceiling": str(ceiling - total_committed) if ceiling > 0 else None,
                 "signed_date": (
                     eng.signed_date.isoformat() if eng.signed_date else None
                 ),
@@ -243,7 +262,11 @@ def build_collateral_summary(application, thresholds=None) -> dict:
         "currency": getattr(application, "currency", None)
         or getattr(getattr(application, "product", None), "currency", "XOF"),
         "guarantees": guarantee_rows,
-        "guarantees_gross_total": str(total_gross),
+        "guarantees_gross_total": str(total_gross) if gross_known else None,
+        "guarantee_gross_coverage_pct": (
+            str((total_gross / amount_dec * 100).quantize(Decimal("0.01")))
+            if gross_known and amount_dec > 0 else None
+        ),
         "guarantees_retained_total": str(total_retained),
         "guarantee_coverage_pct": str(coverage) if coverage is not None else None,
         "guarantee_gap": str(gap) if gap is not None else None,

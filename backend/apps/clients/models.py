@@ -1,4 +1,5 @@
 """Clients particuliers, professionnels et entreprises (avec KYC)."""
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -315,12 +316,15 @@ class Client(TenantScopedModel, AuthoredModel):
         choices=KycStatus.choices, default=KycStatus.PENDING,
     )
     kyc_validated_at = models.DateField("KYC validé le", null=True, blank=True)
+    kyc_prepared_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    kyc_reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
 
     is_active = models.BooleanField("actif", default=True)
 
     class Meta:
         verbose_name = "client"
         verbose_name_plural = "clients"
+        permissions = [("validate_client_kyc", "Peut apposer le visa KYC indépendant")]
         ordering = ["-created_at"]
         indexes = [
             models.Index(fields=["tenant", "client_type"]),

@@ -169,6 +169,13 @@ class Guarantee(TenantScopedModel, AuthoredModel):
         "montant des inscriptions antérieures",
         max_digits=18, decimal_places=2, null=True, blank=True,
     )
+    lien_valuation_basis = models.CharField(
+        "base de la valeur à considérer", max_length=5, blank=True,
+        choices=[("GROSS", "Avant inscriptions antérieures"), ("NET", "Inscriptions antérieures déjà déduites")],
+    )
+    realization_costs = models.DecimalField(
+        "frais de réalisation estimés", max_digits=18, decimal_places=2, null=True, blank=True,
+    )
 
     # ------------------------------------------------------------------ #
     # Propriétaire du bien (hypothèque / gage)

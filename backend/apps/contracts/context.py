@@ -32,6 +32,17 @@ def fmt_money(value) -> str:
     return text.replace(",", " ")
 
 
+def surety_terms(engagement):
+    return {
+        "engagement": str(engagement.pk),
+        "application": str(engagement.application_id),
+        "surety": str(engagement.surety_id),
+        "amount": fmt_money(engagement.amount),
+        "currency": engagement.application.currency,
+        "engagement_type": engagement.engagement_type,
+    }
+
+
 def fmt_amount_words(value, currency: str = "francs CFA") -> str:
     """Montant en toutes lettres (français)."""
     if value in (None, "") or num2words is None:
@@ -967,8 +978,17 @@ def build_context(
                 ctx[f"garantie_{key}"] = value
 
     # --- Variables manuelles (priorité aux valeurs saisies) -------------- #
+    if primary_engagement is not None:
+        if not engagements or engagements[0].pk != primary_engagement.pk:
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError("Cet engagement ne correspond plus au dossier.")
+        ctx["surety_terms"] = surety_terms(engagements[0])
     if extra_values:
         for key, value in extra_values.items():
+            if primary_engagement is not None and key in ctx and (
+                key.startswith("caution") or key in {"surety_terms", "total_cautions", "nombre_cautions"}
+            ):
+                continue
             if value not in (None, ""):
                 ctx[str(key)] = value
 

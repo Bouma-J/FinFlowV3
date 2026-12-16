@@ -29,6 +29,20 @@ def _app(tenant, client, product, *, ref="D-AV"):
     )
 
 
+def _record_monthly_plan(analysis):
+    schedule = analysis._compute_loan_schedule()
+    service = {}
+    for payment in schedule:
+        month = payment["due_date"].isoformat()[:7]
+        service[month] = service.get(month, Decimal("0")) + payment["total"]
+    analysis.analysis_details.update({
+        "opening_cash_balance": "0",
+        "cashflow": [{"month": month, "inflows": str(analysis.projected_monthly_inflows),
+                      "outflows": "0", "new_service": str(due)} for month, due in service.items()],
+    })
+    analysis.save(update_fields=["analysis_details"])
+
+
 def test_draft_stays_out_of_the_reference_until_it_is_recorded(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         application = _app(tenant_a, client_a, product_a, ref="D-DRAFT")
@@ -234,8 +248,8 @@ def test_purpose_changes_the_required_test_without_a_new_form(tenant_a, product_
         analysis.salary_income = Decimal("0")
         analysis.pension_income = Decimal("80000")
         analysis.save(update_fields=["analysis_details", "salary_income", "pension_income", "updated_at"])
-        with pytest.raises(WorkflowError, match="quotité"):
-            assert_analysis_ready_for_submission(application)
+        assert assert_analysis_ready_for_submission(application) is not None
+        assert analysis.net_salary == 0
 
         analysis.salary_income = Decimal("200000")
         analysis.save(update_fields=["salary_income", "updated_at"])
@@ -279,6 +293,9 @@ def test_purpose_changes_the_required_test_without_a_new_form(tenant_a, product_
             assert_analysis_ready_for_submission(application)
         analysis.projected_monthly_inflows = Decimal("500000")
         analysis.save(update_fields=["projected_monthly_inflows", "updated_at"])
+        with pytest.raises(WorkflowError, match="prévision datée"):
+            assert_analysis_ready_for_submission(application)
+        _record_monthly_plan(analysis)
         assert assert_analysis_ready_for_submission(application) is not None
 
         application.purpose_type = "OTHER"
@@ -319,6 +336,42 @@ def test_minimal_cash_gap_requires_a_comment(tenant_a, product_a, client_a):
         assert assert_analysis_ready_for_submission(application) is not None
 
 
+def test_incalculable_installment_blocks_even_for_consumption(tenant_a, product_a, client_a):
+    from unittest.mock import patch
+
+    with tenant_context(tenant_a.id):
+        app = _app(tenant_a, client_a, product_a, ref="D-NO-SCHEDULE")
+        app.purpose_type = "CONSUMPTION"
+        app.save(update_fields=["purpose_type"])
+        FinancialAnalysis.objects.create(
+            tenant=tenant_a, application=app, is_reference=True, salary_income=Decimal("200000"),
+            recommendation=FinancialAnalysis.Recommendation.FAVORABLE,
+        )
+        with patch.object(FinancialAnalysis, "_compute_loan_schedule", return_value=None):
+            with pytest.raises(WorkflowError, match="échéancier du crédit est incalculable"):
+                assert_analysis_ready_for_submission(app)
+
+
+@pytest.mark.parametrize("kind", ["CORPORATE", "PROFESSIONAL"])
+def test_seasonal_operation_can_use_documented_campaign_instead_of_ordinary_turnover(
+    tenant_a, product_a, client_a, kind,
+):
+    with tenant_context(tenant_a.id):
+        client_a.client_type = kind
+        client_a.save(update_fields=["client_type"])
+        app = _app(tenant_a, client_a, product_a, ref="D-SEASON")
+        analysis = FinancialAnalysis.objects.create(
+            tenant=tenant_a, application=app, members_count=8 if kind == "PROFESSIONAL" else None,
+            recommendation=FinancialAnalysis.Recommendation.FAVORABLE, projected_monthly_inflows=Decimal("150000"),
+            analysis_details={"campaign_open": "yes", "campaign_revenue": "1800000"},
+        )
+        with pytest.raises(WorkflowError, match="recettes et les charges"):
+            assert_analysis_ready_for_submission(app)
+        analysis.analysis_details["campaign_charges"] = "0"
+        _record_monthly_plan(analysis)
+        assert assert_analysis_ready_for_submission(app) is not None
+
+
 def test_creation_drops_past_turnover_and_requires_the_forecast(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         application = _app(tenant_a, client_a, product_a, ref="D-CREATE")
@@ -335,6 +388,9 @@ def test_creation_drops_past_turnover_and_requires_the_forecast(tenant_a, produc
             assert_analysis_ready_for_submission(application)
         analysis.projected_monthly_inflows = Decimal("150000")
         analysis.save(update_fields=["projected_monthly_inflows", "updated_at"])
+        with pytest.raises(WorkflowError, match="prévision datée"):
+            assert_analysis_ready_for_submission(application)
+        _record_monthly_plan(analysis)
         assert assert_analysis_ready_for_submission(application) is not None
 
 

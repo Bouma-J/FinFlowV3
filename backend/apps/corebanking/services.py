@@ -207,29 +207,30 @@ class SimulatedAdapter(BaseAdapter):
                 raw.setdefault("responseCode", 200)
                 raw.setdefault("refDemande", loan_ref)
                 raw.setdefault("simulated", True)
-                settled, outstanding = _normalize_credit_schedule(raw)
-                overdue = compute_cbs_overdue(raw)
-                return {
-                    "status": "ACK",
-                    "settled": overdue["settled"],
-                    "outstanding": str(overdue["outstanding"] or outstanding),
-                    "days_overdue": overdue["days_overdue"],
-                    "overdue_amount": str(overdue["overdue_amount"]),
-                    "currency": payload.get("currency") or "XOF",
-                    "external_reference": f"CBS-LOAN-{loan_ref or 'NA'}",
-                    "schedule": raw.get("datas") or [],
-                    "raw": raw,
-                }
-            portfolio_row = _sim_portfolio_row_for_ref(simulate, loan_ref)
-            if portfolio_row is not None:
-                raw = _situation_from_portfolio_row(portfolio_row, loan_ref)
-                overdue = compute_cbs_overdue(raw)
+                overdue = compute_cbs_overdue(raw, loan_ref=loan_ref)
                 return {
                     "status": "ACK",
                     "settled": overdue["settled"],
                     "outstanding": str(overdue["outstanding"]),
                     "days_overdue": overdue["days_overdue"],
                     "overdue_amount": str(overdue["overdue_amount"]),
+                    "overdue_status_known": overdue["overdue_status_known"],
+                    "currency": payload.get("currency") or "XOF",
+                    "external_reference": f"CBS-LOAN-{loan_ref or 'NA'}",
+                    "schedule": _credit_situation_rows(raw, loan_ref),
+                    "raw": raw,
+                }
+            portfolio_row = _sim_portfolio_row_for_ref(simulate, loan_ref)
+            if portfolio_row is not None:
+                raw = _situation_from_portfolio_row(portfolio_row, loan_ref)
+                overdue = compute_cbs_overdue(raw, loan_ref=loan_ref)
+                return {
+                    "status": "ACK",
+                    "settled": overdue["settled"],
+                    "outstanding": str(overdue["outstanding"]),
+                    "days_overdue": overdue["days_overdue"],
+                    "overdue_amount": str(overdue["overdue_amount"]),
+                    "overdue_status_known": overdue["overdue_status_known"],
                     "currency": payload.get("currency") or "XOF",
                     "external_reference": f"CBS-LOAN-{loan_ref or 'NA'}",
                     "num_demande": str(portfolio_row.get("numDemande") or ""),
@@ -276,15 +277,19 @@ class SimulatedAdapter(BaseAdapter):
                 "responseCode": 200,
                 "refDemande": loan_ref,
                 "datas": datas,
+                "encours": str(outstanding),
+                "impaye": "0",
+                "nbreJrsRetard": 0,
                 "context": "CREDIT SITUATION",
             }
-            overdue = compute_cbs_overdue(raw)
+            overdue = compute_cbs_overdue(raw, loan_ref=loan_ref)
             return {
                 "status": "ACK",
                 "settled": overdue["settled"] if not settled else True,
                 "outstanding": str(outstanding),
                 "days_overdue": 0 if settled else overdue["days_overdue"],
                 "overdue_amount": "0" if settled else str(overdue["overdue_amount"]),
+                "overdue_status_known": overdue["overdue_status_known"],
                 "currency": payload.get("currency") or "XOF",
                 "external_reference": f"CBS-LOAN-{loan_ref or 'NA'}",
                 "schedule": datas,
@@ -690,7 +695,8 @@ class RestAdapter(BaseAdapter):
                 )
             )
 
-        settled, outstanding = _normalize_credit_schedule(data)
+        settled, outstanding = _normalize_credit_schedule(data, loan_ref=ref)
+        selected_rows = _credit_situation_rows(data, ref)
         currency = (
             str(data.get("codeDevise") or payload.get("currency") or "XOF")
             .strip()
@@ -712,7 +718,7 @@ class RestAdapter(BaseAdapter):
             "ref_demande": str(data.get("refDemande") or ref),
             "num_contrat": str(data.get("numContrat") or ""),
             "montant": data.get("montant"),
-            "schedule": data.get("datas") or [],
+            "schedule": selected_rows,
             "raw": data,
         }
 
@@ -1284,19 +1290,60 @@ def _normalize_status_token(value: str) -> str:
 
 
 def _is_paid_schedule_status(statut: str) -> bool:
-    token = _normalize_status_token(statut)
-    if not token:
-        return False
+    return _normalize_status_token(statut) in _PAID_STATUSES
+
+
+_OPEN_INSTALLMENT_STATUSES = {"impaye", "impayee", "en attente", "non paye", "non payee",
+                              "echu", "echue", "pending", "unpaid", "overdue", "a echoir"}
+_PARTIAL_STATUSES = {"partiellement paye", "partiellement payee", "partially paid"}
+
+
+def _cbs_amount(value, label):
+    try:
+        amount = Decimal(str(value))
+    except (TypeError, ValueError, InvalidOperation):
+        amount = None
+    if amount is None or not amount.is_finite() or amount < 0:
+        raise CoreBankingError(f"Solde non confirmé. Valeur CBS absente ou invalide ({label}).")
+    return amount
+
+
+def _installment_balance(row):
+    token = _normalize_status_token(str(row.get("statut") or row.get("status") or ""))
     if token in _PAID_STATUSES:
-        return True
-    return any(p in token for p in ("paye", "solde", "regle", "paid", "settled"))
+        return Decimal("0")
+    if token in _PARTIAL_STATUSES:
+        return _cbs_amount(_first_present(row, "resteAPayer", "montantRestant"), "reste à payer")
+    if token not in _OPEN_INSTALLMENT_STATUSES:
+        raise CoreBankingError("Solde non confirmé. Statut d’échéance CBS inconnu.")
+    if row.get("montantTotal") not in (None, ""):
+        return _cbs_amount(row["montantTotal"], "échéance")
+    capital = _cbs_amount(row.get("montantCapital"), "capital")
+    return capital + _cbs_amount(_first_present(row, "montantInteret", default=0), "intérêt")
 
 
 def _datas_looks_like_schedule(rows: list) -> bool:
     if not rows or not isinstance(rows[0], dict):
         return False
     row = rows[0]
-    return any(k in row for k in ("echeance", "statut", "montantTotal", "montantCapital"))
+    has_amount = any(
+        key in row for key in ("montantTotal", "montantCapital", "montantInteret")
+    )
+    has_due_marker = any(
+        key in row
+        for key in (
+            "echeance",
+            "date",
+            "dateEcheance",
+            "date_echeance",
+            "dueDate",
+        )
+    )
+    has_loan_marker = any(
+        key in row
+        for key in ("encours", "numeroPret", "numeroDemande", "montantPret", "impaye")
+    )
+    return (has_due_marker and has_amount) or (has_amount and not has_loan_marker)
 
 
 def _datas_looks_like_loans(rows: list) -> bool:
@@ -1305,60 +1352,110 @@ def _datas_looks_like_loans(rows: list) -> bool:
     row = rows[0]
     return any(
         k in row
-        for k in ("encours", "numeroPret", "numeroDemande", "montantPret", "impaye")
+        for k in (
+            "encours",
+            "numeroPret",
+            "numPret",
+            "numeroDemande",
+            "numDemande",
+            "refDemande",
+            "numeroContrat",
+            "numContrat",
+            "montantPret",
+            "impaye",
+            "impayeInteret",
+            "penalite",
+            "totalDU",
+        )
     )
 
 
-def _normalize_credit_schedule(data: dict) -> tuple[bool, Decimal]:
+_CBS_LOAN_REFERENCE_FIELDS = (
+    "loan_ref",
+    "refDemande",
+    "ref_demande",
+    "numeroDemande",
+    "numDemande",
+    "numeroPret",
+    "numPret",
+    "num_pret",
+    "numeroContrat",
+    "numContrat",
+    "num_contrat",
+    "reference",
+    "ref",
+)
+_CBS_OUTSTANDING_FIELDS = (
+    "encours",
+    "outstanding",
+    "capitalRestantDu",
+    "capital_restant_du",
+    "soldeRestantDu",
+    "soldeRestant",
+)
+
+
+def _first_present(mapping: dict, *keys, default=None):
+    """Renvoie la première valeur renseignée, en préservant les zéros explicites."""
+    for key in keys:
+        if key in mapping and mapping[key] not in (None, ""):
+            return mapping[key]
+    return default
+
+
+def _credit_rows_for_loan(data: dict, loan_ref: str | None = None) -> list[dict]:
+    """Sélectionne une seule ligne de prêt sans agréger le portefeuille client."""
+    rows = data.get("datas") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    candidates = rows
+    if not all(isinstance(row, dict) for row in candidates):
+        raise CoreBankingError("Solde non confirmé. Liste de prêts CBS incomplète.")
+    requested = str(loan_ref or "").strip().casefold()
+    if not requested and len(candidates) == 1:
+        return candidates
+    matches = []
+    for row in candidates:
+        refs = {
+            str(row.get(key) or "").strip().casefold()
+            for key in _CBS_LOAN_REFERENCE_FIELDS
+            if row.get(key) not in (None, "")
+        }
+        if requested in refs:
+            matches.append(row)
+    if len(matches) != 1:
+        detail = "aucune correspondance" if not matches else "plusieurs correspondances"
+        raise CoreBankingError(
+            f"Solde non confirmé. Réponse CBS ambiguë pour le prêt {loan_ref or 'demandé'} ({detail}). "
+            "L'encours n'a pas été calculé."
+        )
+    return matches
+
+
+def _credit_situation_rows(data: dict, loan_ref: str | None = None) -> list[dict]:
+    """Renvoie une ligne de situation ou l'échéancier complet, selon le format CBS."""
+    rows = data.get("datas") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    if _datas_looks_like_loans(rows) and not _datas_looks_like_schedule(rows):
+        return _credit_rows_for_loan(data, loan_ref)
+    return rows
+
+
+def _normalize_credit_schedule(
+    data: dict, loan_ref: str | None = None
+) -> tuple[bool, Decimal]:
     """
     Déduit soldé / encours depuis la réponse Perfect ``crd/situation``.
 
     Formats supportés :
     - échéancier doc Perfect : ``statut`` / ``montantTotal`` / capital+intérêt
-    - liste de prêts Vision : somme des ``encours``
+    - ligne de prêt Vision : encours de la référence demandée
     """
-    rows = data.get("datas")
-    if not isinstance(rows, list) or not rows:
-        # Sans échéancier : considérer non soldé sauf montant nul.
-        try:
-            montant = Decimal(str(data.get("montant") or "0"))
-        except (InvalidOperation, TypeError, ValueError):
-            montant = Decimal("0")
-        return False, montant
-
-    if _datas_looks_like_loans(rows) and not _datas_looks_like_schedule(rows):
-        outstanding = Decimal("0")
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            try:
-                outstanding += Decimal(
-                    str(
-                        row.get("encours")
-                        if row.get("encours") not in (None, "")
-                        else row.get("montantPret")
-                        or "0"
-                    )
-                )
-            except (InvalidOperation, TypeError, ValueError):
-                continue
-        return outstanding <= 0, outstanding
-
-    outstanding = Decimal("0")
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if _is_paid_schedule_status(str(row.get("statut") or "")):
-            continue
-        try:
-            if row.get("montantTotal") not in (None, ""):
-                outstanding += Decimal(str(row["montantTotal"]))
-            else:
-                outstanding += Decimal(str(row.get("montantCapital") or "0"))
-                outstanding += Decimal(str(row.get("montantInteret") or "0"))
-        except (InvalidOperation, TypeError, ValueError):
-            continue
-    return outstanding <= 0, outstanding
+    result = compute_cbs_overdue(data, loan_ref=loan_ref)
+    if result["outstanding"] is None:
+        raise CoreBankingError("Solde non confirmé. Le CBS ne fournit aucun encours exploitable.")
+    return result["settled"], result["outstanding"]
 
 
 def _parse_schedule_date(value):
@@ -1377,7 +1474,7 @@ def _parse_schedule_date(value):
         return None
 
 
-def compute_cbs_overdue(data: dict, as_of=None) -> dict:
+def compute_cbs_overdue(data: dict, as_of=None, *, loan_ref: str | None = None) -> dict:
     """
     Calcule le retard à partir de l'échéancier CBS (``crd/situation``).
 
@@ -1392,52 +1489,83 @@ def compute_cbs_overdue(data: dict, as_of=None) -> dict:
     if not isinstance(rows, list):
         rows = []
 
-    overdue_amount = Decimal("0")
-    oldest = None
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if _is_paid_schedule_status(str(row.get("statut") or row.get("status") or "")):
-            continue
-        due = _parse_schedule_date(
-            row.get("date")
-            or row.get("dateEcheance")
-            or row.get("dueDate")
-            or row.get("date_echeance")
-        )
-        if due is None or due >= as_of:
-            continue
-        try:
-            if row.get("montantTotal") not in (None, ""):
-                amount = Decimal(str(row["montantTotal"]))
-            else:
-                amount = Decimal(str(row.get("montantCapital") or "0"))
-                amount += Decimal(str(row.get("montantInteret") or "0"))
-        except (InvalidOperation, TypeError, ValueError):
-            amount = Decimal("0")
-        overdue_amount += amount
-        if oldest is None or due < oldest:
-            oldest = due
+    if not all(isinstance(row, dict) for row in rows):
+        raise CoreBankingError("Solde non confirmé. La réponse CBS contient une ligne illisible.")
+    summary = None
+    if rows:
+        kinds = {"schedule" if _datas_looks_like_schedule([row]) else
+                 "loan" if _datas_looks_like_loans([row]) else "unknown" for row in rows}
+        if kinds == {"loan"}:
+            summary = _credit_rows_for_loan({"datas": rows}, loan_ref)[0]
+        elif kinds != {"schedule"}:
+            raise CoreBankingError("Solde non confirmé. Format de situation CBS ambigu.")
+    elif _first_present(raw, *_CBS_OUTSTANDING_FIELDS) is not None:
+        summary = raw
+        if loan_ref and _first_present(raw, *_CBS_LOAN_REFERENCE_FIELDS) is not None:
+            _credit_rows_for_loan({"datas": [raw]}, loan_ref)
+    else:
+        return {"settled": False, "outstanding": None, "days_overdue": 0,
+                "overdue_amount": Decimal("0"), "oldest_due": None, "overdue_status_known": False}
 
-    settled, outstanding = _normalize_credit_schedule(
-        raw if isinstance(raw.get("datas"), list) else {**raw, "datas": rows}
-    )
-    if settled or (outstanding <= 0 and overdue_amount <= 0):
+    if summary is not None:
+        row = summary
+        outstanding = _cbs_amount(_first_present(row, *_CBS_OUTSTANDING_FIELDS), "encours")
+        amount_raw = _first_present(
+            row,
+            "overdue_amount",
+            "totalDU",
+            "montantImpaye",
+            "montantRetard",
+            "impayeTotal",
+            "totalImpayes",
+        )
+        if amount_raw is None:
+            parts = [_first_present(row, key) for key in ("impaye", "impayeInteret", "penalite")]
+            amount_known = any(value is not None for value in parts)
+            overdue_amount = sum((_cbs_amount(value, "impayé") for value in parts if value is not None), Decimal("0"))
+        else:
+            amount_known = True
+            overdue_amount = _cbs_amount(amount_raw, "impayé")
+
+        days_raw = _first_present(
+            row,
+            "days_overdue",
+            "joursRetard",
+            "nbreJoursRetard",
+            "nbJoursRetard",
+            "nbreJrsRetard",
+            "retard",
+        )
+        days_known = days_raw is not None
+        days_value = _cbs_amount(days_raw if days_known else 0, "jours de retard")
+        if days_value != days_value.to_integral_value():
+            raise CoreBankingError("Solde non confirmé. Nombre de jours de retard CBS invalide.")
+        days = int(days_value)
+        known = amount_known and days_known
         return {
-            "settled": True,
-            "days_overdue": 0,
-            "overdue_amount": Decimal("0"),
-            "outstanding": Decimal("0"),
-            "oldest_due": None,
+            "settled": known and outstanding == 0 and overdue_amount == 0 and days == 0,
+            "days_overdue": days, "overdue_amount": overdue_amount,
+            "outstanding": outstanding, "oldest_due": None, "overdue_status_known": known,
         }
-    days = (as_of - oldest).days if oldest else (1 if outstanding > 0 else 0)
-    amount = overdue_amount if overdue_amount > 0 else outstanding
+
+    outstanding = overdue_amount = Decimal("0")
+    oldest = None
+    complete = True
+    for row in rows:
+        amount = _installment_balance(row)
+        outstanding += amount
+        if amount == 0:
+            continue
+        due = _parse_schedule_date(_first_present(row, "date", "dateEcheance", "dueDate", "date_echeance"))
+        if due is None:
+            complete = False
+        elif due < as_of:
+            overdue_amount += amount
+            oldest = due if oldest is None else min(due, oldest)
     return {
-        "settled": False,
-        "days_overdue": max(days, 0),
-        "overdue_amount": amount,
-        "outstanding": outstanding,
-        "oldest_due": oldest,
+        "settled": outstanding == 0, "outstanding": outstanding,
+        "days_overdue": (as_of - oldest).days if oldest else 0,
+        "overdue_amount": overdue_amount, "oldest_due": oldest, "overdue_status_known": complete,
     }
 
 
@@ -1509,19 +1637,11 @@ def _sim_portfolio_row_for_ref(simulate: dict, loan_ref: str) -> dict | None:
 
 def _situation_from_portfolio_row(row: dict, loan_ref: str) -> dict:
     snap = credit_snapshot_from_cbs_row(row)
-    days = int(snap.get("days_overdue") or 0)
-    amount = snap.get("overdue_amount") or snap.get("principal") or Decimal("0")
-    due = date.today() - timedelta(days=max(days, 1))
     datas = row.get("datas") if isinstance(row.get("datas"), list) else None
     if not datas:
-        datas = [
-            {
-                "echeance": 1,
-                "date": due.isoformat(),
-                "montantTotal": float(amount),
-                "statut": "En attente",
-            }
-        ]
+        # Sans échéancier CBS, conserver la ligne de situation pour lire les
+        # indicateurs explicites. Ne pas fabriquer une échéance échue.
+        datas = [row] if _datas_looks_like_loans([row]) else []
     return {
         "simulated": True,
         "responseCode": 200,
@@ -1529,7 +1649,7 @@ def _situation_from_portfolio_row(row: dict, loan_ref: str) -> dict:
         "numDemande": snap.get("num_demande") or "",
         "numContrat": snap.get("num_contrat") or "",
         "codeAdherent": snap.get("code_adherent") or "",
-        "montant": snap.get("principal") or amount,
+        "montant": _first_present(row, *_CBS_OUTSTANDING_FIELDS, "montant", default="0"),
         "datas": datas,
         "context": "CREDIT SITUATION",
     }
@@ -1549,13 +1669,15 @@ def credit_snapshot_from_cbs_row(row: dict) -> dict:
         row.get("reference"),
         row.get("ref"),
     )
-    days_raw = (
-        row.get("days_overdue")
-        or row.get("joursRetard")
-        or row.get("nbreJoursRetard")
-        or row.get("nbJoursRetard")
-        or row.get("retard")
-        or 0
+    days_raw = _first_present(
+        row,
+        "days_overdue",
+        "joursRetard",
+        "nbreJoursRetard",
+        "nbJoursRetard",
+        "nbreJrsRetard",
+        "retard",
+        default=0,
     )
     try:
         days = int(days_raw or 0)
@@ -1564,11 +1686,17 @@ def credit_snapshot_from_cbs_row(row: dict) -> dict:
     try:
         overdue_amount = Decimal(
             str(
-                row.get("overdue_amount")
-                or row.get("montantImpaye")
-                or row.get("montantRetard")
-                or row.get("impaye")
-                or "0"
+                _first_present(
+                    row,
+                    "overdue_amount",
+                    "totalDU",
+                    "montantImpaye",
+                    "montantRetard",
+                    "impayeTotal",
+                    "totalImpayes",
+                    "impaye",
+                    default="0",
+                )
             )
         )
     except (InvalidOperation, TypeError, ValueError):
@@ -1576,12 +1704,14 @@ def credit_snapshot_from_cbs_row(row: dict) -> dict:
     try:
         principal = Decimal(
             str(
-                row.get("principal")
-                or row.get("montantCredit")
-                or row.get("montantDemande")
-                or row.get("montant")
-                or overdue_amount
-                or "0"
+                _first_present(
+                    row,
+                    "principal",
+                    "montantCredit",
+                    "montantDemande",
+                    "montant",
+                    default=overdue_amount,
+                )
             )
         )
     except (InvalidOperation, TypeError, ValueError):
@@ -1615,7 +1745,11 @@ def credit_snapshot_from_cbs_row(row: dict) -> dict:
         "days_overdue": max(days, 0),
         "overdue_amount": str(overdue_amount),
         "principal": str(principal),
-        "outstanding": str(overdue_amount or principal),
+        "outstanding": (
+            str(_first_present(row, *_CBS_OUTSTANDING_FIELDS))
+            if _first_present(row, *_CBS_OUTSTANDING_FIELDS) is not None
+            else None
+        ),
         "raw": row,
     }
 
@@ -1722,27 +1856,19 @@ def get_loan_status(
     connector = connector or resolve_active_connector(tenant_id)
     log = send_operation(connector, OP_GET_LOAN_STATUS, op_payload)
     payload = _require_success(log, OP_GET_LOAN_STATUS)
-    settled = bool(payload.get("settled"))
-    outstanding = _to_decimal(payload.get("outstanding", "0"), "outstanding")
     raw = payload.get("raw") or payload
-    schedule = payload.get("schedule") or raw.get("datas") or []
-    overdue = compute_cbs_overdue(
-        {**raw, "datas": schedule, "montant": payload.get("montant") or outstanding},
-    )
-    days = payload.get("days_overdue")
-    if days in (None, ""):
-        days = overdue["days_overdue"]
-    amount = payload.get("overdue_amount")
-    if amount in (None, ""):
-        amount = overdue["overdue_amount"]
-    else:
-        amount = _to_decimal(amount, "overdue_amount")
+    schedule = _credit_situation_rows(raw, loan_ref)
+    overdue = compute_cbs_overdue(raw, loan_ref=loan_ref)
+    if overdue["outstanding"] is None or (overdue["outstanding"] == 0 and not overdue["overdue_status_known"]):
+        raise CoreBankingError("Solde non confirmé. La situation renvoyée par le CBS est incomplète.")
+    if not overdue["overdue_status_known"]:
+        overdue["days_overdue"] = None
+        overdue["overdue_amount"] = None
+    from .disbursement import disbursement_mode
     return {
-        "settled": overdue["settled"] if overdue["settled"] else settled,
-        "outstanding": overdue["outstanding"] or outstanding,
-        "days_overdue": int(days or 0),
-        "overdue_amount": amount,
-        "oldest_due": overdue.get("oldest_due"),
+        **overdue,
+        "observation_source": "LOCAL" if raw.get("simulated") else disbursement_mode(connector),
+        "observed_at": getattr(log, "updated_at", None),
         "currency": payload.get("currency") or currency,
         "schedule": schedule,
         "raw": raw,
@@ -1869,8 +1995,8 @@ def probe_credit_situation(
         "currency": result.get("currency") or raw.get("codeDevise") or "",
         "settled": bool(result.get("settled")),
         "outstanding": _dec(outstanding),
-        "days_overdue": int(result.get("days_overdue") or 0),
-        "overdue_amount": _dec(result.get("overdue_amount")),
+        "days_overdue": result["days_overdue"],
+        "overdue_amount": _dec(result["overdue_amount"]) if result["overdue_amount"] is not None else None,
         "rows_count": len(display_rows),
         "rows": display_rows,
         "log_id": result.get("log_id"),

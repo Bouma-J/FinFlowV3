@@ -62,7 +62,7 @@ def _verify_cbs(tenant_id, client, application, loan, reference, currency):
             "cbs_outstanding": None,
             "cbs_currency": currency,
             "cbs_error": user_message_for_cbs_error(exc),
-            "cbs_status_label": "Vérification CBS indisponible",
+            "cbs_status_label": "Solde non confirmé",
         }
     settled = bool(situation.get("settled"))
     outstanding = situation.get("outstanding")

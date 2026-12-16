@@ -162,6 +162,8 @@ def _collect(application, user) -> dict:
     from apps.credits.models import Loan, Periodicity, RepaymentMechanism
     from apps.sureties.models import SuretyEngagement
     from apps.workflow.models import ApprovalCondition, ApprovalTask, WorkflowInstance
+    from apps.workflow.services import latest_credit_cycle
+    from django.db.models import UUIDField, Value
 
     client = application.client
     currency = application.currency or "XOF"
@@ -309,15 +311,29 @@ def _collect(application, user) -> dict:
         ("Date d'opération CBS", _date(application.cbs_operation_date)),
     ]
 
+    cycle = latest_credit_cycle(application)
     conditions = [
         (
-            item.get_status_display(),
-            item.description or "—",
-            _person(item.issued_by),
+            " · ".join(filter(None, [
+                item.get_status_display(), item.get_stage_display(),
+                "Ancien circuit" if not item.is_current_cycle else "",
+            ])),
+            "\n".join(filter(None, [
+                item.description,
+                f"Justificatif attendu : {item.expected_evidence}" if item.expected_evidence else "",
+                f"Pièce présentée : {item.evidence_document.name}" if item.evidence_document_id else "",
+            ])),
+            "\n".join(filter(None, [
+                f"Émetteur : {_person(item.issued_by)}",
+                f"Responsable : {_person(item.responsible or application.submitted_by or application.created_by)}",
+                f"Date limite : {_date(item.due_date)}" if item.due_date else "",
+            ])),
         )
         for item in ApprovalCondition.all_tenants.filter(
             application=application
-        ).select_related("issued_by")
+        ).annotate(latest_cycle_id=Value(cycle.pk if cycle else None, output_field=UUIDField())).select_related(
+            "issued_by", "task__instance", "responsible", "evidence_document", "application",
+        )
     ]
 
     from django.contrib.contenttypes.models import ContentType
@@ -535,6 +551,15 @@ def _comparison_tables(item, currency: str) -> list[dict]:
             "widths": [40, 34, 38, 32, 30],
         })
     details = item.analysis_details or {}
+    evidence = details.get("repayment_evidence") or []
+    if evidence:
+        tables.append({
+            "title": "Justificatifs du financement et du remboursement",
+            "headers": ["Flux ou hypothèse", "Montant", "Pièce ou observation", "Vérifié le", "Flux prévu le"],
+            "rows": [(row.get("assumption") or "—", _money(_optional_decimal(row.get("amount")), currency),
+                      row.get("source") or "—", row.get("observed_on") or "—", row.get("expected_on") or "—") for row in evidence],
+            "widths": [38, 29, 49, 29, 29],
+        })
     history = details.get("history") if isinstance(details.get("history"), list) else []
     history_rows, prior_turnover, prior_result = [], None, None
     for row in history:
@@ -965,8 +990,22 @@ def _profile_blocks(application, currency: str) -> dict:
         financing.append(("Coût total du projet", _money(application.project_total_cost, currency)))
     if application.personal_contribution not in (None, "", 0, Decimal("0")):
         financing.append(("Apport personnel", _money(application.personal_contribution, currency)))
-    if application.financed_quota not in (None, ""):
-        financing.append(("Quotité financée", _rate(application.financed_quota)))
+    from .amounts import financing_summary
+    from .pricing import quote_pricing
+    plan = financing_summary(application, quote_pricing(application)["fees"])
+    for key, label in (("requested_share", "Part demandée du coût total"), ("proposed_share", "Part proposée du coût total"), ("approved_share", "Part accordée du coût total")):
+        if plan[key] is not None:
+            financing.append((label, _rate(plan[key])))
+    for label, value in (("Crédit net après frais (indicatif)", plan["net_credit"]),
+                         ("Apport propre vérifié", application.verified_contribution),
+                         ("Autres financements confirmés", application.confirmed_cofinancing),
+                         ("Besoin restant après crédit net et ressources confirmées", plan["funding_gap"])):
+        if value is not None:
+            financing.append((label, _money(value, currency)))
+    if application.funding_evidence:
+        financing.append(("Preuve des fonds", application.funding_evidence))
+    if application.funding_verified_on:
+        financing.append(("Fonds vérifiés le", _date(application.funding_verified_on)))
     individual = client is not None and getattr(client, "client_type", "") == "INDIVIDUAL"
     cycle = [] if individual else [
         ("Délai paiement clients", f"{application.avg_client_payment_days} j" if application.avg_client_payment_days is not None else ""),
@@ -1184,7 +1223,9 @@ def _metric_rows(item, currency: str) -> list[tuple[str, str]]:
         ]
     elif item.is_groupement:
         pairs = [
-            ("Recettes collectives / mois", money("collective_income")),
+            ("Recettes collectives historiques / mois", money("collective_income")),
+            ("Part du principal cotisant", rate("largest_contributor_share")),
+            ("DSCR global", times("global_dscr")),
             ("Charges collectives / mois", money("collective_charges")),
             ("Capacité avant nouveau crédit", money("repayment_capacity")),
             ("Échéance mensuelle", money("installment")),
@@ -1221,6 +1262,11 @@ def _metric_rows(item, currency: str) -> list[tuple[str, str]]:
         rows.append(("Couverture de l'effort", "Effort couvert"))
     elif flags.get("capacity_ok") is False:
         rows.append(("Couverture de l'effort", "Effort non couvert"))
+    for key, label in (("forecast_missing_months", "Mois absents du prévisionnel"), ("forecast_incomplete_months", "Mois au budget incomplet")):
+        if metrics.get(key):
+            rows.append((label, ", ".join(metrics[key])))
+    if metrics.get("statement_result_gap"):
+        rows.append(("Écart entre résultat calculé et résultat lu", money("statement_result_gap")))
     rows.extend(_tpe_rows(item, currency))
     return rows
 
@@ -1918,7 +1964,7 @@ def _render(data: dict, brand: dict, font: str, font_b: str) -> bytes:
         ))
     if data["conditions"]:
         add("Réserves", grid(
-            ["Statut", "Réserve", "Émise par"],
+            ["Statut et stade", "Réserve et justificatifs", "Suivi"],
             data["conditions"],
             [36 * mm, 100 * mm, 42 * mm],
         ))

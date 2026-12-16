@@ -26,6 +26,7 @@ from .serializers import (
     ApprovalTaskSerializer,
     BusinessCalendarSerializer,
     ConditionActionSerializer,
+    ConditionLiftSerializer,
     DecisionSerializer,
     WorkflowDefinitionSerializer,
     WorkflowInstanceSerializer,
@@ -208,7 +209,8 @@ class WorkflowInstanceViewSet(TenantScopedReadOnlyViewSet):
 
 class ApprovalConditionViewSet(TenantScopedReadOnlyViewSet):
     queryset = ApprovalCondition.objects.select_related(
-        "application", "task", "task__step",
+        "application", "task", "task__step", "task__instance", "responsible", "evidence_document",
+        "application__submitted_by", "application__created_by",
         "issued_by", "lifted_by", "validated_by",
     ).all()
     serializer_class = ApprovalConditionSerializer
@@ -222,19 +224,28 @@ class ApprovalConditionViewSet(TenantScopedReadOnlyViewSet):
 
     def get_queryset(self):
         from apps.common.access import apply_related_data_scope
+        from apps.credits.models import CreditApplication
+        from django.contrib.contenttypes.models import ContentType
+        from django.db.models import OuterRef, Subquery
 
-        return apply_related_data_scope(super().get_queryset(), self.request.user, "application__agency")
+        latest = WorkflowInstance.all_tenants.filter(
+            content_type=ContentType.objects.get_for_model(CreditApplication),
+            tenant_id=OuterRef("tenant_id"), object_id=OuterRef("application_id"),
+        ).order_by("-created_at", "-pk")
+        scoped = apply_related_data_scope(super().get_queryset(), self.request.user, "application__agency")
+        return scoped.annotate(latest_cycle_id=Subquery(latest.values("pk")[:1]))
 
     @action(detail=True, methods=["post"])
     def lift(self, request, pk=None):
         condition = self.get_object()
-        payload = ConditionActionSerializer(data=request.data)
+        payload = ConditionLiftSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
         try:
             lift_condition(
                 condition,
                 request.user,
                 comment=payload.validated_data.get("comment", ""),
+                evidence_document_id=payload.validated_data.get("evidence_document"),
             )
         except WorkflowError as exc:
             raise ValidationError(str(exc))
@@ -290,6 +301,7 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
         "my_dossiers": ["workflow.view_approvaltask"],
         "decide": [],
         "committee_participants": [],
+        "committee_minutes": [],
     }
     filterset_fields = ["status", "instance", "step"]
 
@@ -324,6 +336,18 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
             for member in candidates if user_can_act(member, task.step, application, task.instance.amount)
         ])
 
+    @action(detail=True, methods=["get"])
+    def committee_minutes(self, request, pk=None):
+        from .services import _get_credit_application, available_committee_minutes, is_credit_committee_step
+
+        task = self.get_object()
+        application = _get_credit_application(task.instance)
+        if application is None or not is_credit_committee_step(task.step) or not user_can_act(
+            request.user, task.step, application, task.instance.amount,
+        ):
+            raise PermissionDenied("Vous n'êtes pas habilité pour ce comité.")
+        return Response(list(available_committee_minutes(task, application).values("id", "name", "version")))
+
     @action(detail=False, methods=["get"])
     def my_pending(self, request):
         """Tâches en attente pour les rôles de l'utilisateur (y compris délégations)."""
@@ -341,6 +365,14 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
         permitted_ids = []
         from apps.credits.models import CreditApplication
 
+        application_id = request.query_params.get("application")
+        if application_id is not None:
+            from django.contrib.contenttypes.models import ContentType
+
+            qs = qs.filter(
+                instance__content_type=ContentType.objects.get_for_model(CreditApplication),
+                instance__object_id=serializers.UUIDField().run_validation(application_id),
+            )
         for task in qs:
             target = task.instance.target
             application = target if isinstance(target, CreditApplication) else None
@@ -778,6 +810,7 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
                 reserves=data.get("reserves"),
                 return_to_submitter=data.get("return_to_submitter", False),
                 committee_record=data.get("committee_record"),
+                committee_minutes_id=data.get("committee_minutes_id"),
             )
         except WorkflowError as exc:
             raise ValidationError(str(exc))

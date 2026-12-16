@@ -233,6 +233,16 @@ def analysis_requirement_failures(application, reference):
         rows = details.get(key, [])
         if not rows or not any(any(value not in (None, "") for value in row.values()) for row in rows):
             failures.append(f"Analyse : complétez le tableau « {DETAIL_LABELS.get(key, key)} ».")
+        elif key == "repayment_evidence" and any(
+            not all(str(row.get(field) or "").strip() for field in ("assumption", "source", "observed_on"))
+            for row in rows
+        ):
+            failures.append("Analyse : pour chaque justificatif, renseignez l’hypothèse vérifiée, la pièce ou l’observation et sa date.")
+        elif key == "project_phases" and any(
+            any(row.get(field) in (None, "") for field in ("milestone", "as_of", "cost_to_complete", "available_cash", "committed_undrawn", "evidence"))
+            for row in rows
+        ):
+            failures.append("Analyse : datez chaque étape et renseignez son coût restant, la trésorerie, le financement mobilisable et le justificatif.")
     months = rules.get("minimum_bank_statement_months", 0)
     if (reference.bank_statement_months or 0) < months:
         failures.append(f"Analyse : examinez au moins {months} mois de relevés.")

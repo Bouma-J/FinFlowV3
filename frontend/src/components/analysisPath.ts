@@ -34,7 +34,25 @@ const SECTION_PATHS: Record<string, readonly AnalysisPath[] | typeof ALL> = {
   "fa-sector": ["STATEMENTS", "RECONSTITUTED", "ACTIVITY", "MIXED", "GROUP"],
   "fa-es": ["STATEMENTS", "RECONSTITUTED", "ACTIVITY", "MIXED", "GROUP"],
   "fa-conclusion": ALL,
+  "fa-custom": ALL,
 };
+
+const DEFAULT_ORDER = [
+  "fa-params", "fa-quality", "fa-debt", "fa-income", "fa-stability",
+  "fa-group", "fa-business", "fa-activity", "fa-statements", "fa-stock-margin",
+  "fa-purchases", "fa-sales-calc", "fa-operating", "fa-exploitation", "fa-family",
+  "fa-charges", "fa-cash-check", "fa-prior-year", "fa-patrimony", "fa-balance",
+  "fa-minimal", "fa-trend", "fa-sector", "fa-es", "fa-cycle", "fa-forecast",
+  "fa-simplified-result", "fa-treasury", "fa-custom", "fa-committee", "fa-collateral", "fa-conclusion",
+];
+
+export function analysisSectionOrder(id: string, configured: readonly { id: string }[]) {
+  if (id === "fa-params") return -1;
+  const position = configured.findIndex((section) => section.id === id);
+  if (position >= 0) return position;
+  const fallback = DEFAULT_ORDER.indexOf(id);
+  return configured.length + (fallback < 0 ? DEFAULT_ORDER.length : fallback);
+}
 
 const THEME_SECTIONS: Record<string, readonly string[]> = {
   "États financiers": ["fa-statements"],
@@ -61,7 +79,8 @@ const THEME_SECTIONS: Record<string, readonly string[]> = {
   "Fiabilité": ["fa-quality"],
 };
 
-export function sectionAllowed(id: string, path: AnalysisPath): boolean {
+export function sectionAllowed(id: string, path: AnalysisPath, protectedSections: readonly string[] = []): boolean {
+  if ((id === "fa-sector" || id === "fa-es") && protectedSections.includes(id)) return true;
   const allowed = SECTION_PATHS[id];
   if (!allowed) return false;
   return allowed === ALL || allowed.includes(path);
@@ -106,7 +125,7 @@ export function groupActivityOpen(details: { group_has_activity?: unknown } | un
 
 export function purposeTestText(purpose: string | undefined, reconstituted = false): string {
   if (purpose === "CONSUMPTION") {
-    return "Épreuve de cet objet : baisse du revenu du foyer, écrite dans les scénarios défavorables. Sur un parcours salarial, le salaire net doit permettre la quotité cessible.";
+    return "Documentez le reste à vivre en cas de baisse des revenus du foyer. Pour un salaire, vérifiez les retenues. Pour une pension, justifiez le versement régulier.";
   }
   if (purpose === "WORKING_CAPITAL" || purpose === "TREASURY" || purpose === "STOCK") {
     const stock = reconstituted
@@ -121,6 +140,20 @@ export function purposeTestText(purpose: string | undefined, reconstituted = fal
     return "Épreuve de cet objet : elle s'écrit dans l'avis de synthèse. Une synthèse vide bloque la soumission.";
   }
   return "";
+}
+
+const PRODUCT_EVIDENCE: Record<string, string> = {
+  "TRESO-STD": "Datez le déficit maximal du cycle et la recette qui le résorbe.",
+  "TRESO-PRO": "Rapprochez les principales créances des factures, de leur échéance et des délais observés du débiteur.",
+  "CONSO-STD": "Rapprochez le salaire ou la pension des versements constatés et des charges récurrentes du foyer.",
+  "EQUIP-STD": "Justifiez le devis, la date de mise en service et le surplus disponible après entretien de l’équipement.",
+  "IMMO-STD": "Justifiez l’apport mobilisable, les emplois restant à financer et les flux disponibles pour chaque échéance.",
+  "IMMO-PROMO": "Par tranche, rapprochez l’avancement, le coût restant, les préventes encaissées et les fonds disponibles.",
+  "AGRO-CAMP": "Datez les dépenses, la récolte et l’encaissement de la vente. Vérifiez volumes, prix et effet d’un retard de l’acheteur.",
+};
+
+export function repaymentEvidencePrompt(product: string | undefined, purpose: string) {
+  return PRODUCT_EVIDENCE[product || ""] || purposeTestText(purpose);
 }
 
 export function pathLabel(path: AnalysisPath): string {

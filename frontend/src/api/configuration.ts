@@ -10,7 +10,7 @@ export interface ParameterDefinition {
 export type ParameterValues = Record<string, string | number | boolean>;
 export interface CustomFieldDefinition { id: string; label: string; type: "text" | "number" | "boolean" | "date" | "choice"; required: boolean; choices: string[] }
 export interface FormConfiguration { client_fields: CustomFieldDefinition[]; analysis_fields: CustomFieldDefinition[]; analysis_sections: { id: string; visible: boolean }[] }
-export interface KycConfiguration { required_fields: string[]; required_documents: string[]; check_expiry: boolean; validity_days: number }
+export interface KycConfiguration { required_fields: string[]; required_documents: string[]; check_expiry: boolean; validity_days: number; independent_review?: boolean }
 export interface ClientReferenceEntry { code: string; label: string; active: boolean; cbs_code: string }
 export type ClientReferences = Record<"civility" | "marital_status" | "id_document_type" | "legal_form", ClientReferenceEntry[]>;
 export interface EligibilityRule {

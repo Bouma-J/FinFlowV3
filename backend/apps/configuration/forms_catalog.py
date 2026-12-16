@@ -29,6 +29,7 @@ ANALYSIS_SECTIONS = {
     "fa-minimal": "Trésorerie minimale",
     "fa-trend": "Caisse et tendance N-1", "fa-collateral": "Garanties et références",
     "fa-sector": "Analyse sectorielle", "fa-es": "Environnement et social", "fa-conclusion": "Conclusion",
+    "fa-custom": "Informations complémentaires",
 }
 OPTIONAL_SECTIONS = {"fa-sector", "fa-es"}
 SECTOR_FIELDS = {"sector", "sub_sector", "value_chain_position", "market_dynamic", "seasonality_level", "competition_intensity", "supplier_dependency", "client_concentration", "input_price_sensitivity", "fx_exposure", "regulatory_sensitivity", "climate_sensitivity", "sector_risk_level", "sector_outlook", "sector_comment"}
@@ -54,7 +55,7 @@ def form_defaults():
     choices = {"civility": Civility.choices, "marital_status": MaritalStatus.choices,
                "id_document_type": IdDocumentType.choices, "legal_form": LegalForm.choices}
     return {"forms": {"client_fields": [], "analysis_fields": [], "analysis_sections": []},
-            "kyc": {"required_fields": [], "required_documents": [], "check_expiry": False, "validity_days": 0},
+            "kyc": {"required_fields": [], "required_documents": [], "check_expiry": False, "validity_days": 0, "independent_review": False},
             "references": {key: [{"code": code, "label": str(label), "active": True, "cbs_code": ""}
                                   for code, label in values] for key, values in choices.items()}}
 
@@ -121,6 +122,8 @@ def validate_kyc(value):
             raise ValidationError(f"Liste {key} invalide.")
     if "check_expiry" in value and type(value["check_expiry"]) is not bool:
         raise ValidationError("Le contrôle d'expiration attend un booléen.")
+    if "independent_review" in value and type(value["independent_review"]) is not bool:
+        raise ValidationError("Le visa KYC indépendant attend un booléen.")
     if "validity_days" in value and (type(value["validity_days"]) is not int or not 0 <= value["validity_days"] <= 36500):
         raise ValidationError("La durée KYC doit être comprise entre 0 et 36500 jours.")
     return value

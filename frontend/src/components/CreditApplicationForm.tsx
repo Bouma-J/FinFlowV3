@@ -50,6 +50,7 @@ import {
 } from "@/components/ClientAutocomplete";
 import { useAuth } from "@/auth/AuthContext";
 import { formatDate, formatMoney } from "@/components/ui";
+import { financedShare } from "@/components/financingPlan";
 
 const PERIODICITY_FALLBACK = [
   { value: "DAILY", label: "Journalier" },
@@ -139,6 +140,7 @@ const TEXT_KEYS = [
   "periodicity", "duration_months", "first_due_date",
   "repayment_mechanism", "purpose_type", "financing_object", "purpose",
   "project_total_cost", "personal_contribution",
+  "verified_contribution", "confirmed_cofinancing", "funding_evidence", "funding_verified_on",
   "activity_start_date", "exact_address", "clientele",
   "tax_regime",
   "avg_client_payment_days", "avg_supplier_payment_days",
@@ -759,7 +761,7 @@ export function CreditApplicationForm({
         // Champs texte : on autorise l'effacement en édition ; les champs
         // numériques/date vides ne sont pas envoyés (évite les erreurs).
         if (value) fd.append(key, value);
-        else if (isEdit && TEXT_ONLY_KEYS.has(key)) fd.append(key, "");
+        else if (isEdit && (TEXT_ONLY_KEYS.has(key) || ["verified_contribution", "confirmed_cofinancing", "funding_evidence", "funding_verified_on"].includes(key))) fd.append(key, "");
       }
       for (const key of PROFILE_ALWAYS) {
         const hideContractEnd = key === "contract_end_date" && text.contract_type !== "CDD";
@@ -896,13 +898,6 @@ export function CreditApplicationForm({
     setBools((prev) => ({ ...prev, [key]: value }));
   const updateAccount = (key: string, patch: Partial<AccountDraft>) =>
     setExternalAccounts((prev) => prev.map((row) => (row.key === key ? { ...row, ...patch } : row)));
-
-  const quotaPreview = useMemo(() => {
-    const cost = Number(text.project_total_cost);
-    const base = Number(text.amount_proposed || text.amount_requested);
-    if (!cost || !base) return "";
-    return `${((base / cost) * 100).toFixed(1)} %`;
-  }, [text.project_total_cost, text.amount_proposed, text.amount_requested]);
 
   function submit(e: FormEvent) {
     e.preventDefault();
@@ -1186,7 +1181,7 @@ export function CreditApplicationForm({
             </label>
             <Select label="Mécanisme de remboursement" value={text.repayment_mechanism} onChange={set("repayment_mechanism")} options={mechanismOptions} />
             <Select
-              label="Type de besoin"
+              label="Type de besoin (obligatoire à la soumission)"
               value={text.purpose_type}
               onChange={set("purpose_type")}
               options={purposeOptions}
@@ -1250,14 +1245,18 @@ export function CreditApplicationForm({
                 onChange={set("personal_contribution")}
               />
               <label className="field">
-                <span>Quotité financée (auto)</span>
-                <input value={quotaPreview || "—"} readOnly className="readonly" />
+                <span>Part demandée du coût total</span>
+                <input value={financedShare(text.amount_requested, text.project_total_cost)} readOnly className="readonly" />
               </label>
+              <label className="field">
+                <span>Part proposée du coût total</span>
+                <input value={financedShare(text.amount_proposed, text.project_total_cost)} readOnly className="readonly" />
+              </label>
+              <Text label="Apport propre vérifié" type="number" value={text.verified_contribution} onChange={set("verified_contribution")} />
+              <Text label="Autres financements confirmés" type="number" value={text.confirmed_cofinancing} onChange={set("confirmed_cofinancing")} />
+              <Text label="Origine des fonds et référence du justificatif" value={text.funding_evidence} onChange={set("funding_evidence")} />
+              <Text label="Date de vérification des fonds" type="date" value={text.funding_verified_on} onChange={set("funding_verified_on")} />
             </div>
-            <p className="muted small" style={{ marginBottom: 0 }}>
-              La quotité financée = montant demandé / coût total
-              {isLegalEntity ? " du projet" : " du besoin"}.
-            </p>
           </FormSection>
         )}
 
@@ -1758,7 +1757,7 @@ function ClientCreditHistory({ clientId, excludeId }: { clientId: string; exclud
   if (history.isLoading) {
     return <p className="muted small">Vérification des crédits déjà accordés à ce client…</p>;
   }
-  if (history.isError || !history.data) {
+  if (history.isError || !history.data || !Array.isArray(history.data.credits)) {
     return <p className="form-error">La vérification des crédits déjà accordés n&apos;a pas abouti. Le dossier peut continuer, puis la vérification sera relancée.</p>;
   }
   const data = history.data;

@@ -18,8 +18,8 @@
 
 | Couche | Technologie |
 |--------|-------------|
-| Frontend | React 18, TypeScript, Vite 6, TanStack Query, React Router 6, Axios |
-| Backend | Python 3.12, Django 5.1, Django REST Framework |
+| Frontend | React 18, TypeScript, Vite 6, TanStack Query, React Router 7, Axios |
+| Backend | Python 3.12, Django 5.2, Django REST Framework |
 | Auth | SimpleJWT (+ token blacklist), MFA TOTP (`pyotp`) |
 | Async | Celery 5 + Redis |
 | DB | PostgreSQL 16 (prod) ; SQLite possible en dev local |

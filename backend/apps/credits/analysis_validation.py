@@ -55,22 +55,27 @@ def assert_analysis_ready_for_submission(application):
     ctype = getattr(application.client, "client_type", "") or reference.client_type
 
     creation = reference.uses_creation
+    campaign_instead = _campaign_replaces_turnover(reference)
+    if reference.uses_campaign and any(
+        (reference.analysis_details or {}).get(key) in (None, "") for key in ("campaign_revenue", "campaign_charges")
+    ):
+        raise WorkflowError("Campagne : renseignez les recettes et les charges prévues, y compris zéro.")
     if ctype == "CORPORATE":
-        if _dec(reference.turnover) <= 0 and not creation:
+        if _dec(reference.turnover) <= 0 and not creation and not campaign_instead:
             raise WorkflowError(
-                "Analyse entreprise incomplète : le chiffre d'affaires est obligatoire."
+                "Analyse entreprise incomplète : indiquez le chiffre d'affaires ou les recettes de campagne."
             )
     elif ctype == "PROFESSIONAL":
         if not reference.members_count:
             raise WorkflowError(
                 "Analyse groupement incomplète : indiquez le nombre de membres."
             )
-        if not creation and _dec(reference.collective_contributions) <= 0 and _dec(
+        if not creation and not campaign_instead and _dec(reference.collective_contributions) <= 0 and _dec(
             reference.group_activity_turnover
         ) <= 0:
             raise WorkflowError(
                 "Analyse groupement incomplète : renseignez les cotisations "
-                "ou le CA de l'activité commune."
+                "ou les recettes de l'activité commune ou de la campagne."
             )
     else:
         profile = getattr(reference, "individual_profile", "") or ""
@@ -79,7 +84,6 @@ def assert_analysis_ready_for_submission(application):
             or _dec(reference.pension_income) > 0
         )
         has_activity_ca = _dec(reference.activity_turnover) > 0 or _extra_activity_turnover(reference) > 0
-        campaign_instead = _campaign_replaces_turnover(reference)
         if not profile:
             if has_salary and (reference.has_side_activity or has_activity_ca):
                 profile = FinancialAnalysis.IndividualProfile.MIXTE
@@ -126,6 +130,11 @@ def assert_analysis_ready_for_submission(application):
     from .analysis_details import detail_metrics, informal_service_without_goods
 
     detailed = detail_metrics(reference)
+    statement_gap = detailed.get("statement_result_gap")
+    if statement_gap is not None and abs(statement_gap) > Decimal("0.01"):
+        raise WorkflowError(
+            "Rapprochez le résultat net lu sur le dernier état avec le résultat recalculé avant soumission."
+        )
     goods_closed = informal_service_without_goods(application, reference.analysis_details)
     if detailed.get("debt_service_reconciled") is False:
         raise WorkflowError(
@@ -189,9 +198,33 @@ def capacity_blocks_submission(application, reference):
 
     metrics = compute_metrics(
         reference,
-        AnalysisThreshold.for_tenant(application.tenant_id),
+        AnalysisThreshold.for_application(application, individual_profile=reference.individual_profile),
         recalculate_installment=True,
     )
+    if not metrics["installment_known"]:
+        return "L'échéancier du crédit est incalculable. Vérifiez les conditions du prêt avant la soumission."
+    calendar_required = (
+        reference.uses_campaign or reference.uses_creation
+        or application.purpose_type in {"EQUIPMENT", "REAL_ESTATE"}
+        or application.repayment_mechanism in {"IN_FINE", "BULLET"}
+    )
+    if calendar_required:
+        if not metrics.get("forecast_complete"):
+            missing = metrics.get("forecast_missing_months") or metrics.get("forecast_incomplete_months") or []
+            months = [str(month) for month in missing if month]
+            dates = ", ".join(months[:12])
+            if len(months) > 12:
+                dates += f" et {len(months) - 12} autres"
+            return ("Complétez la prévision datée jusqu'à la dernière échéance avec les entrées et sorties "
+                    "de chaque mois et le service des dettes existantes s'il y en a, y compris zéro."
+                    + (f" Mois à compléter : {dates}." if dates else ""))
+        if metrics.get("forecast_service_reconciled") is not True:
+            return "Rapprochez le service du crédit de chaque mois du plan avec l'échéancier, épargne obligatoire comprise."
+        if application.repayment_mechanism in {"IN_FINE", "BULLET"}:
+            if metrics.get("forecast_opening_balance") is None:
+                return "Renseignez la trésorerie d'ouverture du plan pour vérifier le remboursement au terme."
+            if metrics.get("forecast_calendar_funded") is not True:
+                return "La trésorerie du plan ne couvre pas toutes les échéances, y compris le capital à rembourser au terme."
     if metrics.get("flags", {}).get("capacity_ok") is False:
         return (
             "La capacité ne couvre pas l'échéance, l'épargne obligatoire "
@@ -204,7 +237,7 @@ def _campaign_replaces_turnover(reference):
     if not getattr(reference, "uses_campaign", False):
         return False
     details = reference.analysis_details or {}
-    return details.get("campaign_revenue") not in (None, "") or details.get("campaign_charges") not in (None, "")
+    return _dec(details.get("campaign_revenue")) > 0
 
 
 def _extra_activity_turnover(reference):
@@ -248,9 +281,9 @@ def _purpose_test_failures(application, reference, detailed):
     if purpose == "CONSUMPTION":
         failures = []
         if reference.is_individual and reference.individual_profile in {"SALARIE", "MIXTE"}:
-            if _dec(reference.salary_income) <= 0 and _dec(reference.net_salary) <= 0:
+            if max(_dec(reference.salary_income), _dec(reference.net_salary), _dec(reference.pension_income)) <= 0:
                 failures.append(
-                    "Consommation : le parcours salarial exige le salaire net pour calculer la quotité cessible."
+                    "Consommation : renseignez le salaire net ou la pension du demandeur."
                 )
         return failures
     if purpose in {"WORKING_CAPITAL", "TREASURY", "STOCK"}:

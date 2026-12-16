@@ -1,6 +1,7 @@
 import uuid
 from datetime import timedelta
 
+from django.db import transaction
 from django.http import FileResponse, Http404
 from django.shortcuts import redirect
 from django.utils import timezone
@@ -69,11 +70,20 @@ class DocumentViewSet(TenantScopedViewSet):
 
         bump_ged_usage(instance.tenant_id, instance.size_bytes)
 
+    def _editable_evidence(self, pk):
+        doc = Document.objects.select_for_update().get(pk=pk)
+        if hasattr(doc, "committee_task") or doc.credit_conditions.exists():
+            raise ValidationError("Cette pièce a servi à une décision ou à la levée d'une réserve. Déposez une nouvelle pièce pour toute correction.")
+        return doc
+
+    @transaction.atomic
     def perform_destroy(self, instance):
         # Soft-delete : rétention fichier + quota jusqu'à purge hard.
-        instance.soft_delete(user=self.request.user)
+        self._editable_evidence(instance.pk).soft_delete(user=self.request.user)
 
+    @transaction.atomic
     def perform_update(self, serializer):
+        serializer.instance = self._editable_evidence(serializer.instance.pk)
         doc = serializer.save()
         doc.verification_status = "PENDING"
         doc.verified_by = None

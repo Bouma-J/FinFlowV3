@@ -6,6 +6,7 @@ de scoring pondérée. Les seuils utilisés proviennent de la filiale
 (``AnalysisThreshold``) et restent donc paramétrables.
 """
 from decimal import Decimal, InvalidOperation
+from copy import copy
 
 Q2 = Decimal("0.01")
 
@@ -125,13 +126,32 @@ def _stressed_extra_activities(analysis, weight, stress):
     return total
 
 
+def monthly_contract_calendar(schedule, origin):
+    """Service exigible par mois civil, y compris les mois sans paiement."""
+    if not schedule:
+        return {}
+    dates = [row["due_date"] for row in schedule]
+    first, last = min(dates), max(dates)
+    start = first.year * 12 + first.month - 1
+    if origin:
+        start = min(start, origin.year * 12 + origin.month)
+    end = last.year * 12 + last.month - 1
+    calendar = {f"{index // 12:04d}-{index % 12 + 1:02d}": Decimal("0") for index in range(start, end + 1)}
+    for row in schedule:
+        month = row["due_date"].isoformat()[:7]
+        calendar[month] += _dec(row.get("total", _dec(row.get("principal")) + _dec(row.get("interest"))))
+    return calendar
+
+
 def compute_metrics(analysis, th, configuration=None, *, recalculate_installment=False):
     """Renvoie l'ensemble des indicateurs dérivés + les drapeaux de conformité."""
     from apps.configuration.services import application_configuration
     configuration = configuration if configuration is not None else application_configuration(analysis.application, individual_profile=analysis.individual_profile)
-    if recalculate_installment or (configuration.get("schema_version", 1) >= 3 and not configuration.get("legacy")):
-        from copy import copy
+    refresh_installment = recalculate_installment or (configuration.get("schema_version", 1) >= 3 and not configuration.get("legacy"))
+    if refresh_installment or analysis.is_corporate:
         analysis = copy(analysis)
+        analysis.apply_statement_inputs()
+    if refresh_installment:
         analysis.new_installment = analysis._compute_new_installment(configuration=configuration)
     stress = _dec(th.stress_pct) / Decimal("100")
     ppy = PERIODS_PER_YEAR.get(analysis.reference_period, Decimal("12"))
@@ -147,6 +167,9 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
     savings = max((_dec(row.get("savings")) for row in schedule), default=Decimal("0"))
     factor = installment / _dec(analysis.new_installment) if _dec(analysis.new_installment) else Decimal("1")
     monthly_savings = savings * factor
+    balloon = analysis.application.repayment_mechanism in {"IN_FINE", "BULLET"}
+    if balloon and schedule and analysis.application.duration_months:
+        monthly_savings = sum((_dec(row.get("savings")) for row in schedule), Decimal("0")) / analysis.application.duration_months
     total_effort = global_service + monthly_savings
 
     m = {}
@@ -157,6 +180,7 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
     m["monthly_savings"] = _q(monthly_savings)
     m["calculation_rates"] = getattr(analysis, "_financial_rates", {})
     m["total_cash_effort"] = _q(total_effort)
+    m["cash_effort_basis"] = "term_average_with_maturity_check" if balloon else "periodic_installment"
     m["peak_cash_payment"] = _q(max((_dec(row.get("total", _dec(row.get("principal")) + _dec(row.get("interest")))) for row in schedule), default=None))
     m["average_monthly_cash_payment"] = _q(sum((_dec(row.get("total", _dec(row.get("principal")) + _dec(row.get("interest")))) for row in schedule), Decimal("0")) / Decimal(analysis.application.duration_months)) if schedule and analysis.application.duration_months else None
     m["guarantee_coverage"] = _q(guarantee_coverage(analysis, th))
@@ -213,6 +237,7 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
             "monthly_cash_flow": _q(monthly_cash_flow),
             "cash_before_debt": _q(before_debt),
             "repayment_capacity": _q(repayment_cash_flow - existing),
+            "repayment_capacity_basis": "company_prudent" if has_forecast else "company_cash_flow",
             "annual_cash_flow": _q(cash_flow * ppy),
             "forecast_monthly_surplus": _q(forecast_surplus)
             if has_forecast else None,
@@ -325,6 +350,7 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
             "income_positive": collective_income > 0,
             "stress_income_positive": stressed > 0,
             "repayment_capacity": _q(net_capacity),
+            "repayment_capacity_basis": "group_capacity",
             "global_dscr": _q(_div(analysis.monthly_collective_capacity, global_service)),
             "debt_ratio": _q(_pct(global_service, collective_income)) if collective_income > 0 else None,
             "debt_ratio_stress": _q(_pct(global_service, stressed)) if stressed > 0 else None,
@@ -388,6 +414,8 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
         if analysis.has_side_activity:
             activity_loss = (_dec(analysis.activity_turnover) * stress
                              + _dec(analysis.activity_purchases) * detail_amount(analysis, "purchase_stress_pct") / 100) * ppy / 12
+            if _dec(analysis.activity_receivables) > 0:
+                activity_loss += _dec(analysis.activity_turnover) * ppy / 360 * detail_amount(analysis, "receivable_delay_days")
             activity_stressed = analysis.monthly_activity_net - activity_loss
             stressed_income += _apply_activity_weight(activity_stressed, analysis, weight)
         stressed_income += _stressed_extra_activities(analysis, weight, stress)
@@ -406,6 +434,7 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
             "household_charges_monthly": _q(analysis.monthly_household_charges),
             "declared_disposable_before_loan": _q(analysis.disposable_income),
             "repayment_capacity": _q(weighted_income - analysis.monthly_household_charges - existing),
+            "repayment_capacity_basis": "household_income",
             "stress_residual": _q(stressed_income - analysis.monthly_household_charges - total_effort),
             "weighted_income": _q(weighted_income),
             "activity_net": _q(analysis.monthly_activity_net)
@@ -461,9 +490,7 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
 
     if not analysis.is_corporate and m.get("income_positive") is False:
         flags["debt_ratio_stress_ok"] = False
-    _apply_campaign_capacity(
-        m, flags, analysis, th, existing, total_effort, installment, monthly_savings,
-    )
+    _apply_campaign_capacity(m, flags, analysis, th)
     _apply_creation_dscr(m, flags, analysis, th)
     if not known_installment:
         for key in ("installment", "monthly_savings", "global_debt_service", "total_cash_effort", "safety_margin", "residual_after_loan", "disposable_per_capita", "debt_ratio", "debt_ratio_weighted", "debt_ratio_stress", "dscr", "global_dscr", "dscr_stress", "stress_residual"):
@@ -478,15 +505,32 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
 
     m.update(detail_metrics(analysis))
     apply_tpe_safety(m, analysis)
-    if m.get("forecast_rows") and schedule:
-        expected = {}
-        for row in schedule:
-            month = row["due_date"].isoformat()[:7]
-            expected[month] = expected.get(month, Decimal("0")) + _dec(row.get("total", _dec(row.get("principal")) + _dec(row.get("interest"))))
-        for row in m["forecast_rows"]:
+    if m.get("forecast_rows") and not schedule:
+        m["forecast_service_reconciled"] = None
+        m["forecast_complete"] = False
+    if schedule and (m.get("forecast_rows") or balloon or analysis.uses_campaign or analysis.uses_creation
+                     or analysis.application.purpose_type in {"EQUIPMENT", "REAL_ESTATE"}):
+        expected = monthly_contract_calendar(schedule, getattr(analysis, "_financial_schedule_origin", None))
+        m["forecast_expected_schedule"] = [{"month": month, "new_service": format(due, "f")} for month, due in expected.items()]
+        plan_rows = m.get("forecast_rows", [])
+        for row in plan_rows:
             row["expected_new_service"] = expected.get(row["month"], Decimal("0"))
             row["service_gap"] = row["new_service"] - row["expected_new_service"]
-        m["forecast_service_reconciled"] = all(abs(row["service_gap"]) <= Decimal("0.01") for row in m["forecast_rows"])
+        missing = sorted(expected.keys() - {row["month"] for row in plan_rows})
+        m["forecast_missing_months"] = missing
+        m["forecast_complete"] = bool(m.get("forecast_complete")) and not missing
+        m["forecast_service_reconciled"] = not missing and all(
+            abs(row["service_gap"]) <= Decimal("0.01") for row in plan_rows
+        )
+        m["forecast_calendar_funded"] = None
+        if m["forecast_complete"] and m["forecast_service_reconciled"] and m["forecast_opening_balance"] is not None:
+            m["forecast_calendar_funded"] = all(
+                row["closing"] >= 0 for row in plan_rows if row["month"] in expected
+            )
+    if balloon:
+        flags["maturity_funding_ok"] = m.get("forecast_calendar_funded")
+        if flags["capacity_ok"] is True:
+            flags["capacity_ok"] = flags["maturity_funding_ok"]
     if analysis.is_individual and analysis.has_side_activity:
         assets = sum((_dec(getattr(analysis, key)) for key in ("activity_stock_value", "activity_receivables", "activity_cash_available", "activity_fixed_assets")), Decimal("0"))
         m.update({"activity_assets": _q(assets), "activity_working_capital_need": _q(_dec(analysis.activity_stock_value) + _dec(analysis.activity_receivables) - _dec(analysis.activity_supplier_debt)),
@@ -494,117 +538,104 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
     return m
 
 
-def _apply_campaign_capacity(m, flags, analysis, th, existing, total_effort, installment, monthly_savings):
-    """Le surplus mensuel de campagne remplace l'activité ordinaire d'une personne physique.
+def _set_cash_coverage(m, flags, cash, stressed, th, basis):
+    """Mesure tous les ratios de couverture sur le flux retenu avant dette."""
+    service = m["global_debt_service"]
+    effort = m["total_cash_effort"]
+    m.update({
+        "dscr_basis": basis, "repayment_cash_flow": _q(cash), "stress_cash_available": _q(stressed),
+        "repayment_capacity": _q(cash - m["existing_debt_monthly"]),
+        "safety_margin": _q(cash - effort), "stress_residual": _q(stressed - effort),
+        "dscr": _q(_div(cash, m["installment"])), "global_dscr": _q(_div(cash, service)),
+        "dscr_stress": _q(_div(stressed, service)),
+    })
+    flags.update({
+        "capacity_ok": cash > 0 and cash >= effort, "capacity_stress_ok": stressed > 0 and stressed >= effort,
+        "dscr_ok": _cmp_ge(m["global_dscr"], th.min_dscr),
+        "dscr_stress_ok": _cmp_ge(m["dscr_stress"], th.min_dscr),
+    })
 
-    La capacité et le taux d'endettement lisent ce surplus. Une autre activité
-    reste dans le revenu. L'entreprise et le groupement gardent leur règle.
-    """
+
+def _set_income_effort(m, flags, analysis, th, income, stressed):
+    service = m["global_debt_service"]
+    m["debt_ratio_income"] = _q(income)
+    m["debt_ratio_stressed_income"] = _q(stressed)
+    m["income_positive"] = income > 0
+    m["stress_income_positive"] = stressed > 0
+    m["debt_ratio"] = _q(_pct(service, income)) if income > 0 else None
+    m["debt_ratio_stress"] = _q(_pct(service, stressed)) if stressed > 0 else None
+    flags["debt_ratio_ok"] = income > 0 and _cmp_le(m["debt_ratio"], th.max_debt_ratio)
+    flags["debt_ratio_stress_ok"] = stressed > 0 and _cmp_le(m["debt_ratio_stress"], th.max_debt_ratio)
+    if analysis.is_individual:
+        margin = m["safety_margin"]
+        m["weighted_income"] = _q(income)
+        m["debt_ratio_weighted"] = m["debt_ratio"]
+        m["residual_after_loan"] = margin
+        flags["disposable_ok"] = income > 0 and margin >= 0
+        if analysis.dependents_count is not None:
+            m["disposable_per_capita"] = _q(_div(margin, Decimal(analysis.dependents_count) + 1))
+            if _dec(th.min_living_wage_per_capita) > 0:
+                flags["living_wage_ok"] = _cmp_ge(m["disposable_per_capita"], th.min_living_wage_per_capita)
+
+
+def _apply_campaign_capacity(m, flags, analysis, th):
+    """La campagne remplace les flux de l'activité principale."""
     from .analysis_details import campaign_capacity
 
     reading = campaign_capacity(analysis)
-    if not reading:
-        return
-    spread = reading["campaign_monthly_surplus"]
-    if spread is None:
+    if not reading or reading["campaign_monthly_surplus"] is None:
         return
     m.update(reading)
-    if analysis.is_corporate:
-        m["repayment_capacity"] = _q(spread - existing)
-        m["safety_margin"] = _q(spread - total_effort)
-        flags["capacity_ok"] = spread > 0 and spread >= total_effort
-        return
-    if analysis.is_groupement:
-        ordinary = (
-            _dec(analysis.collective_contributions)
-            + _dec(analysis.collective_other_income)
-            - _dec(analysis.collective_operating_expenses)
-        ) * analysis.reference_periods_per_year / Decimal("12")
-        base = ordinary + spread
-        net = base - existing
-        m["repayment_capacity"] = _q(net)
-        m["safety_margin"] = _q(net - _dec(installment) - _dec(monthly_savings))
-        flags["capacity_ok"] = net > 0 and net >= _dec(installment) + _dec(monthly_savings)
-        return
-    weight = analysis.informal_income_weight
-    weight = _dec(weight) if weight is not None else _dec(th.informal_income_weight)
-    activity_part = _retained_activity(analysis, weight)
-    extra_part = _retained_extra_activities(analysis, weight)
-    non_activity = _dec(m.get("weighted_income")) - activity_part - extra_part
-    base = non_activity + extra_part + spread
-    stress = _dec(th.stress_pct) / Decimal("100")
-    details = analysis.analysis_details or {}
+    m["repayment_capacity_basis"] = "campaign"
+    stress = _dec(th.stress_pct) / 100
+    details = analysis.analysis_details
     revenue = _dec(details.get("campaign_revenue"))
     charges = _dec(details.get("campaign_charges"))
-    months = Decimal(str(reading["campaign_duration_months"]))
-    stressed_spread = (revenue * (Decimal("1") - stress) - charges) / months
-    stressed_base = (
-        non_activity - max(Decimal("0"), non_activity) * stress
-        + _stressed_extra_activities(analysis, weight, stress)
-        + stressed_spread
-    )
-    household = analysis.monthly_household_charges
-    margin = base - household - total_effort
-    service = _dec(m.get("global_debt_service"))
-    m["weighted_income"] = _q(base)
-    m["debt_ratio"] = _q(_pct(service, base)) if base > 0 else None
-    m["debt_ratio_weighted"] = m["debt_ratio"]
-    m["debt_ratio_stress"] = _q(_pct(service, stressed_base)) if stressed_base > 0 else None
-    m["repayment_capacity"] = _q(base - household - existing)
-    m["safety_margin"] = _q(margin)
-    m["residual_after_loan"] = _q(margin)
-    m["stress_residual"] = _q(stressed_base - household - total_effort)
-    if analysis.dependents_count is not None:
-        per_capita = _div(margin, Decimal(analysis.dependents_count) + Decimal("1"))
-        m["disposable_per_capita"] = _q(per_capita)
-        if _dec(th.min_living_wage_per_capita) > 0:
-            flags["living_wage_ok"] = _cmp_ge(per_capita, th.min_living_wage_per_capita)
-    flags["debt_ratio_ok"] = _cmp_le(m["debt_ratio"], th.max_debt_ratio) if base > 0 else False
-    flags["debt_ratio_stress_ok"] = _cmp_le(m["debt_ratio_stress"], th.max_debt_ratio) if stressed_base > 0 else False
-    flags["disposable_ok"] = margin >= 0 and base > 0
-    flags["capacity_ok"] = base - household >= total_effort and base > 0
-    flags["capacity_stress_ok"] = stressed_base - household >= total_effort and stressed_base > 0
+    base = reading["campaign_monthly_surplus"]
+    stressed = (revenue * (1 - stress) - charges) / Decimal(reading["campaign_duration_months"])
+    household = Decimal("0")
+    if analysis.is_groupement:
+        factor = analysis.reference_periods_per_year / Decimal("12")
+        contributions = (_dec(analysis.collective_contributions) + _dec(analysis.collective_other_income)) * factor
+        expenses = _dec(analysis.collective_operating_expenses) * factor
+        base += contributions - expenses
+        stressed += contributions * (1 - stress) - expenses
+    if analysis.is_individual:
+        weight = _dec(analysis.informal_income_weight if analysis.informal_income_weight is not None else th.informal_income_weight)
+        extra_activity = _retained_extra_activities(analysis, weight)
+        other = m["weighted_income"] - _retained_activity(analysis, weight) - extra_activity
+        base += other + extra_activity
+        stressed += other - max(Decimal("0"), other) * stress + _stressed_extra_activities(analysis, weight, stress)
+        household = analysis.monthly_household_charges
+    _set_cash_coverage(m, flags, base - household, stressed - household, th, "campaign")
+    if not analysis.is_corporate:
+        _set_income_effort(m, flags, analysis, th, base, stressed)
 
 
 def _apply_creation_dscr(m, flags, analysis, th):
-    """En création, la capacité et le DSCR suivent la prévision.
-
-    Le taux d'endettement historique n'est pas recalculé : il n'y a pas
-    encore de revenu passé.
-    """
-    if not getattr(analysis, "uses_creation", False):
+    """Le prévisionnel de création prévaut sur les historiques et la campagne lissée."""
+    if not analysis.uses_creation:
         return
-    has_forecast = (
-        _dec(analysis.projected_monthly_inflows) != 0
-        or _dec(analysis.projected_monthly_outflows) != 0
-    )
-    if not has_forecast:
-        m["dscr_basis"] = "missing_forecast"
-        flags["capacity_ok"] = False
+    if not (_dec(analysis.projected_monthly_inflows) or _dec(analysis.projected_monthly_outflows)):
+        m["dscr_basis"] = m["repayment_capacity_basis"] = "missing_forecast"
+        for key in ("repayment_capacity", "repayment_cash_flow", "global_dscr", "dscr", "dscr_stress",
+                    "stress_residual", "safety_margin", "residual_after_loan", "debt_ratio",
+                    "debt_ratio_weighted", "debt_ratio_stress", "disposable_per_capita", "stress_cash_available"):
+            m[key] = None
+        for key in ("dscr_ok", "dscr_stress_ok", "debt_ratio_ok", "debt_ratio_stress_ok", "disposable_ok", "living_wage_ok"):
+            if key in flags:
+                flags[key] = None
+        flags.update({"capacity_ok": False, "capacity_stress_ok": False})
         return
-    surplus = _dec(analysis.projected_monthly_surplus)
-    service = m.get("global_debt_service")
-    effort = _dec(m.get("total_cash_effort"))
-    household = _dec(analysis.monthly_household_charges)
-    stress = _dec(th.stress_pct) / Decimal("100")
-    stressed = (
-        _dec(analysis.projected_monthly_inflows) * (Decimal("1") - stress)
-        - _dec(analysis.projected_monthly_outflows)
-    )
-    cover = surplus - household
-    stressed_cover = stressed - household
-    m["dscr_basis"] = "forecast"
+    surplus = analysis.projected_monthly_surplus
+    stress = _dec(th.stress_pct) / 100
+    stressed = _dec(analysis.projected_monthly_inflows) * (1 - stress) - _dec(analysis.projected_monthly_outflows)
+    household = analysis.monthly_household_charges if analysis.is_individual else Decimal("0")
+    m["repayment_capacity_basis"] = "creation_forecast"
     m["forecast_monthly_surplus"] = _q(surplus)
-    m["dscr"] = _q(_div(surplus, m.get("installment")))
-    m["global_dscr"] = _q(_div(surplus, service))
-    m["dscr_stress"] = _q(_div(stressed, service))
-    m["repayment_capacity"] = _q(surplus - household - _dec(analysis.existing_debt_monthly))
-    m["safety_margin"] = _q(cover - effort)
-    m["income_positive"] = surplus > 0
-    flags["dscr_ok"] = _cmp_ge(m["global_dscr"], th.min_dscr)
-    flags["dscr_stress_ok"] = _cmp_ge(m["dscr_stress"], th.min_dscr)
-    flags["capacity_ok"] = surplus > 0 and cover >= effort
-    flags["capacity_stress_ok"] = stressed > 0 and stressed_cover >= effort
+    _set_cash_coverage(m, flags, surplus - household, stressed - household, th, "forecast")
+    if not analysis.is_corporate:
+        _set_income_effort(m, flags, analysis, th, surplus, stressed)
 
 
 def _cmp_ge(value, threshold):
@@ -621,6 +652,9 @@ def _cmp_le(value, threshold):
 
 def _history_score(analysis):
     """Score historique (0-100) : incidents, taux de remboursement, retards."""
+    if (not analysis.has_payment_incidents and analysis.prior_repayment_rate is None
+            and analysis.prior_max_delay_days is None and analysis.max_days_late is None):
+        return None
     score = Decimal("100")
     if analysis.has_payment_incidents:
         score -= Decimal("40")
@@ -628,7 +662,7 @@ def _history_score(analysis):
     if rate is not None:
         # Un taux < 100 % pénalise proportionnellement.
         score = min(score, _dec(rate))
-    delay = analysis.prior_max_delay_days or analysis.max_days_late
+    delay = max(analysis.prior_max_delay_days or 0, analysis.max_days_late or 0)
     if delay:
         score -= min(Decimal("40"), _dec(delay))
     return max(Decimal("0"), min(Decimal("100"), score))
@@ -780,7 +814,7 @@ def compute_score(analysis, m, th, *, grid=None):
     if not analysis.is_corporate and (m.get("income_positive") is False or m.get("flags", {}).get("capacity_ok") is False):
         parts = [(key, label, Decimal("0") if key == "capacity" else value, weight)
                  for key, label, value, weight in parts]
-    if not analysis.is_corporate and m.get("stress_income_positive") is False:
+    if not analysis.is_corporate and (m.get("stress_income_positive") is False or m.get("flags", {}).get("capacity_stress_ok") is False):
         parts = [(key, label, Decimal("0") if key == "debt" else value, weight)
                  for key, label, value, weight in parts]
     weighted = Decimal("0")

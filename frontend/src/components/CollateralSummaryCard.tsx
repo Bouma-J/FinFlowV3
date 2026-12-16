@@ -14,11 +14,14 @@ export type CollateralSummary = {
     id: string;
     reference: string;
     guarantee_type_display: string;
-    gross_value: string;
+    gross_value: string | null;
+    prior_lien_amount: string;
+    realization_costs: string | null;
     retained_value: string;
     haircut_pct: string;
   }[];
   guarantees_retained_total: string;
+  guarantee_gross_coverage_pct: string | null;
   guarantee_coverage_pct: string | null;
   guarantee_gap: string | null;
   min_guarantee_coverage: string;
@@ -28,6 +31,8 @@ export type CollateralSummary = {
     surety_name: string;
     amount: string;
     ceiling: string;
+    total_committed: string;
+    available_ceiling: string | null;
   }[];
   sureties_total: string;
   surety_coverage_pct: string | null;
@@ -105,6 +110,10 @@ export function CollateralSummaryCard({
           </h4>
           <div className="form-grid">
             <label className="field">
+              <span>Couverture avant décote et déductions</span>
+              <input readOnly disabled value={data.guarantee_gross_coverage_pct != null ? `${data.guarantee_gross_coverage_pct} %` : "—"} />
+            </label>
+            <label className="field">
               <span>Couverture (valeurs retenues)</span>
               <input
                 readOnly
@@ -146,6 +155,8 @@ export function CollateralSummaryCard({
                   <th>Type</th>
                   <th>Brut</th>
                   <th>Décote</th>
+                  <th>Inscriptions prioritaires</th>
+                  <th>Frais estimés</th>
                   <th>Retenu</th>
                 </tr>
               </thead>
@@ -156,8 +167,10 @@ export function CollateralSummaryCard({
                       {g.guarantee_type_display}
                       {g.reference ? ` · ${g.reference}` : ""}
                     </td>
-                    <td>{formatMoney(g.gross_value, cur)}</td>
+                    <td>{g.gross_value != null ? formatMoney(g.gross_value, cur) : "À préciser"}</td>
                     <td>{g.haircut_pct} %</td>
+                    <td>{formatMoney(g.prior_lien_amount, cur)}</td>
+                    <td>{g.realization_costs != null ? formatMoney(g.realization_costs, cur) : "Non renseignés"}</td>
                     <td>{formatMoney(g.retained_value, cur)}</td>
                   </tr>
                 ))}
@@ -201,6 +214,8 @@ export function CollateralSummaryCard({
                   <th>Caution</th>
                   <th>Engagé</th>
                   <th>Plafond</th>
+                  <th>Engagements tous dossiers</th>
+                  <th>Plafond disponible</th>
                 </tr>
               </thead>
               <tbody>
@@ -213,6 +228,8 @@ export function CollateralSummaryCard({
                         ? formatMoney(s.ceiling, cur)
                         : "Ouvert"}
                     </td>
+                    <td>{formatMoney(s.total_committed, cur)}</td>
+                    <td>{s.available_ceiling != null ? formatMoney(s.available_ceiling, cur) : "Ouvert"}</td>
                   </tr>
                 ))}
               </tbody>

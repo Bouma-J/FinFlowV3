@@ -37,6 +37,7 @@ def _ready_app(tenant, client, product, *, ref="POL-APP", submitter=None):
         reference=ref,
         client=client,
         product=product,
+        purpose_type="CONSUMPTION",
         amount_requested=Decimal("500000"),
         duration_months=12,
         risk_level=1,

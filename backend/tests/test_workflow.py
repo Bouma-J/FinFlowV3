@@ -34,6 +34,7 @@ def _ready_application(tenant, client, product, *, reference, submitter=None):
         reference=reference,
         client=client,
         product=product,
+        purpose_type="CONSUMPTION",
         amount_requested=Decimal("500000"),
         duration_months=12,
         risk_level=1,
@@ -260,3 +261,123 @@ def test_apply_proposed_amount_updates_workflow_instance(
         application.refresh_from_db()
         assert instance.amount == Decimal("5000000")
         assert application.amount_proposed == Decimal("5000000")
+
+
+def test_amount_revision_restarts_applicable_circuit_and_sets_voted_amount(tenant_a, product_a, client_a):
+    role = Group.objects.create(name="Validateur révision")
+    validator = User.objects.create(username="revision_val", tenant=tenant_a)
+    validator.groups.add(role)
+    submitter = User.objects.create(username="revision_sub", tenant=tenant_a)
+    with tenant_context(tenant_a.pk):
+        first = WorkflowDefinition.objects.create(
+            code="LOCAL", name="Agence", tenant=tenant_a, max_amount=Decimal("500000"),
+        )
+        second = WorkflowDefinition.objects.create(
+            code="HIGH", name="Filiale", tenant=tenant_a, min_amount=Decimal("500000.01"),
+        )
+        for definition in (first, second):
+            ApprovalStep.objects.create(tenant=tenant_a, definition=definition, name="Accord",
+                                        order=1, required_group=role, step_kind="DECISIONAL")
+        application = _ready_application(tenant_a, client_a, product_a, reference="WF-REV", submitter=submitter)
+        application.amount_approved = Decimal("900000")
+        application.save(update_fields=["amount_approved"])
+        original = submit_application(application, submitter)
+        proposed = Decimal("600000")
+        delegate = User.objects.create(username="revision_adj", tenant=tenant_a)
+        today = timezone.localdate()
+        Delegation.objects.create(
+            delegator=validator, delegate=delegate, is_active=True, max_amount=Decimal("550000"),
+            start_date=today, end_date=today + timedelta(days=2),
+        )
+        with pytest.raises(WorkflowError, match="habilité.*montant proposé"):
+            process_decision(original.tasks.get(), delegate, "APPROVED", proposed_amount=proposed, opinion="FAVORABLE")
+        assert original.tasks.get().status == "PENDING"
+        replacement = process_decision(original.tasks.get(), validator, "APPROVED",
+                                       proposed_amount=proposed, opinion="FAVORABLE")
+        original.refresh_from_db()
+        assert original.status == "RETURNED"
+        assert original.tasks.get().status == "RETURNED"
+        assert original.amount == Decimal("500000")
+        assert replacement.definition == second
+        assert replacement.status == "IN_PROGRESS"
+        application.refresh_from_db()
+        assert application.status == "IN_APPROVAL"
+        process_decision(replacement.tasks.get(), validator, "APPROVED", opinion="FAVORABLE")
+        application.refresh_from_db()
+        assert application.amount_approved == proposed
+        assert application.status == "APPROVED"
+
+
+def test_reserved_then_returned_cycle_is_archived_after_new_approval(tenant_a, product_a, client_a):
+    from apps.workflow.services import has_pending_conditions
+
+    role = Group.objects.create(name="Validation réexamen")
+    validator = User.objects.create(username="reserve_val", tenant=tenant_a)
+    validator.groups.add(role)
+    submitter = User.objects.create(username="reserve_sub", tenant=tenant_a)
+    with tenant_context(tenant_a.pk):
+        definition = WorkflowDefinition.objects.create(code="REEXAM", tenant=tenant_a)
+        for order, kind in [(1, "CONSULTATIVE"), (2, "DECISIONAL")]:
+            ApprovalStep.objects.create(tenant=tenant_a, definition=definition, name=kind,
+                                        order=order, required_group=role, step_kind=kind, allow_return=True)
+        application = _ready_application(tenant_a, client_a, product_a, reference="WF-REEXAM", submitter=submitter)
+        original = submit_application(application, submitter)
+        process_decision(original.tasks.get(), validator, "APPROVED", opinion="FAVORABLE_SOUS_RESERVE",
+                         reserves=["Justifier le stock"])
+        process_decision(original.tasks.get(status="PENDING"), validator, "RETURNED", return_to_submitter=True,
+                         comment="Modifier le plan de financement.")
+        application.refresh_from_db()
+        replacement = submit_application(application, submitter)
+        for order in (1, 2):
+            process_decision(replacement.tasks.get(step__order=order), validator, "APPROVED", opinion="FAVORABLE")
+        application.refresh_from_db()
+        assert application.status == "APPROVED"
+        assert not has_pending_conditions(application)
+        with pytest.raises(WorkflowError, match="circuit clos"):
+            lift_condition(ApprovalCondition.objects.get(application=application), submitter)
+
+
+def test_conditions_follow_their_stage_and_record_evidence(tenant_a, product_a, client_a):
+    from django.contrib.contenttypes.models import ContentType
+    from apps.documents.models import Document, DocumentCategory
+    from apps.workflow.services import has_pending_conditions
+
+    role = Group.objects.create(name="Comité des réserves")
+    validator = User.objects.create(username="stages_val", tenant=tenant_a)
+    validator.groups.add(role)
+    officer = User.objects.create(username="stages_agent", tenant=tenant_a)
+    with tenant_context(tenant_a.pk):
+        definition = WorkflowDefinition.objects.create(code="STAGES", tenant=tenant_a)
+        ApprovalStep.objects.create(tenant=tenant_a, definition=definition, name="Décision",
+                                    order=1, required_group=role, step_kind="DECISIONAL")
+        app = _ready_application(tenant_a, client_a, product_a, reference="WF-STAGES", submitter=officer)
+        cycle = submit_application(app, officer)
+        process_decision(cycle.tasks.get(), validator, "APPROVED", opinion="FAVORABLE_SOUS_RESERVE", reserves=[
+            {"description": "Apport", "stage": "DISBURSEMENT", "expected_evidence": "Reçu de versement",
+             "due_date": "2027-02-01"},
+            {"description": "Visite après installation", "stage": "MONITORING"},
+        ])
+        app.refresh_from_db()
+        assert app.status == "APPROVED" and has_pending_conditions(app)
+        assert app.approval_snapshot["approval_cycle"] == str(cycle.pk)
+        assert {row["stage"] for row in app.approval_snapshot["approval_conditions"]} == {"MONITORING", "DISBURSEMENT"}
+        before = app.approval_conditions.get(stage="DISBURSEMENT")
+        assert before.responsible == officer and before.due_date.isoformat() == "2027-02-01"
+        document = Document.objects.create(
+            tenant=tenant_a, category=DocumentCategory.objects.create(tenant=tenant_a, code="APPORT", label="Apport"),
+            content_type=ContentType.objects.get_for_model(app), object_id=app.pk, name="Reçu", file="recette/recu.pdf",
+        )
+        lift_condition(before, officer, evidence_document_id=document.pk)
+        validate_condition(before, validator)
+        before.refresh_from_db()
+        assert before.evidence_document == document
+        assert not has_pending_conditions(app)
+        after = app.approval_conditions.get(stage="MONITORING")
+        lift_condition(after, officer)
+        assert validate_condition(after, validator).status == "VALIDATED"
+        from apps.credits.dossier_pdf import _collect, build_dossier_pdf
+
+        printed_conditions = str(_collect(app, validator)["conditions"])
+        assert "Avant mise en place" in printed_conditions
+        assert "Pièce présentée : Reçu" in printed_conditions
+        assert build_dossier_pdf(app, validator).startswith(b"%PDF")

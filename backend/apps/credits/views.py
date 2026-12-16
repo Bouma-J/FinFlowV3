@@ -78,6 +78,7 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
         "reexamine": ["credits.change_creditapplication"],
         "timeline": ["credits.view_creditapplication"],
         "collateral_summary": ["credits.view_creditapplication"],
+        "forecast_calendar": ["credits.view_creditapplication"],
         "readiness": ["credits.view_creditapplication"],
         "configuration": ["credits.view_creditapplication"],
         "configuration_context": ["credits.view_creditapplication"],
@@ -242,6 +243,30 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
 
         application = self.get_object()
         return Response(build_collateral_summary(application))
+
+    @action(detail=True, methods=["get"], url_path="forecast-calendar")
+    def forecast_calendar(self, request, pk=None):
+        """Simule le service mensuel avec les conditions et conventions de ce dossier."""
+        from rest_framework import serializers
+        from .analytics import monthly_contract_calendar
+
+        application = self.get_object()
+        profile = request.query_params.get("individual_profile", "")
+        if profile not in {"", "SALARIE", "INDEPENDANT", "MIXTE"}:
+            raise ValidationError("Profil particulier invalide.")
+        analysis = FinancialAnalysis(application=application, individual_profile=profile)
+        if request.query_params.get("analysis_id"):
+            identifier = serializers.UUIDField().run_validation(request.query_params["analysis_id"])
+            analysis.created_at = application.financial_analyses.filter(pk=identifier).values_list("created_at", flat=True).first()
+            if analysis.created_at is None:
+                raise ValidationError("Analyse introuvable dans ce dossier.")
+        if request.query_params.get("analysis_date"):
+            analysis.analysis_date = serializers.DateField().run_validation(request.query_params["analysis_date"])
+        schedule = analysis._compute_loan_schedule()
+        if not schedule:
+            raise ValidationError("L'échéancier est incalculable. Vérifiez les conditions du dossier.")
+        calendar = monthly_contract_calendar(schedule, analysis._financial_schedule_origin)
+        return Response([{"month": month, "new_service": format(due, "f")} for month, due in calendar.items()])
 
     @action(detail=True, methods=["get"])
     def readiness(self, request, pk=None):

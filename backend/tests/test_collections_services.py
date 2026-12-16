@@ -91,6 +91,13 @@ def test_cbs_overdue_decrease_then_settle(tenant_a, product_a, client_a):
         assert case.days_overdue == 10
         assert case.overdue_amount == Decimal("50500")
 
+        case = refresh_loan_overdue(loan, cbs_status={**_cbs(0), "overdue_status_known": False})
+        assert case.overdue_amount == Decimal("50500") and case.cbs_sync_error
+        case = refresh_loan_overdue(loan, cbs_status={**_cbs(0), "outstanding": "350000"})
+        loan.refresh_from_db()
+        assert loan.status == Loan.Status.ACTIVE
+        assert case.stage == CollectionCase.Stage.CLOSED and not case.cbs_sync_error
+
         case2 = refresh_loan_overdue(loan, cbs_status=_cbs(0, settled=True))
         loan.refresh_from_db()
         assert loan.status == Loan.Status.CLOSED

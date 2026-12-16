@@ -334,6 +334,9 @@ class FinancialAnalysisSerializer(serializers.ModelSerializer):
                 {"application": "Impossible de réaffecter l'analyse à un autre dossier."}
             )
         if "analysis_details" in attrs:
+            from .analysis_details import external_loan_count
+            if "external_credits" in attrs["analysis_details"]:
+                attrs["active_loans_count"] = external_loan_count(attrs["analysis_details"], 0)
             from .analysis_details import (
                 activity_expenses_with_purchases, apply_derived_amounts,
                 apply_reference_statement,
@@ -400,6 +403,11 @@ class FinancialAnalysisSerializer(serializers.ModelSerializer):
                 errors[name] = "Le pourcentage doit être compris entre 0 et 100."
         def current(name):
             return attrs.get(name, getattr(self.instance, name, None))
+        group_details = current("analysis_details") or {}
+        largest = group_details.get("largest_contribution")
+        if largest not in (None, "") and current("collective_contributions") is not None:
+            if Decimal(str(largest)) > current("collective_contributions"):
+                errors["analysis_details"] = "La cotisation du principal membre dépasse le total des cotisations de la période."
         application = attrs.get("application", getattr(self.instance, "application", None))
         if application and "custom_fields" in attrs:
             from apps.configuration.forms_catalog import validate_custom_values
@@ -449,8 +457,14 @@ class FinancialAnalysisSerializer(serializers.ModelSerializer):
         from apps.credits.amounts import reference_amount, reference_amount_label
         from django.utils import timezone
 
+        if instance.is_corporate and (instance.analysis_details or {}).get("financial_statements"):
+            from copy import copy
+            instance = copy(instance)
+            instance.apply_statement_inputs()
         data = super().to_representation(instance)
         metrics = self._current_metrics(instance)
+        from .analysis_details import external_loan_count
+        data["active_loans_count"] = external_loan_count(instance.analysis_details, instance.active_loans_count)
         names = ("new_installment", "repayment_capacity", "debt_ratio", "dscr", "dscr_stress", "debt_ratio_stress", "guarantee_coverage", "internal_score")
         data["recorded_indicators"] = {
             "updated_at": instance.updated_at,
@@ -474,9 +488,12 @@ class FinancialAnalysisSerializer(serializers.ModelSerializer):
             "personal_contribution": instance.application.personal_contribution,
             "financed_quota": instance.application.financed_quota,
             "activity_start_date": instance.application.activity_start_date.isoformat() if instance.application.activity_start_date else None,
+            "employment_expiry_before_maturity": bool(instance.application.contract_type == "CDD" and instance.application.contract_end_date
+                and instance.application.last_due_date and instance.application.contract_end_date < instance.application.last_due_date),
             "purpose_type": instance.application.purpose_type,
         })
         data["custom_field_definitions"] = config.get("forms", {}).get("analysis_fields", [])
+        data["protected_analysis_sections"] = config.get("protected_analysis_sections", [])
         return data
 
     def _save_documents(self, analysis):
@@ -900,6 +917,13 @@ SPOUSE_WRITE_FIELDS = ("spouse_first_name", "spouse_phone", "spouse_profession")
 
 
 class CreditApplicationSerializer(serializers.ModelSerializer):
+    product_code = serializers.CharField(source="product.code", read_only=True)
+
+    def validate_funding_verified_on(self, value):
+        from django.utils import timezone
+        if value and value > timezone.localdate():
+            raise serializers.ValidationError("La date de vérification des fonds ne peut pas être future.")
+        return value
     children_count = EmptyAsNullIntegerField(allow_null=True, required=False, min_value=0)
     housing_seniority_months = EmptyAsNullIntegerField(allow_null=True, required=False, min_value=0)
     job_seniority_months = EmptyAsNullIntegerField(allow_null=True, required=False, min_value=0)
@@ -981,6 +1005,13 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
     def get_fees_breakdown(self, obj):
         return self.get_pricing_quote(obj)["fees"]
 
+    financing_summary = serializers.SerializerMethodField()
+
+    def get_financing_summary(self, obj):
+        from .amounts import financing_summary
+        return {key: str(value) if value is not None else None
+                for key, value in financing_summary(obj, self.get_fees_breakdown(obj)).items()}
+
     def get_pricing_quote(self, obj):
         from .pricing import quote_pricing
         if not hasattr(self, "_pricing_quotes"):
@@ -1035,7 +1066,7 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
         model = CreditApplication
         fields = [
             "id", "reference", "client", "client_display", "client_reference",
-            "client_type", "client_marital_status", "product", "product_label", "agency", "agency_display",
+            "client_type", "client_marital_status", "product", "product_code", "product_label", "agency", "agency_display",
             "can_add_financial_analysis", "can_add_field_visit",
             # Conditions
             "amount_requested", "amount_proposed", "interest_rate", "fees_rate",
@@ -1048,7 +1079,8 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
             "request_letter_scan", "currency", "currency_label",
             "cbs_refs",
             # Plan de financement
-            "project_total_cost", "personal_contribution", "financed_quota",
+            "project_total_cost", "personal_contribution", "financed_quota", "verified_contribution",
+            "confirmed_cofinancing", "funding_evidence", "funding_verified_on", "financing_summary",
             # Activité (contexte opérationnel)
             "activity_start_date", "exact_address", "clientele",
             "tax_regime",
@@ -1392,16 +1424,21 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"extra_fees": str(exc)}) from exc
 
     def _save_spouse(self, application, spouse):
-        if application.client.client_type != "INDIVIDUAL":
+        from apps.clients.compliance import prepared_kyc_fields
+        from apps.clients.models import Client
+
+        if not spouse or application.client.client_type != "INDIVIDUAL":
             return
-        updates = []
-        for key in SPOUSE_WRITE_FIELDS:
-            if key not in spouse:
-                continue
-            setattr(application.client, key, spouse[key] or "")
-            updates.append(key)
-        if updates:
-            application.client.save(update_fields=updates)
+        client = Client.all_tenants.select_for_update().get(pk=application.client_id, tenant_id=application.tenant_id)
+        updates = {key: value or "" for key, value in spouse.items() if (value or "") != getattr(client, key)}
+        if not updates:
+            return
+        user = getattr(self.context.get("request"), "user", None)
+        updates.update(prepared_kyc_fields(client, user))
+        for key, value in updates.items():
+            setattr(client, key, value)
+        client.save(update_fields=[*updates, "updated_at"])
+        application.client = client
 
     @transaction.atomic
     def create(self, validated_data):

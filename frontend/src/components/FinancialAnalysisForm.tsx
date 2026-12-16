@@ -27,6 +27,7 @@ import {
   isValidElement,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -42,6 +43,7 @@ import {
   type AnalysisDetails,
 } from "@/api/types";
 import { FinancialAnalysisDetails } from "@/components/FinancialAnalysisDetails";
+import { completeForecastCalendar, type ForecastMonth } from "@/components/forecastCalendar";
 import { PRODUCTION_IDENTITY, productAmount, retainedActivityMargin } from "@/components/productLine";
 import { purchaseHistoryReading, purchaseLineAmount } from "@/components/purchaseHistory";
 import { ResultPeriodTable } from "@/components/resultPeriods";
@@ -55,10 +57,12 @@ import {
   groupActivityOpen,
   pathLabel,
   purposeTestText,
+  repaymentEvidencePrompt,
   resolveAnalysisPath,
   resolveStatementBasis,
   sectionAllowed,
   type AnalysisPath,
+  analysisSectionOrder,
 } from "@/components/analysisPath";
 import {
   readStatements,
@@ -70,6 +74,7 @@ import {
 import {
   blankExternalCredit,
   deriveExternalDebt,
+  identifiesLoan,
   initialExternalCredits,
   type ExternalCredit,
   type DerivedExternalDebt,
@@ -82,6 +87,7 @@ import { CustomFields } from "@/components/CustomFields";
 
 const AnalysisLayoutContext = createContext<{ id: string; visible: boolean }[]>([]);
 const AnalysisPathContext = createContext<AnalysisPath>("RECONSTITUTED");
+const ProtectedAnalysisSections = createContext<readonly string[]>([]);
 
 const toOptions = (m: Record<string, string>) =>
   Object.entries(m).map(([value, label]) => ({ value, label }));
@@ -268,6 +274,7 @@ const FIELD_LABELS: Record<string, string> = {
 
 function initialAnalysisDetails(initial: FinancialAnalysis | undefined, application: CreditApplication): AnalysisDetails {
   const details: AnalysisDetails = { ...(initial?.analysis_details || {}) };
+  if (!initial && application.product_code === "AGRO-CAMP") details.campaign_open = "yes";
   if (application.client_type !== "INDIVIDUAL") return details;
   const copy = (key: string, value: number | null | undefined) => {
     if (details[key] !== undefined || value == null) return;
@@ -342,7 +349,13 @@ export function FinancialAnalysisForm({
   const [numbers, setNumbers] = useState<NumericState>(() =>
     buildInitialNumeric(initial),
   );
-  const [externalCredits, setExternalCredits] = useState<ExternalCredit[]>(() => initialExternalCredits(initial));
+  const [bureau, setBureau] = useState(() => {
+    const saved = deriveExternalDebt(initialExternalCredits(initial));
+    return { checked: initial?.credit_bureau_checked ?? saved.bureau_checked, date: initial?.credit_bureau_date || saved.bureau_date };
+  });
+  const [externalCredits, setExternalCredits] = useState<ExternalCredit[]>(() =>
+    initialExternalCredits(initial).map((row) => identifiesLoan(row) ? row : { ...row, bureau_checked: "", bureau_date: "" }),
+  );
   const [period, setPeriod] = useState(
     initial?.reference_period ||
       (clientType === "CORPORATE" ? "ANNUAL" : "MONTHLY"),
@@ -426,6 +439,33 @@ export function FinancialAnalysisForm({
       params: { individual_profile: isIndividual ? individualProfile : "" },
     })).data,
   });
+  const calendarKey = JSON.stringify([application.id, analysisId, analysisDate, individualProfile]);
+  const liveCalendarKey = useRef(calendarKey);
+  liveCalendarKey.current = calendarKey;
+  const fillCalendar = useMutation({
+    mutationFn: async (key: string) => {
+      const response = await api.get<ForecastMonth[]>(`/credit-applications/${application.id}/forecast-calendar/`, {
+        params: { analysis_id: analysisId || undefined, analysis_date: analysisDate || undefined,
+          individual_profile: isIndividual ? individualProfile : "" },
+      });
+      return { key, months: response.data };
+    },
+    onSuccess: ({ key, months }) => {
+      if (key !== liveCalendarKey.current) return;
+      setDetails((current) => ({
+        ...current, cashflow: completeForecastCalendar(Array.isArray(current.cashflow) ? current.cashflow : [], months),
+      }));
+    },
+  });
+  const forecastTable = <>
+    <button type="button" className="btn btn-secondary" disabled={fillCalendar.isPending}
+      onClick={() => fillCalendar.mutate(calendarKey)}>
+      {fillCalendar.isPending ? "Chargement de l’échéancier…" : "Compléter les mois et les échéances depuis le dossier"}
+    </button>
+    {fillCalendar.isError && <p className="form-error" role="alert">L’échéancier est indisponible. Vérifiez les conditions du prêt et la date de l’analyse.</p>}
+    {fillCalendar.isSuccess && fillCalendar.data.key === calendarKey && <p className="muted small" role="status">Calendrier complété. Vérifiez les montants déjà saisis et renseignez les flux de chaque mois.</p>}
+    {detailTable("cashflow")}
+  </>;
   const showSalaryBlock =
     isIndividual &&
     (individualProfile === "SALARIE" || individualProfile === "MIXTE");
@@ -508,6 +548,7 @@ export function FinancialAnalysisForm({
   const campaignMonthly = campaignSurplus == null || !application.duration_months ? null : campaignSurplus / application.duration_months;
   const operatingPurpose = application.purpose_type === "WORKING_CAPITAL" || application.purpose_type === "TREASURY" || application.purpose_type === "STOCK";
   const investmentPurpose = application.purpose_type === "EQUIPMENT" || application.purpose_type === "REAL_ESTATE";
+  const showForecastPlan = path !== "SALARY" || investmentPurpose || ["IN_FINE", "BULLET"].includes(application.repayment_mechanism) || Array.isArray(details.cashflow) && details.cashflow.length > 0;
   const salesWindowStart = detailNumber("analysis_period_start");
   const salesWindowEnd = detailNumber("analysis_period_end");
   const datedSalesOpen = salesPeriodReading(
@@ -575,10 +616,13 @@ export function FinancialAnalysisForm({
         { id: "fa-collateral", icon: Shield, label: "Garanties et références", show: true },
         { id: "fa-sector", icon: Factory, label: "Analyse sectorielle", show: isCorporate || isGroupement || showActivityBlock },
         { id: "fa-es", icon: Leaf, label: "Analyse E&S", show: isCorporate || isGroupement || showActivityBlock },
+        { id: "fa-custom", icon: FileText, label: "Informations complémentaires", show: !!configuration.data?.forms?.analysis_fields.length },
         { id: "fa-conclusion", icon: Calculator, label: "Conclusion", show: true },
-      ].filter((s) => sectionAllowed(s.id, path) && (s.show || configuration.data?.protected_analysis_sections?.includes(s.id)) && configuration.data?.forms?.analysis_sections.find((item) => item.id === s.id)?.visible !== false)
-       .sort((left, right) => { const sections = configuration.data?.forms?.analysis_sections || []; if (!sections.length) return 0;
-         const position = (id: string) => { if (id === "fa-params") return -1; const index = sections.findIndex((item) => item.id === id); return index < 0 ? sections.length : index; }; return position(left.id) - position(right.id); }),
+      ].filter((s) => sectionAllowed(s.id, path, configuration.data?.protected_analysis_sections) && (s.show || configuration.data?.protected_analysis_sections?.includes(s.id)) && configuration.data?.forms?.analysis_sections.find((item) => item.id === s.id)?.visible !== false)
+       .sort((left, right) => {
+         const sections = configuration.data?.forms?.analysis_sections || [];
+         return analysisSectionOrder(left.id, sections) - analysisSectionOrder(right.id, sections);
+       }),
     [
       isCorporate,
       isIndividual,
@@ -772,7 +816,7 @@ export function FinancialAnalysisForm({
       completeLineTotal(readMoneyLines(details, "extra_charges"));
     income += completeActivityNet(readActivityLines(details));
     const monthlyFactor = period === "ANNUAL" ? 1 / 12 : period === "QUARTERLY" ? 1 / 3 : 1;
-    const paymentAmounts = externalCredits.map((row) => {
+    const paymentAmounts = externalCredits.filter((row) => row.status !== "CLOSED").map((row) => {
       const raw = row.monthly_payment == null ? "" : String(row.monthly_payment).trim();
       if (raw === "") return null;
       const amount = Number(raw);
@@ -894,11 +938,12 @@ export function FinancialAnalysisForm({
   const recordedInstallment = initial?.new_installment != null && String(initial.new_installment).trim() !== "" && Number.isFinite(Number(initial.new_installment))
     ? Number(initial.new_installment)
     : null;
-  const incomeBase = recap.retained != null
-    ? recap.retained
-    : recap.disposable + recap.familyMonthly + (recap.existingInstallments ?? 0);
-  const debtService = recordedInstallment == null ? null : recordedInstallment + (recap.existingInstallments ?? 0);
-  const liveDebtRatio = incomeBase > 0 && debtService != null ? Math.round(debtService / incomeBase * 10000) / 100 : null;
+  const existingMonthly = recap.existingInstallments ?? 0;
+  const incomeBase = creationOpen ? recap.surplus : recap.retained ?? (recap.disposable + recap.familyMonthly + existingMonthly);
+  const availableBeforeLoan = incomeBase == null ? null : incomeBase - recap.familyMonthly - existingMonthly;
+  const monthlyInstallment = presentAmount(initial?.metrics?.installment);
+  const debtService = monthlyInstallment == null ? null : monthlyInstallment + existingMonthly;
+  const liveDebtRatio = incomeBase != null && incomeBase > 0 && debtService != null ? Math.round(debtService / incomeBase * 10000) / 100 : null;
 
   const mutation = useMutation({
     mutationFn: async ({ derived, draft }: { derived: DerivedExternalDebt; draft: boolean }) => {
@@ -906,7 +951,7 @@ export function FinancialAnalysisForm({
       const applied = path === "STATEMENTS" ? referenceFieldOverrides(statements) : { numbers: {}, details: {} };
       const rest = { ...details } as AnalysisDetails & { financial_statements?: unknown; statement_basis?: string };
       delete rest.financial_statements;
-      if (path === "SALARY") delete rest.cashflow;
+      if (!showForecastPlan) delete rest.cashflow;
       if (isCorporate || showActivityBlock || isGroupement) rest.statement_basis = statementBasis;
       else delete rest.statement_basis;
       fd.append("analysis_details", JSON.stringify({
@@ -922,7 +967,7 @@ export function FinancialAnalysisForm({
         const nullable = ["employment_seniority_months", "informal_income_weight", "max_days_late", "prior_repayment_rate", "prior_max_delay_days", "jobs_created", "jobs_maintained", "jobs_women", "jobs_youth", "workforce_count", "members_count", "active_contributing_members", "bank_statement_months", "activity_business_age_months", "activity_sales_days", "group_age_months", "members_with_arrears"].includes(key);
         fd.append(key, v || (nullable ? "" : "0"));
       }
-      if (path === "SALARY") {
+      if (path === "SALARY" && !showForecastPlan) {
         const factor = period === "ANNUAL" ? 1 / 12 : period === "QUARTERLY" ? 1 / 3 : 1;
         fd.set("projected_monthly_inflows", (recap.income * factor).toFixed(2));
         fd.set("projected_monthly_outflows", (recap.charges * factor).toFixed(2));
@@ -1033,7 +1078,7 @@ export function FinancialAnalysisForm({
 
   function submit(e: { preventDefault: () => void }, draft = false) {
     e.preventDefault();
-    const derived = deriveExternalDebt(externalCredits);
+    const derived = deriveExternalDebt(externalCredits, bureau);
     if (derived.error) {
       setError(derived.error);
       scrollToSection("fa-debt");
@@ -1062,6 +1107,7 @@ export function FinancialAnalysisForm({
   return (
     <AnalysisLayoutContext.Provider value={configuration.data?.forms?.analysis_sections || []}>
     <AnalysisPathContext.Provider value={path}>
+    <ProtectedAnalysisSections.Provider value={configuration.data?.protected_analysis_sections || []}>
     <form className="credit-form" onSubmit={submit}>
       <aside className="credit-form-nav">
         <div className="credit-form-nav-inner">
@@ -1199,6 +1245,14 @@ export function FinancialAnalysisForm({
           title="Fiabilité des informations et contre-analyse"
           description="Source des données, pièces consultées et écarts entre déclaratif, documents et visite."
         >
+          <p className="muted small">{repaymentEvidencePrompt(application.product_code, application.purpose_type)}</p>
+          {path === "MIXED" && <p className="muted small">Identifiez les prélèvements du ménage sur l’activité et rapprochez les virements internes pour compter chaque revenu une seule fois.</p>}
+          {serviceActivity && <p className="muted small">Documentez les jours facturables, le prix moyen, la part du principal client et les encaissements observés.</p>}
+          {showStabilityBlock && application.contract_type === "CDD" && application.contract_end_date && application.last_due_date &&
+            application.contract_end_date < application.last_due_date && <p className="form-error" role="note">Le contrat de travail prend fin le {formatDate(application.contract_end_date)}, avant la dernière échéance du {formatDate(application.last_due_date)}. Documentez la source de remboursement pour la période restante.</p>}
+          {detailTable("repayment_evidence")}
+          {(application.product_code === "IMMO-PROMO" || application.purpose_type === "REAL_ESTATE" || details.project_phases?.length
+            || configuration.data?.analysis?.required_detail_tables?.includes("project_phases")) ? detailTable("project_phases") : null}
           <div className="form-grid two-col">
             <Select
               label="Niveau de fiabilité retenu"
@@ -1519,6 +1573,7 @@ export function FinancialAnalysisForm({
             onChange={(checked) => setDetails((current) => ({ ...current, group_rules_verified: checked ? "yes" : "" }))}
           />
           <p className="muted small">Les cotisations, les autres recettes et les charges de fonctionnement forment la source collective. L'épargne est un stock : elle n'est pas un revenu et n'est pas ajoutée aux cotisations.</p>
+          {supplements(["largest_contribution", "group_arrears_amount"])}
           <Checkbox
             label="Le groupement a une activité commune, distincte des cotisations"
             checked={groupHasActivity}
@@ -1644,8 +1699,13 @@ export function FinancialAnalysisForm({
               <Money label="Loyers / rentes" value={numbers.rental_income} onChange={set("rental_income")} cur={cur} />
               <Money label="Primes / revenus variables" value={numbers.variable_income} onChange={set("variable_income")} cur={cur} />
               {!showActivityBlock && <Money label="Revenus d'activité hors bloc dédié" value={numbers.other_activity_income} onChange={set("other_activity_income")} cur={cur} />}
-              <Money label="Autres revenus" value={numbers.other_income} onChange={set("other_income")} cur={cur} />
+              <Money label={path === "MIXED" ? "Autres revenus hors virements de l’activité" : "Autres revenus"} value={numbers.other_income} onChange={set("other_income")} cur={cur} />
             </div>
+            {path === "MIXED" && <>
+              <p className="subsection-label">Rapprochement du ménage sur un même mois</p>
+              {supplements(["mixed_household_deposits", "mixed_internal_transfers"])}
+              <p className="muted small">Ces mouvements permettent de vérifier les revenus déclarés. Un virement depuis l’activité est déjà représenté par le résultat de cette activité.</p>
+            </>}
             <MoneyLines
               rows={readMoneyLines(details, "extra_income")}
               onChange={(rows) => setDetails((current) => ({ ...current, extra_income: rows }))}
@@ -1759,6 +1819,11 @@ export function FinancialAnalysisForm({
               </label>
             </FormSection>}
             <FormSection id="fa-sales-calc" icon={Wallet} title="Ventes et chiffre d'affaires" description={periodNote}>
+              {serviceActivity && <>
+                <p className="subsection-label">Recettes mensuelles estimées par les prestations</p>
+                {supplements(["service_billable_days", "service_jobs_per_day", "service_unit_price", "service_main_customer_sales"])}
+                <p className="muted small">La synthèse rapproche le volume facturable des encaissements renseignés ci-dessous et calcule la part du premier client dans le chiffre d’affaires mensuel déclaré.</p>
+              </>}
               <p className="subsection-label">Clientèle</p>
               <div className="finance-recap">
                 <RecapItem label="Clientèle" value={application.clientele?.trim() || "—"} />
@@ -1887,7 +1952,7 @@ export function FinancialAnalysisForm({
                 <span>Commentaire sur les hypothèses de trésorerie</span>
                 <textarea rows={2} value={cashflowComment} onChange={(e) => setCashflowComment(e.target.value)} />
               </label>
-              {detailTable("cashflow")}
+              {forecastTable}
               {supplements(["opening_cash_balance"])}
               {investmentPurpose && supplements(["maintenance_investment"])}
             </FormSection>
@@ -1941,10 +2006,10 @@ export function FinancialAnalysisForm({
               <TpeReconstitution details={details} onChange={setDetails} currency={cur} part="safety" />
               <div className="finance-recap">
                 <RecapItem label="Résultat de l'activité / mois" value={formatMoney(recap.activityMonthlyNet, cur)} />
-                {recap.retained != null && <RecapItem label="Revenus retenus / mois" value={formatMoney(recap.retained, cur)} />}
+                <RecapItem label={creationOpen ? "Surplus prévisionnel retenu / mois" : "Revenus retenus / mois"} value={incomeBase == null ? "—" : formatMoney(incomeBase, cur)} />
                 <RecapItem label="Charges familiales / mois" value={formatMoney(recap.familyMonthly, cur)} />
-                <RecapItem label="Reste à vivre avant la nouvelle échéance" value={formatMoney(recap.disposable, cur)} strong />
-                {recap.perCapita !== null && <RecapItem label={`Reste à vivre / personne (${(dependents ?? 0) + 1})`} value={formatMoney(recap.perCapita, cur)} />}
+                <RecapItem label="Reste à vivre avant la nouvelle échéance" value={availableBeforeLoan == null ? "—" : formatMoney(availableBeforeLoan, cur)} strong />
+                {dependents != null && availableBeforeLoan != null && <RecapItem label={`Reste à vivre par personne avant la nouvelle échéance (${dependents + 1})`} value={formatMoney(availableBeforeLoan / (dependents + 1), cur)} />}
                 <RecapItem label="Échéance institution maximale" value={recordedInstallment == null ? "—" : formatMoney(recordedInstallment, cur)} />
                 <RecapItem label="Taux d'endettement (%)" value={liveDebtRatio == null ? "—" : new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(liveDebtRatio)} />
                 <RecapItem label="Score enregistré (/100)" value={initial?.internal_score ? initial.internal_score : "—"} />
@@ -2187,8 +2252,12 @@ export function FinancialAnalysisForm({
           id="fa-debt"
           icon={Landmark}
           title="Endettement dans une autre institution"
-          description="Un crédit par institution ou banque. Ajoutez un bloc pour chaque crédit supplémentaire."
+          description="Enregistrez la consultation du bureau et indiquez séparément chaque engagement constaté."
         >
+        <div className="form-grid two-col">
+          <Checkbox label="Centrale des risques / BIC consultée" checked={bureau.checked} onChange={(checked) => setBureau((prev) => ({ ...prev, checked }))} />
+          {bureau.checked && <Money label="Date de consultation du BIC" type="date" value={bureau.date} onChange={(date) => setBureau((prev) => ({ ...prev, date }))} />}
+        </div>
         <div className="external-credit-list">
           {externalCredits.map((credit, index) => (
             <article className="external-credit" key={index}>
@@ -2204,20 +2273,16 @@ export function FinancialAnalysisForm({
               </div>
               <div className="form-grid two-col">
                 <Text label="Institution de crédit" value={credit.institution} onChange={(value) => updateExternalCredit(index, { institution: value })} />
+                <Select label="Situation de l’engagement" value={credit.status} onChange={(value) => updateExternalCredit(index, { status: value as ExternalCredit["status"] })}
+                  options={[{ value: "ACTIVE", label: "En cours" }, { value: "CLOSED", label: "Soldé" }]} />
                 <Money label="Date d'octroi" type="date" value={credit.grant_date} onChange={(value) => updateExternalCredit(index, { grant_date: value })} />
                 <Money label="Date de la dernière échéance" type="date" value={credit.final_due_date} onChange={(value) => updateExternalCredit(index, { final_due_date: value })} />
                 <Money label="Montant initial du crédit" value={credit.initial_amount} onChange={(value) => updateExternalCredit(index, { initial_amount: value })} cur={cur} />
                 <Money label="Mensualité" value={credit.monthly_payment} onChange={(value) => updateExternalCredit(index, { monthly_payment: value })} cur={cur} />
                 <Money label="Encours restant" value={credit.outstanding} onChange={(value) => updateExternalCredit(index, { outstanding: value })} cur={cur} />
                 <Money label="Retard maximum constaté (jours)" value={credit.max_days_late} onChange={(value) => updateExternalCredit(index, { max_days_late: value })} />
-                <Money label="Date de consultation" type="date" value={credit.bureau_date} onChange={(value) => updateExternalCredit(index, { bureau_date: value })} />
               </div>
               <div className="external-credit-checks">
-                <Checkbox
-                  label="Centrale des risques / BIC consultée"
-                  checked={credit.bureau_checked === "yes"}
-                  onChange={(checked) => updateExternalCredit(index, { bureau_checked: checked ? "yes" : "no" })}
-                />
                 <Checkbox
                   label="Incidents de paiement recensés"
                   checked={credit.incidents === "yes"}
@@ -2265,6 +2330,7 @@ export function FinancialAnalysisForm({
             </div>
             {detailText("campaign_calendar", "Calendrier : quand les intrants sont payés, quand la récolte est vendue, et quels mois restent sans entrée")}
             {detailText("campaign_sales", "Débouchés et prix : acheteurs, marché, prix retenu et ce qui le justifie")}
+            {supplements(["campaign_quantity", "campaign_unit_price"])}
             <div className="form-grid two-col">
               <Money label="Stock d'intrants" value={typeof details.campaign_input_stock === "string" ? details.campaign_input_stock : ""} onChange={(value) => setDetails((current) => ({ ...current, campaign_input_stock: value }))} cur={cur} />
               <Money label="Stock de récolte" value={typeof details.campaign_harvest_stock === "string" ? details.campaign_harvest_stock : ""} onChange={(value) => setDetails((current) => ({ ...current, campaign_harvest_stock: value }))} cur={cur} />
@@ -2272,6 +2338,12 @@ export function FinancialAnalysisForm({
               <Money label="Charges de la campagne" value={typeof details.campaign_charges === "string" ? details.campaign_charges : ""} onChange={(value) => setDetails((current) => ({ ...current, campaign_charges: value }))} cur={cur} />
             </div>
             {detailText("campaign_comment", "Pertes, invendus, climat, prix et ce qui peut empêcher le surplus d'arriver")}
+            <p className="subsection-label">Scénario de rendement, prix et délai</p>
+            {supplements(["campaign_yield_loss_pct", "campaign_price_loss_pct", "campaign_delay_days"])}
+            <label className="field"><span>Date attendue de l’encaissement principal</span>
+              <input type="date" value={detailNumber("campaign_collection_date")} onChange={event =>
+                setDetails(current => ({ ...current, campaign_collection_date: event.target.value }))} />
+            </label>
             <div className="finance-recap">
               <RecapItem label="Surplus de la campagne" value={formatMoney(campaignSurplus, cur)} />
               <RecapItem label="Durée du crédit" value={application.duration_months ? `${application.duration_months} mois` : "—"} />
@@ -2307,7 +2379,7 @@ export function FinancialAnalysisForm({
           title="Capacité et retenue de prudence"
         >
         {(isCorporate || showActivityBlock) && <TpeReconstitution details={details} onChange={setDetails} currency={cur} part="safety" />}
-        {path !== "SALARY" && <>
+        {showForecastPlan && <>
           <ForecastAmounts numbers={numbers} set={set} currency={cur} plan={planTotals} />
           <label className="field">
             <span>Commentaire sur les hypothèses de trésorerie</span>
@@ -2317,7 +2389,7 @@ export function FinancialAnalysisForm({
               onChange={(e) => setCashflowComment(e.target.value)}
             />
           </label>
-          {detailTable("cashflow")}
+          {forecastTable}
           {supplements(["opening_cash_balance"])}
         </>}
         {supplements(["purchase_stress_pct", ...((isCorporate || operatingPurpose) ? ["receivable_delay_days"] : [])], operatingPurpose ? ["receivable_delay_days"] : [])}
@@ -2592,6 +2664,7 @@ export function FinancialAnalysisForm({
         </div>
       </AnalysisContent>
     </form>
+    </ProtectedAnalysisSections.Provider>
     </AnalysisPathContext.Provider>
     </AnalysisLayoutContext.Provider>
   );
@@ -2607,16 +2680,13 @@ function AnalysisContent({ children }: { children: ReactNode }) {
     });
   }
   flatten(children);
-  if (!sections.length) return <div className="credit-form-main stack">{children}</div>;
   const sectionId = (child: ReactNode) => isValidElement<{ id?: string }>(child) && child.type === FormSection ? child.props.id : undefined;
   const first = flattened.findIndex((child) => sectionId(child));
   const ordered = flattened.map((child, index) => ({ child, index })).sort((left, right) => {
     const rank = (entry: { child: ReactNode; index: number }) => {
       const id = sectionId(entry.child);
       if (!id) return entry.index < first ? -1000 + entry.index : 10000 + entry.index;
-      if (id === "fa-params") return -1;
-      const position = sections.findIndex((section) => section.id === id);
-      return position < 0 ? sections.length : position;
+      return analysisSectionOrder(id, sections);
     };
     return rank(left) - rank(right);
   });
@@ -2638,20 +2708,12 @@ function FormSection({
 }) {
   const sections = useContext(AnalysisLayoutContext);
   const path = useContext(AnalysisPathContext);
-  if (!sectionAllowed(id, path)) return null;
+  const protectedSections = useContext(ProtectedAnalysisSections);
+  if (!sectionAllowed(id, path, protectedSections)) return null;
   const index = sections.findIndex((section) => section.id === id);
   if (index >= 0 && !sections[index].visible) return null;
-  const fallbackOrder: Record<string, number> = {
-    "fa-params": 10, "fa-quality": 20, "fa-debt": 30, "fa-income": 40,
-    "fa-stock-margin": 41, "fa-purchases": 42, "fa-sales-calc": 43, "fa-operating": 44, "fa-family": 45,
-    "fa-simplified-result": 46, "fa-forecast": 47, "fa-cash-check": 48, "fa-prior-year": 49, "fa-patrimony": 50, "fa-committee": 51,
-    "fa-stability": 52,
-    "fa-group": 60, "fa-business": 70, "fa-statements": 85, "fa-activity": 80, "fa-exploitation": 90,
-    "fa-charges": 100, "fa-cycle": 105, "fa-treasury": 110, "fa-balance": 120, "fa-minimal": 125, "fa-trend": 130,
-    "fa-collateral": 140, "fa-sector": 150, "fa-es": 160, "fa-conclusion": 170,
-  };
   return (
-    <section id={id} className="card form-section" style={sections.length ? undefined : { order: fallbackOrder[id] ?? 0 }}>
+    <section id={id} className="card form-section">
       <div className="card-title form-section-head">
         <span className="form-section-icon">
           <Icon size={18} />

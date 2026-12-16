@@ -3,6 +3,7 @@ import type { AnalysisDetails, FinancialAnalysis } from "@/api/types";
 export type YesNo = "" | "yes" | "no";
 
 export type ExternalCredit = {
+  status: "" | "ACTIVE" | "CLOSED";
   institution: string;
   grant_date: string;
   final_due_date: string;
@@ -31,13 +32,13 @@ export type DerivedExternalDebt = {
 };
 
 const FIELDS: (keyof ExternalCredit)[] = [
-  "institution", "grant_date", "final_due_date", "initial_amount", "monthly_payment",
+  "status", "institution", "grant_date", "final_due_date", "initial_amount", "monthly_payment",
   "outstanding", "max_days_late", "bureau_checked", "bureau_date", "incidents", "incidents_detail",
 ];
 
 export function blankExternalCredit(): ExternalCredit {
   return {
-    institution: "", grant_date: "", final_due_date: "", initial_amount: "",
+    status: "", institution: "", grant_date: "", final_due_date: "", initial_amount: "",
     monthly_payment: "", outstanding: "", max_days_late: "", bureau_checked: "",
     bureau_date: "", incidents: "", incidents_detail: "",
   };
@@ -53,6 +54,7 @@ function choice(value: unknown): YesNo {
 
 function rowFrom(source: Record<string, string>): ExternalCredit {
   return {
+    status: source.status === "CLOSED" || source.status === "ACTIVE" ? source.status : "",
     institution: text(source.institution),
     grant_date: text(source.grant_date),
     final_due_date: text(source.final_due_date),
@@ -84,7 +86,7 @@ export function initialExternalCredits(analysis?: FinancialAnalysis): ExternalCr
   const delay = analysis.max_days_late ? String(analysis.max_days_late) : "";
   const detail = analysis.incidents_comment || "";
   const hasLegacy = Boolean(
-    institution.trim() || initial || monthly || delay || detail
+    institution.trim() || initial || monthly || outstanding || delay || detail
     || analysis.credit_bureau_checked || analysis.has_payment_incidents,
   );
   if (!hasLegacy) return [blankExternalCredit()];
@@ -106,17 +108,24 @@ function filled(row: ExternalCredit) {
   return FIELDS.some((key) => row[key].trim() !== "");
 }
 
+export function identifiesLoan(row: ExternalCredit) {
+  return Boolean(row.institution.trim() || row.grant_date || row.final_due_date
+    || [row.initial_amount, row.monthly_payment, row.outstanding].some((amount) => Number(amount) > 0));
+}
+
 function money(value: number) {
   return (Math.round(value * 100) / 100).toFixed(2);
 }
 
-export function deriveExternalDebt(rows: ExternalCredit[]): DerivedExternalDebt {
+export function deriveExternalDebt(rows: ExternalCredit[], bureau?: { checked: boolean; date: string }): DerivedExternalDebt {
   const kept = rows.filter(filled);
   let error = "";
   kept.forEach((row, index) => {
     if (error) return;
     const number = index + 1;
-    if (row.bureau_checked === "yes" && !row.bureau_date) {
+    if (row.status && !identifiesLoan(row)) {
+      error = `Engagement ${number} : indiquez le prêteur, une date de crédit ou un montant pour identifier le crédit.`;
+    } else if (!bureau && row.bureau_checked === "yes" && !row.bureau_date) {
       error = `Crédit ${number} : indiquez la date de consultation de la centrale des risques.`;
     } else if (row.grant_date && row.final_due_date && row.final_due_date < row.grant_date) {
       error = `Crédit ${number} : la dernière échéance est antérieure à la date d'octroi.`;
@@ -124,19 +133,20 @@ export function deriveExternalDebt(rows: ExternalCredit[]): DerivedExternalDebt 
       error = `Crédit ${number} : le retard maximum se saisit en jours entiers.`;
     }
   });
-  const sum = (key: "initial_amount" | "monthly_payment") => kept.reduce((total, row) => total + (Number(row[key]) || 0), 0);
+  const active = kept.filter((row) => identifiesLoan(row) && row.status !== "CLOSED");
+  const sum = (key: "initial_amount" | "monthly_payment") => active.reduce((total, row) => total + (Number(row[key]) || 0), 0);
   const delays = kept.map((row) => row.max_days_late.trim()).filter((value) => /^\d+$/.test(value)).map(Number);
   const dates = kept.filter((row) => row.bureau_checked === "yes").map((row) => row.bureau_date).filter(Boolean).sort();
   return {
     rows: kept,
-    error,
-    institution: kept.map((row) => row.institution.trim()).filter(Boolean).join(" ; ").slice(0, 200),
+    error: bureau?.checked && !bureau.date ? "Indiquez la date de consultation du BIC." : error,
+    institution: active.map((row) => row.institution.trim()).filter(Boolean).join(" ; ").slice(0, 200),
     initial_amount: money(sum("initial_amount")),
     monthly: money(sum("monthly_payment")),
-    count: String(kept.length),
+    count: String(active.length),
     max_days_late: delays.length ? String(Math.max(...delays)) : "",
-    bureau_checked: kept.some((row) => row.bureau_checked === "yes"),
-    bureau_date: dates[dates.length - 1] || "",
+    bureau_checked: bureau ? bureau.checked : kept.some((row) => row.bureau_checked === "yes"),
+    bureau_date: bureau ? (bureau.checked ? bureau.date : "") : dates[dates.length - 1] || "",
     incidents: kept.some((row) => row.incidents === "yes"),
     comment: kept.map((row) => {
       const detail = row.incidents_detail.trim();

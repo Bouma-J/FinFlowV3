@@ -94,6 +94,7 @@ def test_my_pending_includes_delegate_tasks(tenant_a, product_a, client_a):
         app = CreditApplication.objects.create(
             tenant=tenant_a,
             reference="DEL-INBOX-1",
+            purpose_type="CONSUMPTION",
             client=client_a,
             product=product_a,
             amount_requested=Decimal("500000"),
@@ -121,6 +122,10 @@ def test_my_pending_includes_delegate_tasks(tenant_a, product_a, client_a):
     data = res.json()
     results = data.get("results", data)
     assert len(results) >= 1
+    for application_id, expected_count in [(app.pk, 1), ("00000000-0000-0000-0000-000000000000", 0)]:
+        filtered = api.get("/api/v1/approval-tasks/my_pending/", {"application": application_id})
+        assert filtered.status_code == 200
+        assert filtered.json()["count"] == expected_count
 
 
 def test_clone_workflow_definition_bumps_version(tenant_a):

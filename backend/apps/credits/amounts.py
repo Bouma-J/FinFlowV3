@@ -52,3 +52,20 @@ def reference_amount_label(application) -> str:
     if getattr(application, "amount_proposed", None):
         return "proposé"
     return "demandé"
+
+
+def financing_summary(application, fees):
+    cost = _dec(application.project_total_cost)
+    result = {}
+    for name in ("requested", "proposed", "approved"):
+        amount = _dec(getattr(application, f"amount_{name}"))
+        result[f"{name}_share"] = (
+            (amount * 100 / cost).quantize(Decimal("0.01"))
+            if amount is not None and cost is not None and cost > 0 else None
+        )
+    net = _dec(fees.get("net_after_fees"))
+    own = _dec(application.verified_contribution)
+    other = _dec(application.confirmed_cofinancing)
+    result["net_credit"] = net
+    result["funding_gap"] = None if None in (cost, net, own, other) else max(Decimal("0"), cost - net - own - other)
+    return result

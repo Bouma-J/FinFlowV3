@@ -146,7 +146,7 @@ export function ClientsPage() {
             closeForm();
             if ((client as Client & { kyc_alert?: boolean }).kyc_alert) {
               setImportNotice(
-                `Client « ${client.display_name} » créé. Alerte KYC : le compte CBS n'était pas valide — à vérifier.`,
+                `Client « ${client.display_name} » créé. Le KYC est en attente de vérification sur la fiche client.`,
               );
             } else {
               setImportNotice(null);

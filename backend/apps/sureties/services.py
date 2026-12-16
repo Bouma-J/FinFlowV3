@@ -140,6 +140,8 @@ def upload_engagement_signed_contract(
             "Générez d'abord le contrat de cautionnement avant de déposer "
             "le scan signé."
         )
+    from apps.contracts.services import assert_surety_contract_current
+    assert_surety_contract_current(gc, engagement)
     gc.signed_file = signed_file
     if notes:
         gc.notes = notes

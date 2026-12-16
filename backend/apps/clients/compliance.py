@@ -47,6 +47,8 @@ def kyc_failures(client, configuration=None, application=None, at=None):
         if not expiry or expiry < today:
             failures.append("KYC : la date d'expiration de la pièce doit être renseignée et non échue.")
     validated = getattr(client, "kyc_validated_at", None)
+    if rules.get("independent_review") and not client.kyc_reviewed_by_id:
+        failures.append("KYC : un visa indépendant par un utilisateur habilité est requis.")
     if rules["validity_days"] and (not validated or validated + timedelta(days=rules["validity_days"]) < today):
         failures.append("KYC : la durée de validité de la revue est dépassée ou sa date est absente.")
     try:
@@ -56,11 +58,21 @@ def kyc_failures(client, configuration=None, application=None, at=None):
     return failures
 
 
+def prepared_kyc_fields(client, user):
+    """Une nouvelle saisie attribue la préparation et retire le visa précédent."""
+    fields = {"kyc_prepared_by": user, "kyc_reviewed_by": None}
+    if client.kyc_reviewed_by_id and client.kyc_status == "VALIDATED":
+        fields.update(kyc_status="PENDING", kyc_validated_at=None)
+    return fields
+
+
 def kyc_evidence(client, configuration):
     """Données et références de fichiers qui justifient la revue applicable."""
     rules = configuration["kyc"]
     return plain({
         "status": client.kyc_status, "validated_at": client.kyc_validated_at,
+        **({"prepared_by": client.kyc_prepared_by_id, "reviewed_by": client.kyc_reviewed_by_id}
+           if client.kyc_reviewed_by_id else {}),
         "required_fields": {key: getattr(client, key, None) for key in rules["required_fields"]},
         "required_documents": {key: getattr(getattr(client, key, None), "name", "") for key in rules["required_documents"]},
         "identity_expiry": {key: getattr(client, key, None) for key in ("id_document_expiry_date", "manager_id_document_expiry_date")} if rules["check_expiry"] else {},

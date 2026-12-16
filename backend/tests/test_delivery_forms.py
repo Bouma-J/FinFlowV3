@@ -116,6 +116,40 @@ def test_expiry_uses_manager_identity_for_legal_entity(tenant_a, client_a):
     assert kyc_failures(client_a) == []
 
 
+def test_independent_kyc_requires_separate_reviewer_and_expires_after_edit(tenant_a, django_user_model):
+    published(tenant_a, {"kyc": {"independent_review": True}})
+    api = APIClient()
+    maker = django_user_model.objects.create(username="maker", tenant=tenant_a, data_scope="TENANT")
+    reviewer = django_user_model.objects.create(username="reviewer", tenant=tenant_a, data_scope="TENANT")
+    writer = django_user_model.objects.create(username="writer", tenant=tenant_a, data_scope="TENANT")
+    for user in (maker, reviewer, writer):
+        user.user_permissions.add(*Permission.objects.filter(content_type__app_label="clients", codename__in=["add_client", "change_client"]))
+    for user in (maker, reviewer):
+        user.user_permissions.add(Permission.objects.get(content_type__app_label="clients", codename="validate_client_kyc"))
+    api.force_authenticate(maker)
+    created = api.post("/api/v1/clients/", {"client_type": "INDIVIDUAL", "last_name": "Test"}, format="json")
+    assert created.status_code == 201, created.data
+    url = f"/api/v1/clients/{created.data['id']}/"
+    assert api.patch(url, {"kyc_status": "VALIDATED"}, format="json").status_code == 400
+    api.force_authenticate(writer)
+    assert api.patch(url, {"kyc_status": "VALIDATED"}, format="json").status_code == 403
+    api.force_authenticate(reviewer)
+    assert api.patch(url, {"independent_review": True, "national_id": "123"}, format="json").status_code == 400
+    approved = api.patch(url, {"independent_review": True}, format="json")
+    assert approved.status_code == 200, approved.data
+    assert approved.data["kyc_status"] == "VALIDATED" and approved.data["kyc_reviewer"] == "reviewer"
+    client = Client.all_tenants.get(pk=created.data["id"])
+    proof = kyc_evidence(client, client_configuration(client))
+    assert proof["prepared_by"] == str(maker.pk) and proof["reviewed_by"] == str(reviewer.pk)
+    assert not kyc_failures(client)
+    rewritten = api.patch(url, {"national_id": "123"}, format="json")
+    assert rewritten.status_code == 200, rewritten.data
+    assert rewritten.data["kyc_status"] == "PENDING" and rewritten.data["kyc_reviewer"] is None
+    assert api.patch(url, {"independent_review": True}, format="json").status_code == 400
+    client.refresh_from_db()
+    assert kyc_failures(client)
+
+
 def test_product_kyc_frozen_separately_from_client_baseline(tenant_a, client_a, product_a, client_api):
     fields = [definition("local_product", required=True)]
     published(tenant_a, {"kyc": {"required_fields": ["phone"]}, "forms": {"client_fields": fields}}, product=product_a)
@@ -133,6 +167,33 @@ def test_product_kyc_frozen_separately_from_client_baseline(tenant_a, client_a, 
     assert response.status_code == 200, response.data
     client_a.refresh_from_db()
     assert kyc_failures(client_a, application=application) == []
+
+
+def test_credit_form_invalidates_visa_only_if_spouse_details_change(tenant_a, client_a, product_a, django_user_model):
+    writer = django_user_model.objects.create(username="credit-writer", tenant=tenant_a, data_scope="TENANT")
+    reviewer = django_user_model.objects.create(username="kyc-reviewer", tenant=tenant_a)
+    writer.user_permissions.add(*Permission.objects.filter(content_type__app_label="credits"))
+    client_a.kyc_status = "VALIDATED"
+    client_a.kyc_prepared_by = writer
+    client_a.kyc_reviewed_by = reviewer
+    client_a.kyc_validated_at = timezone.localdate()
+    client_a.spouse_first_name = "Anne"
+    client_a.save()
+    app = CreditApplication.all_tenants.create(
+        tenant=tenant_a, client=client_a, product=product_a, created_by=writer, reference="KYC-SPOUSE",
+        amount_requested=100000, duration_months=12,
+    )
+    api = APIClient()
+    api.force_authenticate(writer)
+    url = f"/api/v1/credit-applications/{app.pk}/"
+    for name, status in [("Anne", "VALIDATED"), ("Marie", "PENDING")]:
+        response = api.patch(url, {"spouse_first_name": name}, format="json")
+        assert response.status_code == 200, response.data
+        client_a.refresh_from_db()
+        assert client_a.kyc_status == status
+        assert client_a.spouse_first_name == name
+    assert client_a.kyc_prepared_by_id == writer.pk
+    assert client_a.kyc_reviewed_by_id is None and client_a.kyc_validated_at is None
 
 
 def test_dossier_context_cannot_cross_clients_or_tenants(tenant_a, tenant_b, client_a, product_a, client_api):

@@ -4,6 +4,25 @@ import uuid
 from django.db import models
 
 
+class LoanPerformanceObservation(models.Model):
+    """Indicateurs déduits d'une situation réelle, à la date de son observation."""
+
+    loan = models.ForeignKey("credits.Loan", on_delete=models.CASCADE, related_name="performance_observations")
+    source_log = models.UUIDField(unique=True)
+    observed_on = models.DateField(db_index=True)
+    observed_at = models.DateTimeField()
+    days_overdue = models.PositiveIntegerField()
+    principal_balance = models.DecimalField(max_digits=18, decimal_places=2, null=True)
+    first_payment_late = models.BooleanField(null=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["loan", "observed_on", "-observed_at", "-id"], name="reporting_loan_perf_idx"),
+            models.Index(fields=["loan", "-observed_at", "-id"], condition=models.Q(first_payment_late__isnull=False),
+                         name="reporting_loan_first_due_idx"),
+        ]
+
+
 class ReportingSnapshot(models.Model):
     """
     Agrégat pré-calculé pour éviter les full-scans live multi-filiales.

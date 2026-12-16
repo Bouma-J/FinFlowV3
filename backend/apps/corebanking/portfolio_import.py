@@ -505,6 +505,8 @@ def import_cbs_portfolio(
                         num_piece_identite=snapshot.get("num_piece_identite") or None,
                         connector=connector,
                     )
+                    if status.get("overdue_status_known") is False:
+                        raise CoreBankingError("Situation des impayés non confirmée par le CBS.")
                     if status.get("settled"):
                         stats["skipped"] += 1
                         continue

@@ -93,7 +93,7 @@ def test_negative_previous_result_growth_uses_absolute_base():
 
 def test_cash_flow_sorts_months_and_carries_opening_balance():
     analysis = FinancialAnalysis(analysis_details={"opening_cash_balance": "0", "cashflow": [
-        {"month": "2026-02", "outflows": "100000"}, {"month": "2026-01", "inflows": "500000"},
+        {"month": "2026-02", "inflows": "0", "outflows": "100000"}, {"month": "2026-01", "inflows": "500000", "outflows": "0"},
     ]})
     metrics = detail_metrics(analysis)
     assert metrics["forecast_rows"][0]["month"] == "2026-01"
@@ -221,6 +221,15 @@ def test_missing_income_under_stress_is_not_removed_from_score():
     assert next(part for part in breakdown["components"] if part["key"] == "debt")["score"] == 0
 
 
+def test_missing_history_retains_no_score_until_repayment_observed():
+    analysis, metrics = calculate(salary_income=D("100000"), new_installment=D("10000"))
+    _, score = compute_score(analysis, metrics, AnalysisThreshold(), grid=DEFAULT_GRID)
+    assert next(part for part in score["components"] if part["key"] == "history")["score"] is None
+    analysis.prior_repayment_rate = D("98")
+    _, score = compute_score(analysis, metrics, AnalysisThreshold(), grid=DEFAULT_GRID)
+    assert next(part for part in score["components"] if part["key"] == "history")["score"] == 98
+
+
 def test_forecast_new_service_compares_actual_calendar_months():
     analysis, _ = calculate(salary_income=D("100000"), new_installment=D("10000"),
         analysis_details={"opening_cash_balance": "0", "cashflow": [{"month": "2026-01", "new_service": "10000"}]})
@@ -236,6 +245,84 @@ def test_explicit_zero_detail_replaces_historical_assets():
         analysis_details={"cash_detail_mode": "DETAIL", "fixed_assets_detail_mode": "DETAIL"})
     assert analysis.effective_cash_available == 0
     assert analysis.effective_fixed_assets == 0
+
+
+@pytest.mark.parametrize("basis", ["STATEMENTS", None])
+def test_identical_statements_have_identical_results_and_cash_bridge(basis):
+    income = {"sales_goods": "1000000", "purchases_goods": "400000",
+              "variation_goods": "100000", "financial_income": "20000", "net_result_read": "520000"}
+    details = {"financial_statements": [
+        {"end_date": "2024-12-31", "income": income},
+        {"end_date": "2025-12-31", "income": income, "cashflow": {"operating_bfr_change": "150"}},
+    ]}
+    if basis:
+        details["statement_basis"] = basis
+    analysis, metrics = calculate("CORPORATE", turnover=D("1000000"), cogs=D("400000"),
+                                  new_installment=D("10000"), analysis_details=details)
+    assert analysis.net_result == D("520000")
+    assert metrics["statement_result_gap"] == metrics["result_growth"] == 0
+    assert metrics["cash_before_debt"] == D("519850")
+    assert metrics["repayment_capacity"] == D("519850")
+    assert "bfr_change" not in details
+
+
+def test_campaign_capacity_stress_and_score_use_the_same_source():
+    analysis, metrics = calculate(has_side_activity=True, new_installment=D("10000"),
+        analysis_details={"campaign_open": "yes", "campaign_revenue": "1200000"})
+    _, score = compute_score(analysis, metrics, AnalysisThreshold(), grid=DEFAULT_GRID)
+    assert metrics["debt_ratio"] == D("10")
+    assert min(part["score"] for part in score["components"] if part["key"] in {"capacity", "debt"}) > 0
+    _, group = calculate("PROFESSIONAL", collective_contributions=D("20000"),
+        group_activity_turnover=D("250000"), group_activity_expenses=D("100000"), new_installment=D("50000"),
+        analysis_details={"campaign_open": "yes", "campaign_revenue": "240000", "campaign_charges": "120000"})
+    assert group["global_dscr"] == D("0.60")
+    assert group["debt_ratio_income"] == D("30000")
+    assert group["flags"]["capacity_ok"] is group["flags"]["capacity_stress_ok"] is False
+
+
+def test_individual_receivables_delay_only_affects_activity_with_credit_sales():
+    common = dict(individual_profile="MIXTE", has_side_activity=True, salary_income=D("50000"),
+                  activity_turnover=D("120000"), informal_income_weight=D("100"), new_installment=D("10000"))
+    _, ordinary = calculate(**common)
+    _, paid_cash = calculate(**common, analysis_details={"receivable_delay_days": "10"})
+    _, delayed = calculate(**common, activity_receivables=D("80000"), analysis_details={"receivable_delay_days": "10"})
+    assert paid_cash["stress_residual"] == ordinary["stress_residual"]
+    assert delayed["stress_residual"] == paid_cash["stress_residual"] - D("40000")
+    assert delayed["repayment_capacity"] == ordinary["repayment_capacity"]
+
+
+def test_forecast_cannot_omit_balloon_payment_or_treat_blank_cost_as_zero():
+    analysis, _ = calculate(new_installment=D("1200000"), analysis_details={"cashflow": [
+        {"month": "2026-02", "inflows": "150000", "new_service": "0"}
+    ]})
+    analysis._financial_schedule_origin = date(2026, 1, 1)
+    analysis._financial_schedule = [{"principal": D("1200000"), "interest": D("0"), "due_date": date(2027, 1, 1)}]
+    with patch("apps.credits.analytics.guarantee_coverage", return_value=None):
+        metrics = compute_metrics(analysis, AnalysisThreshold(), configuration={"legacy": True})
+    assert metrics["forecast_complete"] is metrics["forecast_service_reconciled"] is False
+    assert metrics["forecast_incomplete_months"] == ["2026-02"]
+    assert metrics["forecast_rows"][0]["net_flow"] is None
+    assert len(metrics["forecast_missing_months"]) == 11
+    assert metrics["forecast_missing_months"][-1] == "2027-01"
+
+
+@pytest.mark.parametrize("mechanism", ["BULLET", "IN_FINE"])
+def test_terminal_capital_requires_monthly_capacity_and_funds_at_maturity(mechanism):
+    analysis, _ = calculate(salary_income=D("140000"), new_installment=D("1200000"))
+    analysis.application.repayment_mechanism = mechanism
+    analysis._financial_schedule_origin = date(2025, 12, 1)
+    analysis._financial_schedule = [{"principal": D("1200000"), "interest": D("0"), "due_date": date(2026, 12, 1)}]
+    rows = [{"month": f"2026-{i:02d}", "inflows": "120000", "outflows": "20000",
+             "new_service": "1200000" if i == 12 else "0"} for i in range(1, 13)]
+    analysis.analysis_details = {"cashflow": rows, "opening_cash_balance": "0"}
+    with patch("apps.credits.analytics.guarantee_coverage", return_value=None):
+        metrics = compute_metrics(analysis, AnalysisThreshold(), configuration={"legacy": True})
+        assert metrics["total_cash_effort"] == D("100000")
+        assert metrics["peak_cash_payment"] == D("1200000")
+        assert metrics["forecast_calendar_funded"] is metrics["flags"]["capacity_ok"] is True
+        rows[-1]["inflows"] = "119999"
+        metrics = compute_metrics(analysis, AnalysisThreshold(), configuration={"legacy": True})
+        assert metrics["forecast_calendar_funded"] is metrics["flags"]["capacity_ok"] is False
 
 
 @pytest.mark.parametrize("details", [
@@ -318,10 +405,12 @@ def test_campaign_surplus_replaces_the_ordinary_activity_in_capacity_and_debt_ra
                           "campaign_input_stock": "5000", "campaign_harvest_stock": "8000"},
     )
     assert ordinary["repayment_capacity"] == D("380000.00")
+    assert ordinary["repayment_capacity_basis"] == "household_income"
     assert "campaign_monthly_surplus" not in ordinary
     assert retained["campaign_surplus"] == D("960000.00")
     assert retained["campaign_monthly_surplus"] == D("80000.00")
     assert retained["repayment_capacity"] == D("180000.00")
+    assert retained["repayment_capacity_basis"] == "campaign"
     assert retained["weighted_income"] == D("180000.00")
     assert retained["debt_ratio"] == (D("10000") / D("180000") * D("100")).quantize(D("0.01"))
     assert retained["debt_ratio"] != ordinary["debt_ratio"]
@@ -355,14 +444,16 @@ def test_group_campaign_replaces_activity_margin_and_keeps_contributions():
         analysis_details={"campaign_open": "yes", "campaign_revenue": "120000"},
     )
     assert ordinary["repayment_capacity"] == D("100000.00")
+    assert ordinary["repayment_capacity_basis"] == "group_capacity"
     assert retained["repayment_capacity"] == D("80000.00")
     assert retained["campaign_monthly_surplus"] == D("10000.00")
-    assert retained["debt_ratio"] == ordinary["debt_ratio"]
+    assert retained["debt_ratio"] == D("12.50")
+    assert retained["global_dscr"] == D("8")
     assert retained["collective_income"] == ordinary["collective_income"]
     assert plain.uses_campaign is False
 
 
-def test_corporate_campaign_changes_capacity_only_and_creation_uses_the_forecast_for_dscr():
+def test_corporate_campaign_and_creation_use_their_retained_cash_for_dscr():
     historic, base = calculate(
         "CORPORATE", turnover=D("1200000"), new_installment=D("10000"),
     )
@@ -372,16 +463,18 @@ def test_corporate_campaign_changes_capacity_only_and_creation_uses_the_forecast
     )
     assert base["repayment_cash_flow"] == D("1200000.00")
     assert base["repayment_capacity"] == D("1200000.00")
-    assert seasonal["repayment_cash_flow"] == base["repayment_cash_flow"]
+    assert base["repayment_capacity_basis"] == "company_cash_flow"
+    assert seasonal["repayment_cash_flow"] == D("200000.00")
     assert seasonal["repayment_capacity"] == D("200000.00")
-    assert seasonal["global_dscr"] == base["global_dscr"]
+    assert seasonal["global_dscr"] == D("20")
     assert seasonal["solvency_ratio"] == base["solvency_ratio"]
     created, forecast = calculate(
         "CORPORATE", turnover=D("0"), new_installment=D("10000"),
         projected_monthly_inflows=D("200000"), projected_monthly_outflows=D("50000"),
         analysis_details={"activity_creation": "yes"},
     )
-    assert forecast["repayment_capacity"] == D("0.00")
+    assert forecast["repayment_capacity_basis"] == "creation_forecast"
+    assert forecast["repayment_capacity"] == D("150000.00")
     assert forecast["dscr_basis"] == "forecast"
     assert forecast["forecast_monthly_surplus"] == D("150000.00")
     assert forecast["global_dscr"] == D("15.00")

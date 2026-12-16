@@ -130,6 +130,7 @@ export function ClientForm({
   const [error, setError] = useState<string | null>(null);
   const [customFields, setCustomFields] = useState<Record<string, unknown>>((initial as Client & { custom_fields?: Record<string, unknown> })?.custom_fields || {});
   const [configurationApplication, setConfigurationApplication] = useState("");
+  const [validateKyc, setValidateKyc] = useState(false);
   const dossiers = useQuery({ queryKey: ["client-form-dossiers", activeTenant || user?.tenant, initial?.id], enabled: !!initial && hasPerm(user, "credits.view_creditapplication"),
     queryFn: async () => { const result: CreditApplication[] = []; let page = 1; while (true) { const response = await api.get<Paginated<CreditApplication>>("/credit-applications/", { params: { client: initial?.id, page, page_size: 200 } }); result.push(...response.data.results.filter((item) => item.client === initial?.id)); if (!response.data.next) return result; page++; } } });
   const configuration = useQuery({ queryKey: ["client-form-configuration", activeTenant || user?.tenant, type, initial?.agency, configurationApplication],
@@ -164,6 +165,9 @@ export function ClientForm({
       const phones = extraPhones.map((p) => p.trim()).filter(Boolean);
       fd.append("additional_phones", JSON.stringify(phones));
       fd.append("custom_fields", JSON.stringify(customFields));
+      if (validateKyc && configuration.data?.kyc && !configuration.data.kyc.independent_review) {
+        fd.append("kyc_status", "VALIDATED");
+      }
       if (configurationApplication) fd.append("configuration_application", configurationApplication);
 
       if (isEdit && initial) {
@@ -258,7 +262,10 @@ export function ClientForm({
       ) : (
         <IndividualFields {...fieldProps} isMarried={isMarried} />
       )}
-      {configuration.data?.kyc && <Card title="Exigences KYC applicables"><p className="muted">Contexte de la fiche client sans produit. Les exigences d'un dossier peuvent être complétées selon son produit.</p>
+      {configuration.data?.kyc && <Card title="Exigences KYC applicables"><p className="muted">{configurationApplication ? "Exigences du dossier sélectionné." : "Exigences de la fiche client sans produit."}</p>
+        {configuration.data.kyc.independent_review
+          ? <p>Après enregistrement, un second utilisateur habilité doit viser le KYC depuis la fiche client.</p>
+          : <label className="checkbox-line"><input type="checkbox" checked={validateKyc} onChange={(event) => setValidateKyc(event.target.checked)} />Valider le KYC à l’enregistrement</label>}
         <p>Informations requises : {configuration.data.kyc.required_fields.join(", ") || "Aucune exigence additionnelle"}.</p>
         <p>Pièces requises : {configuration.data.kyc.required_documents.join(", ") || "Aucune exigence additionnelle"}.</p>
         {configuration.data.kyc.check_expiry && <p>La pièce d'identité doit avoir une date d'expiration renseignée et non échue.</p>}

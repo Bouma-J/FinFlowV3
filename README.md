@@ -26,7 +26,7 @@ La documentation produit (fonctionnelle, technique, déploiement, API, exploitat
 
 ## Architecture
 
-- **Backend** : Python 3.12 / Django 5.1 / Django REST Framework
+- **Backend** : Python 3.12 / Django 5.2 / Django REST Framework
 - **Frontend** : React 18 + TypeScript + Vite, TanStack Query, React Router (SPA)
 - **Base de données** : PostgreSQL (production) — repli SQLite en développement
 - **Authentification** : JWT (SimpleJWT) + RBAC (rôles = groupes, permissions Django) + MFA TOTP
@@ -51,6 +51,7 @@ Approche **base de données partagée + colonne discriminante** (`tenant`) avec 
 
 ### Piste d'audit
 - `apps/audit/` journalise automatiquement (signaux) toute création / modification / suppression des entités métier, avec utilisateur, IP et horodatage.
+- L'interface d'administration est en lecture seule ; la purge automatique suit `AUDIT_RETENTION_DAYS` (365 jours par défaut, 0 pour désactiver). Le journal est donc traçable et soumis à rétention, pas inaltérable.
 
 ## Modules métier (`backend/apps/`)
 
@@ -70,7 +71,7 @@ Approche **base de données partagée + colonne discriminante** (`tenant`) avec 
 | `corebanking` | Connecteurs Core Banking par filiale (idempotence, journalisation, rejeu) |
 | `collections` | Recouvrement (PAR, encaissements FIFO, promesses, contentieux) |
 | `notifications` | SMTP par filiale, alertes workflow / SLA |
-| `audit` | Piste d'audit inaltérable |
+| `audit` | Journal applicatif de traçabilité (rétention configurable) |
 | `reporting` | Tableaux de bord filiale + consolidation Groupe multi-axes |
 
 ## Démarrage rapide avec Docker

@@ -106,6 +106,7 @@ def _app(tenant, client, product, *, ref, amount="1000000", proposed=None, user=
         reference=ref,
         client=client,
         product=product,
+        purpose_type="CONSUMPTION",
         amount_requested=Decimal(amount),
         amount_proposed=Decimal(proposed) if proposed is not None else None,
         duration_months=12,

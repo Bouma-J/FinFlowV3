@@ -12,6 +12,7 @@ from apps.corebanking.models import CoreBankingConnector
 from apps.corebanking.services import (
     CoreBankingError,
     RestAdapter,
+    assert_loan_settled,
     USER_MSG_CBS_GENERIC,
     USER_MSG_CBS_NOT_CONFIGURED,
     USER_MSG_CBS_UNAVAILABLE,
@@ -51,17 +52,50 @@ def test_normalize_schedule_partial_outstanding():
     assert outstanding == Decimal("42683")
 
 
-def test_normalize_vision_loans_sums_encours():
-    settled, outstanding = _normalize_credit_schedule(
-        {
+def test_normalize_vision_loans_requires_one_matching_ref():
+    data = {
             "datas": [
                 {"numeroPret": "P1", "encours": 100, "montantPret": 100},
                 {"numeroPret": "P2", "encours": 50.5, "montantPret": 50.5},
             ]
-        }
-    )
-    assert settled is False
-    assert outstanding == Decimal("150.5")
+    }
+    assert _normalize_credit_schedule(data, loan_ref="P2") == (False, Decimal("50.5"))
+    for ref in (None, "P3"):
+        with pytest.raises(CoreBankingError, match="Solde non confirmé"):
+            _normalize_credit_schedule(data, loan_ref=ref)
+    data["datas"].append(data["datas"][1])
+    with pytest.raises(CoreBankingError, match="plusieurs correspondances"):
+        _normalize_credit_schedule(data, loan_ref="P2")
+
+
+def test_loan_lookup_and_release_use_confirmed_balance(tenant_a):
+    selected = {"numeroPret": "P1", "encours": 350000, "impaye": 0, "nbreJrsRetard": 0}
+    other = {**selected, "numeroPret": "P2", "encours": 100000}
+    situations = {
+        "P1": {"datas": [other, selected]}, "P2": {"datas": [other]},
+        "EMPTY": {"datas": []},
+        "UNKNOWN": {"datas": [{"echeance": 1, "montantTotal": 100, "statut": "À vérifier"}]},
+        "PARTIAL": {"datas": [{"statut": "Partiellement payée", "montantTotal": 8000,
+                               "resteAPayer": 1200, "date": "2026-01-01"}]},
+        "NO-DATE": {"datas": [{"statut": "En attente", "montantTotal": 8000}]},
+        "PAID": {"datas": [{"statut": "Payée", "montantTotal": 8000}]},
+    }
+    with tenant_context(tenant_a.id):
+        CoreBankingConnector.objects.create(
+            tenant=tenant_a, name="Recette solde", protocol="REST", is_active=True,
+            mapping_rules={"disbursement": {"mode": "LOCAL"}, "simulate": {"loan_situation_by_ref": situations}},
+        )
+        for ref, expected in (("P1", 350000), ("P2", 100000), ("PARTIAL", 1200)):
+            result = get_loan_status(tenant_a.id, ref)
+            assert result["outstanding"] == expected
+            with pytest.raises(CoreBankingError, match="Main levée impossible"):
+                assert_loan_settled(tenant_a.id, ref)
+        missing_date = get_loan_status(tenant_a.id, "NO-DATE")
+        assert missing_date["outstanding"] == 8000 and missing_date["overdue_amount"] is None
+        for ref in ("EMPTY", "UNKNOWN"):
+            with pytest.raises(CoreBankingError, match="Solde non confirmé"):
+                assert_loan_settled(tenant_a.id, ref)
+        assert assert_loan_settled(tenant_a.id, "PAID")["settled"]
 
 
 def test_rest_adapter_crd_situation_maps_settled(tenant_a):

@@ -33,6 +33,7 @@ def _ready_app(tenant, client, product, *, reference, amount, submitter):
         reference=reference,
         client=client,
         product=product,
+        purpose_type="CONSUMPTION",
         amount_requested=amount,
         duration_months=12,
         risk_level=1,

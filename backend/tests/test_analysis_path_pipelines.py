@@ -210,7 +210,7 @@ def test_side_activity_and_mixed_profile_share_the_same_pipeline(tenant_a, zero_
             assert live["repayment_capacity"] != live["minimal_cash_surplus"]
 
 
-def test_activity_campaign_replaces_only_the_capacity(tenant_a, zero_product):
+def test_creation_forecast_remains_the_basis_when_campaign_is_enabled(tenant_a, zero_product):
     with tenant_context(tenant_a.id):
         client = _client(tenant_a, kind=Client.ClientType.INDIVIDUAL, ref="PIPE-IND")
         analysis, ordinary, shown = _save(
@@ -236,11 +236,10 @@ def test_activity_campaign_replaces_only_the_capacity(tenant_a, zero_product):
         _screen_matches_engine(analysis, ordinary, shown)
         assert analysis.has_side_activity is True
         assert analysis.activity_turnover == D("400000.00")
-        assert ordinary["repayment_capacity"] == D("300000.00")
-        assert ordinary["debt_ratio"] == (analysis.new_installment / D("300000") * D("100")).quantize(D("0.01"))
+        assert ordinary["repayment_capacity"] == D("150000.00")
+        assert ordinary["debt_ratio"] == (analysis.new_installment / D("150000") * D("100")).quantize(D("0.01"))
         assert ordinary["reconstituted_sales"] == D("134.00")
         assert ordinary["dscr_basis"] == "forecast"
-        assert ordinary["repayment_capacity"] == D("300000.00")
         assert shown["dscr"] == float(ordinary["global_dscr"])
         assert analysis.dscr is None
 
@@ -252,10 +251,10 @@ def test_activity_campaign_replaces_only_the_capacity(tenant_a, zero_product):
         analysis.refresh_from_db()
         campaign = compute_metrics(analysis, AnalysisThreshold.for_application(analysis.application))
         assert campaign["campaign_monthly_surplus"] == D("20000.00")
-        assert campaign["repayment_capacity"] == D("20000.00")
-        assert campaign["weighted_income"] == D("20000.00")
-        assert campaign["debt_ratio"] == (analysis.new_installment / D("20000") * D("100")).quantize(D("0.01"))
-        assert campaign["debt_ratio"] != ordinary["debt_ratio"]
+        assert campaign["repayment_capacity_basis"] == "creation_forecast"
+        assert campaign["repayment_capacity"] == ordinary["repayment_capacity"]
+        assert campaign["weighted_income"] == D("150000.00")
+        assert campaign["debt_ratio"] == ordinary["debt_ratio"]
         assert campaign["minimal_cash_gap"] == D("10.00")
         assert analysis.activity_turnover == D("400000.00")
 
@@ -315,7 +314,7 @@ def test_corporate_statements_replace_only_the_corporate_ratios(tenant_a, zero_p
         assert analysis.op_rent == D("0.00")
         assert analysis.salary_income == D("200000.00")
         assert live["campaign_monthly_surplus"] == D("20000.00")
-        assert live["repayment_capacity"] == D("20000.00")
+        assert live["repayment_capacity"] == D("150000.00")
         assert live["repayment_cash_flow"] == D("150000.00")
         assert live["dscr_basis"] == "forecast"
         assert live["global_dscr"] == (D("150000") / analysis.new_installment).quantize(D("0.01"))
@@ -362,7 +361,7 @@ def test_group_activity_stays_beside_contributions_and_statements(tenant_a, zero
         assert closed["collective_income"] == D("100000.00")
         assert closed["campaign_monthly_surplus"] == D("10000.00")
         assert closed["repayment_capacity"] == D("90000.00")
-        assert closed["global_dscr"] == D("8.00")
+        assert closed["global_dscr"] == D("9.00")
         assert closed["minimal_cash_surplus"] == D("30.00")
         assert analysis.group_activity_turnover == D("80000.00")
 
@@ -377,11 +376,11 @@ def test_group_activity_stays_beside_contributions_and_statements(tenant_a, zero
         assert analysis.group_activity_turnover == D("80000.00")
         assert live["collective_income"] == D("180000.00")
         assert live["repayment_capacity"] == D("90000.00")
-        assert live["global_dscr"] == D("13.00")
+        assert live["global_dscr"] == D("9.00")
         assert live["campaign_monthly_surplus"] == D("10000.00")
         assert live["reconstituted_sales"] == D("134.00")
         assert live["minimal_cash_surplus"] == D("30.00")
-        assert live["debt_ratio"] == (analysis.new_installment / D("180000") * D("100")).quantize(D("0.01"))
+        assert live["debt_ratio"] == (analysis.new_installment / D("90000") * D("100")).quantize(D("0.01"))
 
         stated = FinancialAnalysisSerializer(analysis, data={
             "analysis_details": {**analysis.analysis_details, "statement_basis": "STATEMENTS", "campaign_open": "no"},

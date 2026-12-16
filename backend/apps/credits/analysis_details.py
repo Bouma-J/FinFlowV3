@@ -4,13 +4,22 @@ Les tableaux complètent les agrégats ; les écarts sont signalés et restent
 explicitement à rapprocher par l'analyste, sans écrasement de sa saisie.
 """
 import re
-from datetime import date
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 
 from rest_framework.exceptions import ValidationError
 
 
 DETAIL_SCHEMAS = {
+    "project_phases": {
+        "milestone": "text", "as_of": "date", "cost_to_complete": "amount",
+        "available_cash": "amount", "committed_undrawn": "amount",
+        "presales_collected": "amount", "evidence": "text",
+    },
+    "repayment_evidence": {
+        "assumption": "text", "amount": "amount", "source": "text",
+        "observed_on": "date", "expected_on": "date",
+    },
     "products": {
         "name": "text", "unit": "text", "nature": "text", "quantity": "amount",
         "quantity_produced": "amount", "quantity_scrapped": "amount",
@@ -29,6 +38,7 @@ DETAIL_SCHEMAS = {
         "comment": "text",
     },
     "external_credits": {
+        "status": "text",
         "institution": "text", "grant_date": "date", "final_due_date": "date",
         "initial_amount": "amount", "monthly_payment": "amount",
         "outstanding": "amount", "max_days_late": "amount",
@@ -130,6 +140,20 @@ DETAIL_CHOICES = {
 }
 
 
+def _identifies_external_loan(row):
+    return isinstance(row, dict) and (
+        any(str(row.get(key) or "").strip() for key in ("institution", "grant_date", "final_due_date"))
+        or any((_statement_amount(row.get(key)) or 0) > 0 for key in ("initial_amount", "monthly_payment", "outstanding"))
+    )
+
+
+def external_loan_count(details, fallback):
+    rows = (details or {}).get("external_credits")
+    if not isinstance(rows, list):
+        return fallback
+    return sum(1 for row in rows if _identifies_external_loan(row) and row.get("status") != "CLOSED")
+
+
 def informal_service_without_goods(application, details):
     """Prestation informelle dont les achats et le stock ne sont pas ouverts.
 
@@ -148,13 +172,14 @@ def informal_service_without_goods(application, details):
     )
 
 DETAIL_DATES = {
+    "campaign_collection_date",
     "last_purchase_date", "cash_control_date", "minimal_cash_start", "minimal_cash_end",
     "purchase_period_start", "purchase_period_end",
     "analysis_period_start", "analysis_period_end",
 }
 
 # Délais moyens observés du cycle. Distincts du choc de stress receivable_delay_days.
-OBSERVED_DELAYS = {"observed_client_payment_days", "observed_supplier_payment_days"}
+OBSERVED_DELAYS = {"observed_client_payment_days", "observed_supplier_payment_days", "campaign_delay_days"}
 
 SALES_OBSERVATION_KINDS = {"", "Observé", "Hypothèse"}
 SALES_APPRECIATIONS = {"", "FAIBLE", "MOYENNE", "BONNE"}
@@ -162,6 +187,12 @@ REFERENCE_KINDS = {"", "Familiale", "Professionnelle"}
 
 # Compléments facultatifs : l'absence reste distincte d'un zéro renseigné.
 DETAIL_AMOUNTS = {
+    "service_billable_days": "amount", "service_jobs_per_day": "amount", "service_unit_price": "amount",
+    "service_main_customer_sales": "amount",
+    "mixed_household_deposits": "amount", "mixed_internal_transfers": "amount",
+    "campaign_quantity": "amount", "campaign_unit_price": "amount",
+    "campaign_yield_loss_pct": "percent", "campaign_price_loss_pct": "percent",
+    "largest_contribution": "amount", "group_arrears_amount": "amount",
     "opening_cash_balance": "signed", "declared_equity": "signed",
     "bfr_change": "signed", "maintenance_investment": "amount",
     "income_tax_expense": "amount", "provision_expense": "amount",
@@ -311,6 +342,8 @@ def validate_details(value):
                 valid = number.is_finite() and abs(number) < Decimal("1e16")
                 valid = valid and (DETAIL_AMOUNTS[key] == "signed" or number >= 0)
                 valid = valid and (DETAIL_AMOUNTS[key] != "percent" or number <= 100)
+                if key == "service_billable_days":
+                    valid = valid and number <= 31
             except (InvalidOperation, TypeError, ValueError):
                 valid = False
             if not valid:
@@ -335,8 +368,10 @@ def validate_details(value):
                 raise ValidationError({key: "L'intitulé de la période est limité à 150 caractères."})
             continue
         rows = text
-        if not isinstance(rows, list) or len(rows) > 120:
-            raise ValidationError({key: "Tableau attendu, limité à 120 lignes."})
+        # Un financement immobilier peut dépasser les dix ans des tableaux de détail.
+        limit = 1200 if key == "cashflow" else 120
+        if not isinstance(rows, list) or len(rows) > limit:
+            raise ValidationError({key: f"Tableau attendu, limité à {limit} lignes."})
         months = set()
         seen_methods = set()
         for index, row in enumerate(rows):
@@ -419,6 +454,10 @@ def validate_details(value):
                 if start and end and end < start:
                     raise ValidationError({key: f"Ligne {index + 1} : la fin est antérieure au début."})
             if key == "external_credits":
+                if row.get("status") not in (None, "", "ACTIVE", "CLOSED"):
+                    raise ValidationError({key: f"Ligne {index + 1} : situation d’engagement inconnue."})
+                if row.get("status") and not _identifies_external_loan(row):
+                    raise ValidationError({key: f"Ligne {index + 1} : précisez le prêteur, une date ou un montant de crédit."})
                 checked = str(row.get("bureau_checked") or "")
                 incidents = str(row.get("incidents") or "")
                 if checked not in {"", "yes", "no"} or incidents not in {"", "yes", "no"}:
@@ -790,6 +829,28 @@ def detail_metrics(analysis):
         return Decimal(str(row.get(key) or 0))
 
     metrics = {}
+    phases = []
+    for row in details.get("project_phases") or []:
+        values = [_statement_amount(row.get(key)) for key in ("cost_to_complete", "available_cash", "committed_undrawn")]
+        cost, cash, undrawn = values
+        phases.append({"milestone": row.get("milestone"), "as_of": row.get("as_of"),
+                       "funding_gap": None if None in values else max(Decimal("0"), cost - cash - undrawn)})
+    if phases:
+        metrics["project_phase_funding"] = phases
+    if analysis.is_groupement:
+        largest = _statement_amount(details.get("largest_contribution"))
+        contributions = analysis.collective_contributions
+        if largest is not None and contributions and 0 <= largest <= contributions:
+            metrics["largest_contributor_share"] = largest * 100 / contributions
+            metrics["largest_contribution_monthly"] = largest * analysis.reference_periods_per_year / 12
+    exercises = ordered_statement_exercises(details) if analysis.is_corporate else []
+    if exercises:
+        income = exercises[0]["income"] if isinstance(exercises[0].get("income"), dict) else {}
+        calculated = _signed_sum(income, _NET_TERMS)
+        read = _statement_amount(income.get("net_result_read"))
+        metrics["statement_result_read"] = read
+        metrics["statement_result_calculated"] = calculated
+        metrics["statement_result_gap"] = calculated - read if read is not None and calculated is not None else None
     if details.get("products"):
         figures = [product_line_figures(row) for row in details["products"]]
         sales_complete = all(item["sales"] is not None for item in figures)
@@ -816,7 +877,7 @@ def detail_metrics(analysis):
     if isinstance(external_credits, list):
         service = Decimal("0")
         for row in external_credits:
-            if not isinstance(row, dict) or row.get("monthly_payment") in (None, ""):
+            if not isinstance(row, dict) or row.get("status") == "CLOSED" or row.get("monthly_payment") in (None, ""):
                 continue
             service += Decimal(str(row["monthly_payment"]))
         metrics["debt_service_reconciled"] = abs(service - Decimal(str(analysis.existing_debt_monthly or 0))) <= Decimal("0.01")
@@ -843,31 +904,44 @@ def detail_metrics(analysis):
         if complete:
             ordinals = [int(month[:4]) * 12 + int(month[5:7]) for month in months]
             complete = all(right - left == 1 for left, right in zip(ordinals, ordinals[1:]))
+        required_flows = ["inflows", "outflows"]
+        if Decimal(str(analysis.existing_debt_monthly or 0)) > 0:
+            required_flows.append("existing_service")
+        incomplete_months = [
+            row.get("month") for row in rows
+            if any(row.get(key) in (None, "") for key in required_flows)
+        ]
         balance = detail_amount(analysis, "opening_cash_balance", None) if complete else None
         opening = balance
         forecast, flows, closings = [], [], []
         for row in rows:
-            flow = (number(row, "inflows") - number(row, "outflows") - number(row, "investment")
-                    - number(row, "existing_service") - number(row, "new_service"))
             start = balance
-            balance = balance + flow if balance is not None else None
+            flow = None
+            if row.get("month") not in incomplete_months:
+                flow = (number(row, "inflows") - number(row, "outflows") - number(row, "investment")
+                        - number(row, "existing_service") - number(row, "new_service"))
+                flows.append(flow)
+            balance = balance + flow if balance is not None and flow is not None else None
             forecast.append({"month": row.get("month"), "opening": start, "net_flow": flow, "closing": balance,
                              "existing_service": number(row, "existing_service"), "new_service": number(row, "new_service")})
-            flows.append(flow)
             if balance is not None:
                 closings.append(balance)
         metrics.update({
-            "forecast_rows": forecast, "forecast_complete": bool(complete),
-            "forecast_opening_balance": opening, "forecast_lowest_flow": min(flows),
-            "forecast_lowest_balance": min(closings) if closings else None,
+            "forecast_rows": forecast, "forecast_complete": bool(complete and not incomplete_months),
+            "forecast_incomplete_months": incomplete_months,
+            "forecast_opening_balance": opening, "forecast_lowest_flow": min(flows) if flows and not incomplete_months else None,
+            "forecast_lowest_balance": min(closings) if closings and not incomplete_months else None,
             "forecast_closing_balance": balance,
             "forecast_negative_flow_months": sum(flow < 0 for flow in flows),
-            "forecast_cash_deficit_months": sum(item < 0 for item in closings) if closings else None,
+            "forecast_cash_deficit_months": sum(item < 0 for item in closings) if closings and not incomplete_months else None,
             # Compatibilité du contrôle de soumission : préférer la trésorerie
             # cumulée lorsqu'elle est connue, sinon conserver l'alerte sur flux.
             "forecast_deficit_months": sum(item < 0 for item in closings) if closings else sum(flow < 0 for flow in flows),
         })
     metrics.update(_tpe_metrics(analysis, details, metrics))
+    with localcontext() as context:
+        context.prec = 64
+        metrics.update(activity_cross_checks(analysis, details))
     reading = minimal_cash_reading(details)
     if reading:
         metrics.update(reading)
@@ -885,6 +959,66 @@ def _optional(details, key):
     if value in (None, ""):
         return None
     return Decimal(str(value))
+
+
+def activity_cross_checks(analysis, details):
+    """Rapprochements complémentaires, indépendants des agrégats de revenu retenu."""
+    result = {}
+    if getattr(analysis, "is_individual", False):
+        app = getattr(analysis, "application", None)
+        if (getattr(app, "activity_nature", "") == "SERVICE" and getattr(app, "tax_regime", "") == "INFORMAL"
+                and getattr(analysis, "has_activity_path", False)):
+            days, jobs, price = (_optional(details, key) for key in (
+                "service_billable_days", "service_jobs_per_day", "service_unit_price"))
+            if None not in (days, jobs, price):
+                sales = _money(days * jobs * price)
+                result["service_estimated_monthly_sales"] = sales
+                collections = collection_monthly_total(details)
+                if collections is not None:
+                    result["service_collections_gap"] = _money(collections - sales)
+            customer_sales = _optional(details, "service_main_customer_sales")
+            turnover = _monthly(analysis, analysis.activity_turnover)
+            if customer_sales is not None and turnover is not None and turnover > 0:
+                result["service_customer_share_pct"] = _money(customer_sales * 100 / turnover)
+        if getattr(analysis, "individual_profile", "") == "MIXTE" or (
+            getattr(analysis, "individual_profile", "") == "SALARIE" and analysis.has_side_activity
+        ):
+            deposits = _optional(details, "mixed_household_deposits")
+            transfers = _optional(details, "mixed_internal_transfers")
+            if deposits is not None and transfers is not None:
+                result["mixed_transfers_reconciled"] = transfers <= deposits
+                if transfers <= deposits:
+                    result["mixed_external_deposits"] = _money(deposits - transfers)
+
+    if not getattr(analysis, "uses_campaign", False):
+        return result
+    quantity = _optional(details, "campaign_quantity")
+    price = _optional(details, "campaign_unit_price")
+    revenue = _optional(details, "campaign_revenue")
+    if quantity is not None and price is not None:
+        result["campaign_sales_estimate"] = _money(quantity * price)
+        if revenue is not None:
+            result["campaign_sales_gap"] = _money(revenue - result["campaign_sales_estimate"])
+    yield_loss = _optional(details, "campaign_yield_loss_pct")
+    price_loss = _optional(details, "campaign_price_loss_pct")
+    if revenue is not None and (yield_loss is not None or price_loss is not None):
+        scenario = revenue * (1 - (yield_loss or 0) / Decimal(100)) * (1 - (price_loss or 0) / Decimal(100))
+        result["campaign_scenario_revenue"] = _money(scenario)
+        charges = _optional(details, "campaign_charges")
+        if charges is not None:
+            result["campaign_scenario_surplus"] = _money(scenario - charges)
+    delay = _optional(details, "campaign_delay_days")
+    if details.get("campaign_collection_date") and delay is not None:
+        expected = date.fromisoformat(details["campaign_collection_date"])
+        if delay <= (date.max - expected).days:
+            delayed = expected + timedelta(days=int(delay))
+            result["campaign_delayed_receipt"] = delayed.isoformat()
+            schedule = getattr(analysis, "_financial_schedule", None)
+            if schedule:
+                result["campaign_service_before_delayed_receipt"] = sum((
+                    row["total"] for row in schedule if expected <= row["due_date"] < delayed
+                ), Decimal("0"))
+    return result
 
 
 def rhythm_monthly_total(details, rhythm_key, amount_key):
@@ -984,7 +1118,7 @@ def apply_derived_amounts(attrs):
     if not isinstance(details, dict):
         return
     drop_parallel_sales_method(details)
-    if details.get("statement_basis") != "STATEMENTS":
+    if details.get("statement_basis") != "STATEMENTS" and not ordered_statement_exercises(details):
         previous = previous_period_from_history(details)
         if previous is not None:
             turnover, result = previous
@@ -1683,6 +1817,23 @@ def _put_detail(details, name, amount):
     details[name] = format(amount, "f")
 
 
+def ordered_statement_exercises(details):
+    if not isinstance(details, dict) or details.get("statement_basis") not in (None, "", "STATEMENTS"):
+        return []
+    rows = details.get("financial_statements")
+    if not isinstance(rows, list):
+        return []
+    return sorted((row for row in rows if isinstance(row, dict) and row.get("end_date")),
+                  key=lambda row: row["end_date"], reverse=True)
+
+
+def statement_result(income):
+    if not isinstance(income, dict):
+        return None
+    read = _statement_amount(income.get("net_result_read"))
+    return read if read is not None else _signed_sum(income, _NET_TERMS)
+
+
 def apply_reference_statement(attrs, client_type=None):
     """L'exercice à la date de fin la plus récente alimente les ratios.
 
@@ -1696,33 +1847,34 @@ def apply_reference_statement(attrs, client_type=None):
     if client_type not in (None, "CORPORATE"):
         return
     details = attrs.get("analysis_details")
-    if not isinstance(details, dict) or details.get("statement_basis") != "STATEMENTS":
-        return
-    rows = details.get("financial_statements")
-    if not isinstance(rows, list) or not rows:
-        return
-    dated = [(index, row) for index, row in enumerate(rows) if isinstance(row, dict) and row.get("end_date")]
+    dated = ordered_statement_exercises(details)
     if not dated:
         return
-    dated.sort(key=lambda item: (item[1]["end_date"], -item[0]), reverse=True)
-    income = dated[0][1].get("income") if isinstance(dated[0][1].get("income"), dict) else {}
-    balance = dated[0][1].get("balance") if isinstance(dated[0][1].get("balance"), dict) else {}
-    notes = dated[0][1].get("notes") if isinstance(dated[0][1].get("notes"), dict) else {}
+    current = dated[0]
+    income = current["income"] if isinstance(current.get("income"), dict) else {}
+    balance = current["balance"] if isinstance(current.get("balance"), dict) else {}
+    notes = current["notes"] if isinstance(current.get("notes"), dict) else {}
+    cashflow = current["cashflow"] if isinstance(current.get("cashflow"), dict) else {}
+    bfr_change = _statement_amount(cashflow.get("operating_bfr_change"))
+    if bfr_change is not None:
+        details["bfr_change"] = format(bfr_change, "f")
     turnover = _present_sum(income, ("sales_goods", "sales_manufactured", "sales_services", "accessory_products"))
     _put_amount(attrs, "turnover", turnover)
-    purchases = _present_sum(income, ("purchases_goods", "purchases_materials", "other_purchases"))
+    purchases = _present_sum(income, ("purchases_goods", "variation_goods", "purchases_materials",
+                                      "variation_materials", "other_purchases", "variation_supplies"))
     if any(_statement_amount(income.get(key)) is not None for key in _CHARGE_KEYS):
-        _put_amount(attrs, "cogs", purchases or Decimal("0"))
+        _put_amount(attrs, "cogs", purchases or Decimal("0"), allow_negative=True)
         _put_amount(attrs, "op_salaries", _statement_amount(income.get("personnel")) or Decimal("0"))
         _put_amount(attrs, "op_transport", _statement_amount(income.get("transport")) or Decimal("0"))
         _put_amount(attrs, "op_taxes", _statement_amount(income.get("taxes")) or Decimal("0"))
         _put_amount(attrs, "op_other", _present_sum(income, ("external_services", "other_operating_charges")) or Decimal("0"))
         _put_amount(attrs, "depreciation", _statement_amount(income.get("operating_depreciation")) or Decimal("0"))
-        _put_amount(attrs, "financial_charges", _present_sum(income, ("financial_expenses", "financial_depreciation")) or Decimal("0"))
+        _put_amount(attrs, "financial_charges", _statement_amount(income.get("financial_expenses")) or Decimal("0"))
+        _put_detail(details, "provision_expense", _statement_amount(income.get("financial_depreciation")) or Decimal("0"))
         for name in ("op_rent", "op_utilities", "op_telecom", "op_maintenance"):
             attrs[name] = Decimal("0")
     else:
-        _put_amount(attrs, "cogs", purchases)
+        _put_amount(attrs, "cogs", purchases, allow_negative=True)
     other_income = _present_sum(income, (
         "stored_production", "capitalized_production", "operating_subsidies",
         "other_operating_products", "operating_charge_transfers",
@@ -1771,7 +1923,6 @@ def apply_reference_statement(attrs, client_type=None):
         if equity is not None:
             details["declared_equity"] = format(equity, "f")
     if len(dated) > 1:
-        previous = dated[1][1].get("income") if isinstance(dated[1][1].get("income"), dict) else {}
+        previous = dated[1].get("income") or {}
         _put_amount(attrs, "turnover_prev", _present_sum(previous, ("sales_goods", "sales_manufactured", "sales_services", "accessory_products")))
-        read_result = _statement_amount(previous.get("net_result_read"))
-        _put_amount(attrs, "net_result_prev", read_result if read_result is not None else _signed_sum(previous, _NET_TERMS), allow_negative=True)
+        _put_amount(attrs, "net_result_prev", statement_result(previous), allow_negative=True)

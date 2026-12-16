@@ -36,6 +36,14 @@ def eligibility_values(application, reference, score, as_of):
         "salary_domiciliation": application.salary_domiciliation,
         "has_credit_insurance": application.has_credit_insurance,
         "periodicity": application.periodicity or None,
+        "purpose_type": application.purpose_type or None,
+        "campaign_analysis": reference.uses_campaign if reference else None,
+        "creation_analysis": reference.uses_creation if reference else None,
+        "has_pension": bool(reference.pension_income and reference.pension_income > 0) if reference else None,
+        "fixed_term_covers_maturity": (
+            application.contract_end_date >= maturity
+            if application.contract_type == "CDD" and application.contract_end_date and maturity else None
+        ),
         "repayment_mechanism": application.repayment_mechanism or None,
         "currency": application.currency or None,
         "internal_score": score,
@@ -46,6 +54,11 @@ def eligibility_values(application, reference, score, as_of):
     for field in fields:
         value = getattr(reference, field, None) if reference else None
         values[field] = None if value == "" else value
+    if reference:
+        from .analysis_details import external_loan_count
+        values["active_loans_count"] = external_loan_count(reference.analysis_details, reference.active_loans_count)
+        if (reference.analysis_details or {}).get("external_credits") == [] and not reference.credit_bureau_checked and values["active_loans_count"] == 0:
+            values["active_loans_count"] = None
     if reference and client.client_type == "INDIVIDUAL" and reference.activity_business_age_months is not None:
         values["activity_age_months"] = reference.activity_business_age_months
     if reference and client.client_type == "PROFESSIONAL" and reference.group_age_months is not None:

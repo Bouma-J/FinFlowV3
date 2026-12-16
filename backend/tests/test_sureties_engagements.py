@@ -49,6 +49,26 @@ def test_available_ceiling_excludes_released(tenant_a, client_a, product_a):
         assert eng.status == SuretyEngagement.Status.RELEASED
 
 
+def test_transfer_checks_the_new_suretys_full_exposure(tenant_a, client_a, product_a):
+    from apps.accounts.models import User
+    from rest_framework.test import APIClient
+
+    with tenant_context(tenant_a.pk):
+        app = _app(tenant_a, client_a, product_a)
+        original = Surety.objects.create(tenant=tenant_a, name="Alpha", commitment_ceiling=1000)
+        new = Surety.objects.create(tenant=tenant_a, name="Beta", commitment_ceiling=1000)
+        engagement = SuretyEngagement.objects.create(tenant=tenant_a, application=app, surety=original, amount=500)
+        SuretyEngagement.objects.create(tenant=tenant_a, application=app, surety=new, amount=700)
+        user = User.objects.create_user(username="agent-caution", is_superuser=True, is_group_level=True)
+        api = APIClient()
+        api.force_authenticate(user)
+        api.credentials(HTTP_X_TENANT_ID=str(tenant_a.pk))
+        url = f"/api/v1/surety-engagements/{engagement.pk}/"
+        assert api.patch(url, {"surety": str(new.pk)}, format="json").status_code == 400
+        assert api.patch(url, {"surety": str(new.pk), "amount": "300"}, format="json").status_code == 200
+        assert new.available_ceiling == 0
+
+
 def test_call_keeps_committed_exposure(tenant_a, client_a, product_a):
     with tenant_context(tenant_a.id):
         surety = Surety.objects.create(

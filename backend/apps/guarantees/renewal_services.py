@@ -35,6 +35,8 @@ _COPY_FIELDS = [
     "insurance_end_date",
     "mortgage_rank",
     "prior_lien_amount",
+    "lien_valuation_basis",
+    "realization_costs",
     "owner_last_name",
     "owner_first_name",
     "owner_marital_status",

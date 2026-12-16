@@ -850,6 +850,7 @@ export interface Client {
   cbs_situation?: Record<string, unknown>;
   kyc_status: "PENDING" | "VALIDATED" | "REJECTED" | "EXPIRED";
   kyc_validated_at: string | null;
+  kyc_reviewer?: string | null;
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -1077,6 +1078,7 @@ export interface CreditApplication {
   client_type: string;
   client_marital_status?: string;
   product: string;
+  product_code?: string;
   product_label: string;
   agency: string | null;
   agency_display?: string;
@@ -1124,6 +1126,11 @@ export interface CreditApplication {
   project_total_cost: string | null;
   personal_contribution: string | null;
   financed_quota: string | null;
+  verified_contribution?: string | null;
+  confirmed_cofinancing?: string | null;
+  funding_evidence?: string;
+  funding_verified_on?: string | null;
+  financing_summary?: { requested_share: string | null; proposed_share: string | null; approved_share: string | null; funding_gap: string | null; net_credit: string | null };
   // Activité (contexte opérationnel)
   activity_start_date: string | null;
   exact_address: string;
@@ -1279,13 +1286,14 @@ export type AnalysisThresholds = Record<string, number>;
 export type AnalysisDetails = Record<string, string | Record<string, string>[] | undefined>;
 
 export interface FinancialAnalysis {
+  protected_analysis_sections?: string[];
   calculation_context?: {
     calculated_at: string; amount: number | null; amount_label: string; currency: string;
     periodicity: string; duration_months: number; mechanism: string; frozen: boolean;
     legacy?: boolean; captured_at?: string | null; application_status?: string;
     sources: { name: string; version: number }[]; rates: Record<string, string>;
     project_total_cost?: number | null; personal_contribution?: number | null;
-    financed_quota?: number | null; activity_start_date?: string | null;
+    financed_quota?: number | null; activity_start_date?: string | null; employment_expiry_before_maturity?: boolean;
     purpose_type?: string;
   };
   recorded_indicators?: { updated_at: string } & Record<string, unknown>;
@@ -1857,6 +1865,13 @@ export interface MyDossierRow {
 }
 
 export interface ApprovalCondition {
+  cycle_status?: string;
+  is_current_cycle?: boolean;
+  stage?: string;
+  responsible_display?: string;
+  due_date?: string | null;
+  expected_evidence?: string;
+  evidence_document_display?: string;
   id: string;
   application: string;
   task: string;
@@ -1880,6 +1895,11 @@ export interface ApprovalCondition {
 }
 
 export const WORKFLOW_LABELS = {
+  condition_stage: {
+    APPROVAL: "Avant accord",
+    DISBURSEMENT: "Avant mise en place",
+    MONITORING: "Suivi après mise en place",
+  } as Record<string, string>,
   opinion: {
     FAVORABLE: "Favorable",
     FAVORABLE_SOUS_RESERVE: "Favorable sous réserve",
@@ -1975,6 +1995,8 @@ export interface Guarantee {
   insurance_end_date?: string | null;
   mortgage_rank?: string;
   prior_lien_amount?: string | null;
+  lien_valuation_basis?: "" | "GROSS" | "NET";
+  realization_costs?: string | null;
   // Propriétaire
   owner_last_name: string;
   owner_first_name: string;
@@ -2196,7 +2218,28 @@ export interface DashboardData {
     };
   };
   portfolio: {
+    cohorts?: {
+      as_of: string;
+      totals?: {
+        currency: string; loans: number; active: number; par_observed: number;
+        principal: string | number; principal_at_risk: string | number;
+        par30_observed_pct: string | number | null;
+        first_due: number; first_observed: number; first_late: number; first_due_unknown: number;
+        first_late_observed_pct: string | number | null;
+      }[];
+      rows: {
+        period: string; product: string; product_id: string; profile: string; currency: string;
+        loans: number; active: number; par_observed: number;
+        principal: string | number; principal_at_risk: string | number;
+        par30_observed_pct: string | number | null;
+        first_due: number; first_observed: number; first_late: number;
+        first_due_unknown: number; first_late_observed_pct: string | number | null;
+      }[];
+    };
     active_loans: number;
+    balances_by_currency?: {
+      currency: string; outstanding: string | number; disbursed: string | number; active: number; loans: number;
+    }[];
     total_loans: number;
     disbursed_total: string | number | null;
     outstanding: string | number | null;

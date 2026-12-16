@@ -6,6 +6,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.contenttypes.fields import GenericRelation
+from django.core.validators import MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
 
@@ -331,6 +332,16 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
         "apport personnel", max_digits=18, decimal_places=2,
         null=True, blank=True,
     )
+    verified_contribution = models.DecimalField(
+        "apport propre vérifié", max_digits=18, decimal_places=2,
+        validators=[MinValueValidator(0)], null=True, blank=True,
+    )
+    confirmed_cofinancing = models.DecimalField(
+        "autres financements confirmés", max_digits=18, decimal_places=2,
+        validators=[MinValueValidator(0)], null=True, blank=True,
+    )
+    funding_evidence = models.CharField("origine et référence des fonds vérifiés", max_length=500, blank=True)
+    funding_verified_on = models.DateField("date de vérification des fonds", null=True, blank=True)
     financed_quota = models.DecimalField(
         "quotité financée (%)", max_digits=6, decimal_places=2,
         null=True, blank=True,
@@ -648,6 +659,13 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
             self.financed_quota = min(quota, Decimal("9999.99"))
         else:
             self.financed_quota = None
+        if kwargs.get("update_fields") is not None:
+            updates = set(kwargs["update_fields"])
+            if updates.intersection({"amount_requested", "amount_proposed", "amount_approved", "status", "project_total_cost"}):
+                updates.add("financed_quota")
+            if updates.intersection({"first_due_date", "periodicity", "duration_months"}):
+                updates.add("last_due_date")
+            kwargs["update_fields"] = updates
         if self.tax_regime == "INFORMAL":
             self.activity_ifu = ""
             self.activity_rccm = ""
@@ -1928,7 +1946,13 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
 
     @property
     def net_result(self):
-        from .analysis_details import detail_amount
+        from .analysis_details import detail_amount, ordered_statement_exercises, statement_result
+        if self.is_corporate:
+            exercises = ordered_statement_exercises(self.analysis_details)
+            if exercises:
+                result = statement_result(exercises[0].get("income") or {})
+                if result is not None:
+                    return result
         return (self.ebe - _dec(self.depreciation) - _dec(self.financial_charges)
                 - detail_amount(self, "income_tax_expense") - detail_amount(self, "provision_expense")
                 + detail_amount(self, "provision_reversal") + detail_amount(self, "exceptional_income")
@@ -2010,6 +2034,14 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
     def monthly_new_installment(self):
         """Échéance convertie en effort mensuel pour comparer les capacités."""
         app = self.application
+        if app.repayment_mechanism in {RepaymentMechanism.IN_FINE, RepaymentMechanism.BULLET} and app.duration_months:
+            schedule = getattr(self, "_financial_schedule", None)
+            if schedule is None and self.new_installment is not None:
+                schedule = self._compute_loan_schedule()
+                self._financial_schedule = schedule
+            if schedule:
+                total = sum((row["principal"] + row["interest"] for row in schedule), Decimal("0"))
+                return total / app.duration_months
         periods_per_year = {
             Periodicity.DAILY: Decimal("360"),
             Periodicity.WEEKLY: Decimal("52"),
@@ -2071,7 +2103,7 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
             return None
         from apps.configuration.services import application_configuration
         from .pricing import quote_pricing
-        from datetime import datetime
+        from datetime import date, datetime
 
         config = configuration if configuration is not None else application_configuration(app, individual_profile=self.individual_profile)
         self._effective_simulation_conventions = conventions_for_application(app, config)
@@ -2080,7 +2112,8 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
         rate = quote["rates"]["interest_rate"]
         captured = config.get("captured_at") or (app.configuration_snapshot or {}).get("captured_at")
         origin = (datetime.fromisoformat(captured).date() if config.get("schema_version", 1) >= 3 and captured
-                  else self.analysis_date or (self.created_at.date() if self.created_at else None))
+                  else self.analysis_date or (self.created_at.date() if self.created_at else date.today()))
+        self._financial_schedule_origin = origin
         try:
             schedule = compute_amortization_schedule(
                 amount,
@@ -2159,6 +2192,21 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
             self.activity_business_age_months = max(months, 0)
         return True
 
+    def apply_statement_inputs(self):
+        """Reprend les rubriques des états également pour les analyses antérieures."""
+        from .analysis_details import apply_reference_statement
+
+        if not self.is_corporate or not (self.analysis_details or {}).get("financial_statements"):
+            return set()
+        attrs = {"analysis_details": dict(self.analysis_details)}
+        apply_reference_statement(attrs, client_type=self.client_type)
+        changed = set()
+        for name, value in attrs.items():
+            if getattr(self, name) != value:
+                setattr(self, name, value)
+                changed.add(name)
+        return changed
+
     @staticmethod
     def reference_for(application):
         """Analyse utilisée pour la soumission et le comité. Un brouillon n'en fait pas partie."""
@@ -2222,6 +2270,7 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
 
         # Une seule source pour la consultation et les indicateurs persistés.
         from .analytics import compute_metrics, compute_score
+        statement_fields = self.apply_statement_inputs()
         self.new_installment = self._compute_new_installment()
         th = AnalysisThreshold.for_application(self.application, individual_profile=self.individual_profile)
         metrics = compute_metrics(self, th)
@@ -2253,7 +2302,7 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
                 }
             if self.is_draft:
                 extra.add("is_reference")
-            kwargs["update_fields"] = set(kwargs["update_fields"]) | extra
+            kwargs["update_fields"] = set(kwargs["update_fields"]) | extra | statement_fields
         super().save(*args, **kwargs)
 
         if self.is_draft or not self.application_id:

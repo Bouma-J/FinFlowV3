@@ -5,7 +5,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { api } from "@/api/client";
 import type { CreditApplication, FinancialAnalysis } from "@/api/types";
 import { FinancialAnalysisForm } from "@/components/FinancialAnalysisForm";
-import { FinancialAnalysisReadout } from "@/components/FinancialAnalysisReadout";
+import { AnalysisDetail } from "./CreditApplicationDetailPage";
 import { ErrorState, PageHeader, Spinner } from "@/components/ui";
 
 const ANALYSIS_LOCKED = ["DISBURSED", "CLOSED", "CANCELLED", "REJECTED"];
@@ -73,7 +73,7 @@ export function FinancialAnalysisPage() {
     );
   }
 
-  if (analysisId && (errorAnalysis || !existing)) {
+  if (analysisId && (errorAnalysis || !existing || existing.application !== app.id)) {
     return (
       <div className="page-shell">
         <PageHeader
@@ -116,8 +116,8 @@ export function FinancialAnalysisPage() {
           }
         />
         <p className="muted small">Lecture seule. La modification et la suppression restent réservées à l&apos;auteur tant que le dossier n&apos;est pas soumis, ou après un retour.</p>
-        <FinancialAnalysisReadout analysis={existing} currency={app.currency} part="topics" />
-        <FinancialAnalysisReadout analysis={existing} currency={app.currency} part="indicators" />
+        <AnalysisDetail analysis={existing} currency={app.currency} appId={app.id} standalone
+          paymentCycle={app.client_type === "INDIVIDUAL" ? { client: app.avg_client_payment_days, supplier: app.avg_supplier_payment_days } : undefined} />
       </div>
     );
   }

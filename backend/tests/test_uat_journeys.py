@@ -118,13 +118,26 @@ def test_uat_credit_pipeline_to_local_loan(tenant_a, product_a):
     first_installment = Decimal(str(analysis.json()["new_installment"]))
     assert first_installment > 0
 
+    dossier_url = f"/api/v1/credit-applications/{app_id}/"
+    readiness = api.get(dossier_url + "readiness/", **headers)
+    assert readiness.status_code == 200, readiness.content
+    blocking = [c for c in readiness.json()["checks"] if c["blocking"] and not c["ok"]]
+    assert [c["key"] for c in blocking] == ["purpose_type"]
+    assert readiness.json()["ready"] is False
+    refused = api.post(dossier_url + "submit/", {}, format="json", **headers)
+    assert refused.status_code == 400 and blocking[0]["message"] in str(refused.data), refused.content
+    assert api.get(dossier_url, **headers).json()["status"] == "DRAFT"
+    with tenant_context(tenant_a.id):
+        assert not ApprovalTask.objects.filter(instance__object_id=app_id).exists()
+
     patched = api.patch(
-        f"/api/v1/credit-applications/{app_id}/",
-        {"amount_requested": "2000000", "amount_proposed": "2000000"},
+        dossier_url,
+        {"amount_requested": "2000000", "amount_proposed": "2000000", "purpose_type": "CONSUMPTION"},
         format="json",
         **headers,
     )
     assert patched.status_code == 200, patched.content
+    assert api.get(dossier_url + "readiness/", **headers).json()["ready"] is True
     refreshed = api.get(
         f"/api/v1/financial-analyses/{analysis.json()['id']}/", **headers
     )

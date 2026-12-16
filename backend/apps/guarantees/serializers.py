@@ -384,7 +384,10 @@ class GuaranteeSerializer(serializers.ModelSerializer):
         write_only=True, required=False, default=False
     )
     prior_lien_amount = EmptyAsNullDecimal(
-        max_digits=18, decimal_places=2, required=False, allow_null=True,
+        max_digits=18, decimal_places=2, min_value=0, required=False, allow_null=True,
+    )
+    realization_costs = EmptyAsNullDecimal(
+        max_digits=18, decimal_places=2, min_value=0, required=False, allow_null=True,
     )
     insured_amount = EmptyAsNullDecimal(
         max_digits=18, decimal_places=2, required=False, allow_null=True,
@@ -402,7 +405,7 @@ class GuaranteeSerializer(serializers.ModelSerializer):
             "belongs_to_applicant", "surety", "surety_display",
             "description", "owners", "expertise_value", "current_value",
             "is_insured", "insurance_reference", "insured_amount", "insurance_end_date",
-            "mortgage_rank", "prior_lien_amount",
+            "mortgage_rank", "prior_lien_amount", "lien_valuation_basis", "realization_costs",
             # Propriétaire
             "owner_last_name", "owner_first_name", "owner_marital_status",
             "matrimonial_regime",

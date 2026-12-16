@@ -1,4 +1,4 @@
-"""Journal d'audit inaltérable des opérations."""
+"""Journal applicatif de traçabilité des opérations."""
 import uuid
 
 from django.conf import settings

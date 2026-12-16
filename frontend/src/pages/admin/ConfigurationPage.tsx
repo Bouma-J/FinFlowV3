@@ -132,7 +132,7 @@ export function AdminConfigurationPage() {
   function parameterLabel(section: string, key: string) {
     if (section === "simulation") return "Conventions du simulateur";
     if (section === "forms") return ({ client_fields: "Champs additionnels client", analysis_fields: "Champs additionnels analyse", analysis_sections: "Organisation des sections" } as Record<string, string>)[key] || key;
-    if (section === "kyc") return ({ required_fields: "Informations KYC", required_documents: "Pièces KYC", check_expiry: "Contrôle d'expiration", validity_days: "Validité de la revue KYC" } as Record<string, string>)[key] || key;
+    if (section === "kyc") return ({ required_fields: "Informations KYC", required_documents: "Pièces KYC", check_expiry: "Contrôle d'expiration", validity_days: "Validité de la revue KYC", independent_review: "Visa KYC indépendant" } as Record<string, string>)[key] || key;
     if (section === "references") return `Référentiel : ${key}`;
     if (section === "pricing") return key === "tariff" ? "Barème tarifaire" : "Conditions de base du produit";
     if (section === "eligibility") return "Règles d'éligibilité";

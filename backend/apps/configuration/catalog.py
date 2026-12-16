@@ -16,7 +16,9 @@ from .simulation_catalog import simulation_defaults, validate_simulation
 
 EXCLUDED = {"id", "tenant", "created_at", "updated_at", "require_final_review"}
 OPERATIONAL_POLICY_KEYS = {"setup_execution_role", "require_setup_authorizer_separation", "require_setup_four_eyes"}
-DETAIL_LABELS = {"products": "fiches produits et ventes", "stocks": "inventaire des stocks",
+DETAIL_LABELS = {"repayment_evidence": "justificatifs du financement et du remboursement",
+                 "project_phases": "financement restant par étape du projet",
+                 "products": "fiches produits et ventes", "stocks": "inventaire des stocks",
                  "debts": "engagements et dettes", "cashflow": "plan de trésorerie", "history": "historique financier"}
 POLICY_LABELS = {
     "require_credit_contracts": "Contrats de crédit obligatoires",

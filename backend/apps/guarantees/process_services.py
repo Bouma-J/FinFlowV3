@@ -701,7 +701,7 @@ def release_client_context(*, client, tenant_id=None) -> dict:
                 )
             except CoreBankingError as exc:
                 cbs_info["cbs_error"] = str(exc)
-                cbs_info["cbs_status_label"] = "Erreur CBS"
+                cbs_info["cbs_status_label"] = "Solde non confirmé"
 
         credits.append(
             {

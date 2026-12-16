@@ -531,5 +531,5 @@ def import_client_from_cbs(*, tenant_id, user, data: dict) -> tuple[Client, dict
     if candidate.kyc_status == Client.KycStatus.VALIDATED and kyc_failures(candidate, configuration=configuration):
         fields["kyc_status"], fields["kyc_validated_at"] = Client.KycStatus.PENDING, None
         preview["kyc_alert"] = True
-    client = Client.objects.create(**fields)
+    client = Client.objects.create(**fields, kyc_prepared_by=fields["created_by"])
     return client, preview

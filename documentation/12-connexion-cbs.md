@@ -13,7 +13,7 @@ Guide complet pour **configurer**, **tester** et **étendre** l’intégration F
 | 1 connecteur actif / filiale | `resolve_active_connector(tenant_id)` prend le connecteur `is_active=True` le plus récemment mis à jour |
 | Isolation | Le connecteur est `TenantScoped` : une filiale ne voit / n’utilise que le sien |
 | Orchestration commune | Idempotence, journal `IntegrationLog`, retries — indépendants du protocole |
-| Adaptateur | `get_adapter(connector)` choisit l’implémentation réelle ; **aujourd’hui** = `SimulatedAdapter` (démo) |
+| Adaptateur | `get_adapter(connector)` choisit `SimulatedAdapter` en mode `LOCAL` et `RestAdapter` en mode `CBS` (protocole REST configuré) |
 | Blocage métier | Mains levées / dations interrogent le CBS ; échec → processus **bloqué** (`CoreBankingError`) |
 
 Code de référence :
@@ -424,7 +424,7 @@ POST /api/v1/integration-logs/{id}/retry/
 ## 10. Procédure de mise en service filiale
 
 1. **Recette** : créer un connecteur, laisser `SimulatedAdapter`, valider UI mains levées / dations.
-2. **CBS test** : déployer `RestCbsAdapter` (ou équivalent), pointer `base_url` vers l’environnement de test.
+2. **CBS test** : configurer `RestAdapter` avec `base_url` pointant vers l’environnement de test.
 3. `POST …/test_operation/` avec `PING`, puis `GET_LOAN_STATUS` / `GET_CLIENT_OUTSTANDING` sur des comptes connus.
 4. Renseigner `cbs_client_id` / refs prêt sur un client et un dossier pilote.
 5. Parcourir main levée (prêt soldé) et dation (encours > 0) de bout en bout.

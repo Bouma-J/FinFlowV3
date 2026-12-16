@@ -2,6 +2,7 @@
 import hashlib
 import json
 from datetime import date
+from decimal import Decimal
 
 from django.core.serializers.json import DjangoJSONEncoder
 from django.contrib.contenttypes.models import ContentType
@@ -16,8 +17,11 @@ def plain(value):
 
 def snapshot(application):
     from apps.documents.models import Document
+    from apps.workflow.models import ApprovalCondition
+    from apps.workflow.services import latest_credit_cycle
 
     ct = ContentType.objects.get_for_model(application)
+    cycle = latest_credit_cycle(application)
     reference = application.financial_analyses.filter(is_reference=True).first()
     application_data = application.__class__.all_tenants.filter(pk=application.pk).values().get()
     application_data.pop("approval_snapshot", None)
@@ -55,6 +59,16 @@ def snapshot(application):
         result["kyc_evidence"]["documents"] = list(Document.all_tenants.filter(tenant_id=application.tenant_id,
                 content_type=ContentType.objects.get_for_model(Client), object_id=application.client_id,
             ).order_by("id").values("id", "sha256", "version", "verification_status", "expiry_date"))
+    result["approval_cycle"] = cycle.pk if cycle else None
+    result["approval_conditions"] = list(ApprovalCondition.all_tenants.filter(
+        application=application, task__instance=cycle,
+    ).values(
+        "id", "task_id", "description", "stage", "status", "due_date",
+        "expected_evidence", "responsible_id", "issued_by_id", "issued_at",
+        "lifted_by_id", "lifted_at", "lift_comment", "validated_by_id", "validated_at",
+        "validation_comment", "evidence_document_id", "evidence_document__version",
+        "evidence_document__sha256",
+    )) if cycle else []
     return plain(result)
 
 
@@ -91,7 +105,12 @@ def fingerprint(application):
 
 
 def freeze_approval(application):
+    from .collateral import build_collateral_summary
+
     application.approval_snapshot = snapshot(application)
+    application.approval_snapshot["retained_guarantees"] = {
+        row["id"]: row["retained_value"] for row in build_collateral_summary(application)["guarantees"]
+    }
     # Évite l'imbrication des photographies précédentes.
     application.approval_snapshot["application"].pop("approval_snapshot", None)
     application.approval_snapshot["application"].pop("setup_review", None)
@@ -149,16 +168,41 @@ def setup_checks(application):
             failures.append("L'accord a expiré : une nouvelle décision est nécessaire.")
     if application.approval_fingerprint and fingerprint(application) != application.approval_fingerprint:
         failures.append("Les conditions financières ont changé depuis l'accord : réexaminer le dossier.")
+    approved_funding = (application.approval_snapshot or {}).get("application") or {}
+    approved_cost = approved_funding.get("project_total_cost")
+    if approved_cost is not None and (application.project_total_cost is None or application.project_total_cost > Decimal(str(approved_cost))):
+        failures.append("Le coût du projet a augmenté ou doit être rétabli depuis l’accord : réexaminer son financement.")
+    for field in ("verified_contribution", "confirmed_cofinancing"):
+        approved_amount = approved_funding.get(field)
+        if approved_amount is not None and (getattr(application, field) is None or getattr(application, field) < Decimal(str(approved_amount))):
+            failures.append("Les ressources confirmées du projet ont diminué depuis l’accord : réexaminer son financement.")
+            break
     current_guarantees = {str(row["id"]): row for row in application.guarantees.values()}
+    approved_values = (application.approval_snapshot or {}).get("retained_guarantees", {})
+    if approved_values:
+        from .collateral import build_collateral_summary
+
+        current_values = {
+            row["id"]: Decimal(row["retained_value"]) for row in build_collateral_summary(application)["guarantees"]
+        }
     for original in (application.approval_snapshot or {}).get("guarantees", []):
-        if original.get("status") != "ACTIVE":
+        original_status = original.get("status")
+        if original_status not in ("ACTIVE", "PENDING"):
             continue
-        current = current_guarantees.get(str(original["id"]))
+        key = str(original["id"])
+        current = current_guarantees.get(key)
+        if original_status == "PENDING":
+            if not current or current["status"] not in ("PENDING", "ACTIVE"):
+                failures.append("Une garantie en attente lors de l'accord a été retirée : réexaminer le dossier.")
+            continue
         if not current or current.get("status") != "ACTIVE":
             failures.append("Une garantie de l'accord n'est plus active : réexaminer le dossier.")
             break
-        from decimal import Decimal
-        if Decimal(str(current.get("current_value") or 0)) < Decimal(str(original.get("current_value") or 0)):
+        if key in approved_values:
+            diminished = current_values[key] < Decimal(approved_values[key])
+        else:
+            diminished = Decimal(str(current.get("current_value") or 0)) < Decimal(str(original.get("current_value") or 0))
+        if diminished:
             failures.append("La valeur d'une garantie de l'accord a diminué : réexaminer le dossier.")
             break
     current_sureties = {str(row["id"]): row for row in application.surety_engagements.values()}
@@ -166,12 +210,11 @@ def setup_checks(application):
         if original.get("status") != "ACTIVE":
             continue
         current = current_sureties.get(str(original["id"]))
-        from decimal import Decimal
-
         if (
             not current
             or current.get("status") != "ACTIVE"
             or str(current.get("surety_id")) != str(original.get("surety_id"))
+            or (original.get("engagement_type") == "SOLIDAIRE" and current.get("engagement_type") != "SOLIDAIRE")
             or Decimal(str(current.get("amount") or 0)) < Decimal(str(original.get("amount") or 0))
         ):
             failures.append("Un engagement de caution de l'accord a été retiré, remplacé ou réduit : réexaminer le dossier.")

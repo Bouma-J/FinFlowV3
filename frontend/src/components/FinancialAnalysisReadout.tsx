@@ -2,7 +2,7 @@
 import { useState, type ReactNode } from "react";
 import { formatDate, formatMoney } from "@/components/ui";
 import { FINANCIAL_SUPPLEMENTS } from "@/components/FinancialAnalysisSupplements";
-import { savedExternalCredits } from "@/components/externalCredits";
+import { identifiesLoan, savedExternalCredits } from "@/components/externalCredits";
 import { FinancialStatementsReadout, ActivityStatementReading } from "@/components/FinancialStatementsSection";
 import { PRODUCT_NATURES, PRODUCTION_IDENTITY, PRODUCTION_STOCKS, productAmount, productFigures, productNature, retainedActivityMargin } from "@/components/productLine";
 import { purchaseHistoryReading, purchaseLineAmount } from "@/components/purchaseHistory";
@@ -502,6 +502,15 @@ function DatedPeriodReadout({
 
 export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentCycle }: { analysis: FinancialAnalysis; currency: string; part: "topics" | "indicators"; paymentCycle?: { client: number | null; supplier: number | null } }) {
   const m = a.metrics;
+  const capacitySources: Record<string, string> = {
+    company_cash_flow: "Trésorerie de l’entreprise avant service de la dette",
+    company_prudent: "Minimum entre la trésorerie avant dette et le surplus prévisionnel",
+    group_capacity: "Ressources du groupement après charges",
+    household_income: "Revenus pondérés du ménage après charges",
+    campaign: "Surplus de campagne mensualisé et autres ressources retenues pour ce profil",
+    creation_forecast: "Prévision de création de l’activité, après charges du ménage",
+  };
+  const capacitySource = capacitySources[String(m.repayment_capacity_basis)];
   const n = (key: string) => numeric(m[key]);
   const money = (key: string) => formatMoney(n(key), currency);
   const corp = a.client_type === "CORPORATE";
@@ -524,14 +533,20 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   const card = (label: string, key: string) => <div className="metric" key={key}><span className="metric-label">{label}</span><span className="metric-value">{money(key)}</span></div>;
   const rows = Array.isArray(m.forecast_rows) ? m.forecast_rows as Record<string, unknown>[] : [];
   const warnings: string[] = [];
+  if (context?.employment_expiry_before_maturity && (path === "SALARY" || path === "MIXED")) warnings.push("Le CDD prend fin avant la dernière échéance. Vérifiez la source de remboursement au-delà de la fin du contrat.");
+  if (numeric(m.statement_result_gap) != null && Number(m.statement_result_gap) !== 0) warnings.push(`Résultat calculé moins résultat lu dans les états : ${money("statement_result_gap")}. Rapprochez ces montants avant soumission.`);
+  if (Array.isArray(m.forecast_missing_months) && m.forecast_missing_months.length) warnings.push(`Mois absents du plan de trésorerie : ${m.forecast_missing_months.join(", ")}.`);
+  if (Array.isArray(m.forecast_incomplete_months) && m.forecast_incomplete_months.length) warnings.push(`Encaissements ou sorties à renseigner pour : ${m.forecast_incomplete_months.join(", ")}.`);
   if (m.installment_known === false) warnings.push("Échéancier non calculable : les indicateurs dépendant de la nouvelle échéance sont indisponibles. Vérifier les conditions du crédit.");
   if (m.income_positive === false) warnings.push("Revenu retenu nul ou négatif : le taux d'endettement n'est pas interprétable et la capacité ne peut pas être qualifiée favorable.");
   if (a.flags.capacity_ok === false) warnings.push("Les ressources disponibles ne couvrent pas l'effort total du crédit après charges et dettes existantes.");
   if (["FAVORABLE", "CONDITIONAL"].includes(a.recommendation) && (a.flags.capacity_ok === false || a.flags.dscr_ok === false || m.income_positive === false)) warnings.push("Divergence avec l'avis enregistré : l'analyste a donné un avis favorable ou favorable sous conditions, mais le recalcul signale une capacité ou une couverture du service de la dette insuffisante. L'avis enregistré et les résultats recalculés doivent être rapprochés avant une nouvelle décision.");
   if (m.tpe_safety_ok === false) warnings.push("La nouvelle échéance dépasse la capacité restante après retenue de prudence. Le taux d'endettement de la filiale reste le critère de décision.");
 
+  const cashBasis = m.dscr_basis === "forecast" ? "prévision de création" : m.dscr_basis === "campaign" ? "campagne" : "flux d’exploitation";
+  const coverageRatio = { key: "global_dscr", label: `DSCR global · ${cashBasis}`, formula: `Trésorerie retenue avant dette ${money("repayment_cash_flow")} / service global ${money("global_debt_service")} par mois`, unit: "×", threshold: "min_dscr", min: true, flag: "dscr_ok" };
   const specs: { key: string; label: string; formula: string; unit?: string; threshold?: string; min?: boolean; flag?: string }[] = corp ? [
-    { key: "global_dscr", label: m.dscr_basis === "forecast" ? "DSCR sur la prévision" : "DSCR global", formula: m.dscr_basis === "forecast" ? `${money("forecast_monthly_surplus")} / ${money("global_debt_service")} par mois. Le chiffre d'affaires passé n'est pas la base.` : `${money("repayment_cash_flow")} / ${money("global_debt_service")} par mois`, unit: "×", threshold: "min_dscr", min: true, flag: "dscr_ok" },
+    coverageRatio,
     { key: "dscr_stress", label: "DSCR sous stress", formula: "Flux disponible sous baisse du CA, hausse des achats et retard clients / service global", unit: "×", threshold: "min_dscr", min: true, flag: "dscr_stress_ok" },
     { key: "financial_autonomy", label: "Autonomie financière", formula: "Fonds propres reconstitués / actif × 100", unit: "%", threshold: "min_financial_autonomy", min: true, flag: "autonomy_ok" },
     { key: "gearing", label: "Gearing brut", formula: "Encours financier (hors comptes d'associés) / fonds propres positifs", unit: "×", threshold: "max_gearing", flag: "gearing_ok" },
@@ -543,8 +558,8 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     { key: "break_even_turnover", label: "Seuil de rentabilité sur la période", formula: "(Charges fixes + amortissements + charges financières) / taux de marge sur coûts variables ; nécessite une ventilation rapprochée" },
     { key: "result_growth", label: "Évolution du résultat", formula: "(Résultat N − N-1) / |résultat N-1| × 100 ; permet de distinguer pertes aggravées et amélioration", unit: "%" },
   ] : [
-    ...(m.dscr_basis === "forecast" ? [{ key: "global_dscr", label: "DSCR sur la prévision", formula: `${money("forecast_monthly_surplus")} / ${money("global_debt_service")} par mois. Le chiffre d'affaires passé n'est pas la base.`, unit: "×", threshold: "min_dscr", min: true, flag: "dscr_ok" }] : []),
-    { key: "debt_ratio", label: "Taux d'endettement", formula: `Service global ${money("global_debt_service")} / ${group ? "recettes collectives" : "revenu retenu"} ${money(group ? "collective_income" : "weighted_income")} × 100`, unit: "%", threshold: "max_debt_ratio", flag: "debt_ratio_ok" },
+    ...(["forecast", "campaign"].includes(String(m.dscr_basis)) ? [coverageRatio] : []),
+    { key: "debt_ratio", label: "Taux d'endettement", formula: `Service global ${money("global_debt_service")} / revenu retenu ${money(n("debt_ratio_income") != null ? "debt_ratio_income" : group ? "collective_income" : "weighted_income")} × 100`, unit: "%", threshold: "max_debt_ratio", flag: "debt_ratio_ok" },
     { key: "debt_ratio_stress", label: "Taux sous stress", formula: "Service global / revenu positif retenu sous stress × 100", unit: "%", threshold: "max_debt_ratio", flag: "debt_ratio_stress_ok" },
     ...(group ? [{ key: "contribution_concentration", label: "Participation des cotisants", formula: "Cotisants actifs / membres × 100 (ne mesure pas la concentration des montants)", unit: "%" }, { key: "members_arrears_rate", label: "Membres en retard", formula: "Membres en retard / membres × 100", unit: "%" }] : [
       { key: "disposable_per_capita", label: "Reste après crédit par personne / mois", formula: "(Revenu pondéré − charges − dette existante − nouvelle échéance − épargne obligatoire) / (personnes à charge + 1)", threshold: "min_living_wage_per_capita", min: true, flag: "living_wage_ok" },
@@ -552,6 +567,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     ]),
   ];
   specs.push({ key: "guarantee_coverage", label: "Couverture des garanties réelles", formula: "Valeur retenue après décotes / montant de référence × 100 ; cautions séparées", unit: "%", threshold: "min_guarantee_coverage", min: true, flag: "guarantee_ok" });
+  if (group) specs.push({ key: "largest_contributor_share", label: "Part du principal cotisant", formula: "Cotisation du principal membre / total des cotisations de la même période × 100", unit: "%" });
 
   const detailText = (key: string) => {
     const value = a.analysis_details?.[key];
@@ -564,7 +580,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   const supplementList = (keys: string[]) => {
     const kept = keys.filter(hasDetail);
     if (!kept.length) return null;
-    return <dl className="def-list two">{kept.map((key) => <div key={key}><dt>{FINANCIAL_SUPPLEMENTS[key]}</dt><dd>{format(a.analysis_details?.[key], key.endsWith("_pct") ? "percent" : key.endsWith("_days") ? "count" : "money")}</dd></div>)}</dl>;
+    return <dl className="def-list two">{kept.map((key) => <div key={key}><dt>{FINANCIAL_SUPPLEMENTS[key]}</dt><dd>{format(a.analysis_details?.[key], key.endsWith("_pct") ? "percent" : key.endsWith("_days") || key === "service_jobs_per_day" || key === "campaign_quantity" ? "count" : "money")}</dd></div>)}</dl>;
   };
   const lineNotes = (table: string, labelKey: string) => detailRows(a.analysis_details, table).flatMap((row, index) => {
     const comment = (row.comment || "").trim();
@@ -591,9 +607,9 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   const hasCash = n("tpe_cash_theoretical") != null || n("tpe_cash_observed") != null || numeric(a.analysis_details?.cash_at_last_purchase) != null || !!detailText("last_purchase_date") || !!detailText("cash_check_comment") || m.tpe_cash_incomplete === true;
   const hasBank = detailRows(a.analysis_details, "bank_flows").length > 0;
   const bankBehavior = detailText("banking_behavior");
-  const externalCredits = savedExternalCredits(a.analysis_details);
+  const externalCredits = savedExternalCredits(a.analysis_details).filter(identifiesLoan);
   const hasExistingDebt = !externalCredits.length && (!!a.existing_debt_institution || Number(a.existing_debt_initial_amount) > 0 || Number(a.existing_debt_monthly) > 0 || Number(a.ongoing_credit_balance) > 0);
-  const hasBureau = !externalCredits.length && (a.credit_bureau_checked || a.has_payment_incidents || a.active_loans_count > 0 || !!a.incidents_comment || !!detailText("bureau_reference") || !!detailText("bureau_discrepancies"));
+  const hasBureau = a.credit_bureau_checked || a.has_payment_incidents || a.active_loans_count > 0 || !!a.incidents_comment || !!detailText("bureau_reference") || !!detailText("bureau_discrepancies");
   const hasDebts = detailRows(a.analysis_details, "debts").length > 0 || externalCredits.length > 0 || hasExistingDebt || hasBureau || a.prior_loans_count > 0 || m.debt_details_complete === false || m.outstanding_reconciled === false || (!hasBank && !!bankBehavior);
   const hasForecast = n("forecast_opening_balance") != null || !!forecastExtra || rows.length > 0 || detailRows(a.analysis_details, "cashflow").length > 0 || numeric(a.projected_monthly_inflows) != null && Number(a.projected_monthly_inflows) !== 0 || numeric(a.projected_monthly_outflows) != null && Number(a.projected_monthly_outflows) !== 0 || !!a.cashflow_comment || !!detailText("seasonality") || m.forecast_service_reconciled === false;
   const modeSentence = [
@@ -637,6 +653,10 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   </>, true);
   if (group) add("Groupement", <>
     {fields(GROUP)}
+    {a.analysis_details?.group_arrears_amount != null && a.analysis_details.group_arrears_amount !== "" &&
+      <Note label="Cotisations en retard à la date d’arrêté" text={formatMoney(numeric(a.analysis_details.group_arrears_amount), currency)} />}
+    {a.analysis_details?.largest_contribution != null && a.analysis_details.largest_contribution !== "" &&
+      <Note label="Cotisations du principal membre sur la période" text={formatMoney(numeric(a.analysis_details.largest_contribution), currency)} />}
     <p className="muted small">{groupOpen ? "La source retient les cotisations et les autres recettes, moins les charges de fonctionnement, plus la marge de l'activité commune. L'épargne reste hors revenu." : "La source retient les cotisations et les autres recettes, moins les charges de fonctionnement. L'activité commune n'est pas retenue. L'épargne reste hors revenu."}</p>
     <Note label="Activité commune" text={detailText("group_activity_description")} />
     <Note label="Composition du bureau" text={detailText("group_bureau")} />
@@ -652,6 +672,11 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
       {fields(path === "SALARY" || a.has_side_activity ? INCOME.filter(([key]) => key !== "other_activity_income") : INCOME)}
       <ExtraMoneyLines details={a.analysis_details} name="extra_income" currency={currency} />
       <Note label="Justificatifs des revenus" text={detailText("household_income_evidence")} />
+      {path === "MIXED" && <>
+        {supplementList(["mixed_household_deposits", "mixed_internal_transfers"])}
+        {n("mixed_external_deposits") != null && <p>Entrées sur les comptes hors virements depuis l’activité du ménage : {money("mixed_external_deposits")}.</p>}
+        {alert(m.mixed_transfers_reconciled === false, "Les virements internes dépassent les entrées du mois. Vérifiez la période et les comptes rapprochés.")}
+      </>}
     </>, true);
     add("Charges du ménage", <>
       {fields(HOUSEHOLD)}
@@ -671,6 +696,13 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     </>, true);
   }
   if (showActivity) add("Activité indépendante", <>
+    {informalActivity && <>
+      {supplementList(["service_billable_days", "service_jobs_per_day", "service_unit_price", "service_main_customer_sales"])}
+      {n("service_estimated_monthly_sales") != null && <p>Jours facturables × prestations par jour × prix moyen = {money("service_estimated_monthly_sales")} par mois.</p>}
+      {n("service_collections_gap") != null && <p>Écart entre encaissements mensuels et prestations estimées : {money("service_collections_gap")}.</p>}
+      {n("service_customer_share_pct") != null && <p>Part du premier client dans le chiffre d’affaires mensuel déclaré : {format(m.service_customer_share_pct, "percent")}.</p>}
+      {alert((n("service_customer_share_pct") ?? 0) > 100, "Les recettes du premier client dépassent le chiffre d’affaires déclaré. Vérifiez les bases mensuelles.")}
+    </>}
     {fields(informalActivity ? ACTIVITY.filter(([key]) => key !== "activity_records_available") : ACTIVITY)}
     {operatingChargesExcludingPurchases(a.analysis_details) != null && (
       <dl className="def-list two">
@@ -827,7 +859,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   add("Engagements", <>
     <FinancialAnalysisDetails name="debts" value={a.analysis_details || {}} currency={currency} expanded />
     {externalCredits.map((credit, index) => <article className="external-credit-read" key={`${credit.institution}-${index}`}>
-      <h5>{credit.institution || `Crédit ${index + 1}`}</h5>
+      <h5>{credit.institution || `Crédit ${index + 1}`}{credit.status === "CLOSED" ? " · soldé" : ""}</h5>
       <dl className="def-list two">
         {credit.grant_date && <div><dt>Date d'octroi</dt><dd>{shortDate(credit.grant_date)}</dd></div>}
         {credit.final_due_date && <div><dt>Dernière échéance</dt><dd>{shortDate(credit.final_due_date)}</dd></div>}
@@ -849,6 +881,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     {alert(m.debt_details_complete === false, "Des lignes d'engagements sont incomplètes. Le total reste inconnu ; compléter les montants, y compris les zéros vérifiés.")}
     {alert(m.outstanding_reconciled === false, "Écart à expliquer : engagements détaillés et encours déclaré.")}
     {hasBureau && <dl className="def-list two">
+      <div><dt>Engagements externes renseignés</dt><dd>{a.active_loans_count}</dd></div>
       <div><dt>Centrale des risques / BIC</dt><dd>{a.credit_bureau_checked ? `Consultée${a.credit_bureau_date ? ` le ${shortDate(a.credit_bureau_date)}` : ""}` : "Non consultée"}</dd></div>
       <div><dt>Incidents de paiement</dt><dd>{a.has_payment_incidents ? "Oui" : "Non"}</dd></div>
       {a.max_days_late ? <div><dt>Retard max constaté</dt><dd>{a.max_days_late} j</dd></div> : null}
@@ -899,6 +932,11 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     <Note label="Mois où l'argent entre" text={detailText("campaign_inflow_months")} />
     <Note label="Calendrier" text={detailText("campaign_calendar")} />
     <Note label="Débouchés et prix" text={detailText("campaign_sales")} />
+    {supplementList(["campaign_quantity", "campaign_unit_price", "campaign_yield_loss_pct", "campaign_price_loss_pct", "campaign_delay_days"])}
+    {n("campaign_sales_estimate") != null && <p>Quantité vendable × prix unitaire : {money("campaign_sales_estimate")}. {n("campaign_sales_gap") != null && <>Écart entre les recettes déclarées et cette estimation : {money("campaign_sales_gap")}.</>}</p>}
+    {n("campaign_scenario_revenue") != null && <p>Après les baisses simulées de rendement et de prix, recettes : {money("campaign_scenario_revenue")}. {n("campaign_scenario_surplus") != null && <>Surplus après les charges de campagne déclarées : {money("campaign_scenario_surplus")}.</>}</p>}
+    {detailText("campaign_collection_date") && <p>Encaissement principal prévu le {formatDate(detailText("campaign_collection_date"))}. {typeof m.campaign_delayed_receipt === "string" && <>Date après retard simulé : {formatDate(m.campaign_delayed_receipt)}.</>}</p>}
+    {n("campaign_service_before_delayed_receipt") != null && <p>Échéances du nouveau crédit à financer pendant ce décalage : {money("campaign_service_before_delayed_receipt")}.</p>}
     <dl className="def-list two">
       <div><dt>Stock d&apos;intrants, hors revenu</dt><dd>{detailMoney("campaign_input_stock")}</dd></div>
       <div><dt>Stock de récolte, hors revenu</dt><dd>{detailMoney("campaign_harvest_stock")}</dd></div>
@@ -907,7 +945,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
       <div><dt>Surplus de la campagne</dt><dd>{n("campaign_surplus") == null ? "—" : money("campaign_surplus")}</dd></div>
       <div><dt>Surplus retenu par mois</dt><dd>{n("campaign_monthly_surplus") == null ? "—" : money("campaign_monthly_surplus")}</dd></div>
     </dl>
-    <p className="muted small">{n("campaign_monthly_surplus") == null ? "Le surplus n'est pas encore connu : la capacité reste celle du mois ordinaire." : `La capacité retient ${money("campaign_surplus")} réparti sur ${String(m.campaign_duration_months ?? "—")} mois. Un mois de vente ordinaire n'est plus la base. Le taux d'endettement ne change pas.`}</p>
+    {m.repayment_capacity_basis === "creation_forecast" && <p className="muted small">La prévision de création détermine la capacité finale de ce dossier.</p>}
     <Note label="Réserves" text={detailText("campaign_comment")} />
   </>, campaignOpen);
   add("Création", <>
@@ -924,12 +962,19 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     <p className="muted small">{m.dscr_basis === "forecast" ? "Le DSCR s'appuie sur la prévision de trésorerie." : "La prévision de trésorerie n'est pas encore renseignée : elle doit porter le DSCR."}</p>
   </>, creationOpen);
   add("Projet", <>
+    <FinancialAnalysisDetails name="repayment_evidence" value={a.analysis_details || {}} currency={currency} expanded />
+    <FinancialAnalysisDetails name="project_phases" value={a.analysis_details || {}} currency={currency} expanded />
+    {Array.isArray(m.project_phase_funding) && m.project_phase_funding.length > 0 && <dl className="def-list">
+      {(m.project_phase_funding as { milestone?: string; as_of?: string; funding_gap?: number | string | null }[]).map((row, index) =>
+        <div key={index}><dt>Besoin restant · {row.milestone || "Étape"}{row.as_of ? ` · ${shortDate(row.as_of)}` : ""}</dt><dd>{row.funding_gap == null ? "À établir" : formatMoney(row.funding_gap, currency)}</dd></div>)}
+    </dl>}
     <Note label="Coût du projet" text={detailText("project_cost")} />
     <Note label="Apport propre" text={detailText("own_contribution")} />
     <Note label="Plan de financement" text={detailText("financing_plan")} />
-  </>, !!(detailText("project_cost") || detailText("own_contribution") || detailText("financing_plan")));
+  </>, !!(detailRows(a.analysis_details, "repayment_evidence").length || detailRows(a.analysis_details, "project_phases").length || detailText("project_cost") || detailText("own_contribution") || detailText("financing_plan")));
 
   const placed = new Set([
+    "largest_contribution", "group_arrears_amount",
     "business_model", "seasonality", "sales_verification", "stock_risks", "receivables_quality", "asset_ownership",
     "household_income_evidence", "employment_outlook", "project_cost", "own_contribution", "financing_plan",
     "stress_assumptions", "monitoring_plan", "bureau_reference", "bureau_discrepancies", "banking_behavior", "cash_check_comment",
@@ -938,7 +983,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     "retained_daily_sales", "sales_control_monthly", "purchase_average", "purchase_frequency", "safety_provision_pct",
     "last_purchase_amount", "cash_at_last_purchase", "charges_paid_in_window", "other_outflows_in_window",
     "observed_cash", "cash_tolerance_pct", "cash_detail_mode", "fixed_assets_detail_mode", "statement_basis", "manufactures", "group_has_activity", "group_activity_description",
-    "campaign_open", "activity_creation", "campaign_name", "campaign_production", "campaign_scale", "campaign_inflow_months", "campaign_calendar", "campaign_sales", "campaign_comment",
+    "campaign_open", "activity_creation", "campaign_name", "campaign_production", "campaign_scale", "campaign_inflow_months", "campaign_calendar", "campaign_sales", "campaign_comment", "campaign_collection_date",
     "campaign_revenue", "campaign_charges", "campaign_input_stock", "campaign_harvest_stock", "creation_activity", "creation_ramp", "creation_assumptions",
     "minimal_cash_open", "minimal_cash_label", "minimal_cash_start", "minimal_cash_end", "minimal_cash_opening", "minimal_cash_inflows", "minimal_cash_outflows", "minimal_cash_closing", "minimal_cash_comment", "minimal_cash_document",
     "extra_income", "extra_charges", "activity_extra_charges", "household_assets", "patrimony_comment",
@@ -989,6 +1034,8 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
   const indicators = <>
     <div className="analysis-block">
       <h4 className="subsection-title">Synthèse de capacité — montants mensuels</h4>
+      {capacitySource && <p className="muted small">Base du calcul courant de la capacité : {capacitySource}. Les dettes existantes sont déduites.</p>}
+      {m.dscr_basis === "missing_forecast" && <p className="form-error">La création d’activité exige une prévision. Complétez les entrées et sorties pour valider la capacité.</p>}
       {context && <p className="muted small">{context.legacy ? "Recalcul indicatif d'un dossier historique" : context.frozen ? "Recalcul selon les règles conservées à la soumission" : "Calcul selon les conditions actuelles du dossier"} du {formatDate(context.calculated_at)} · montant {context.amount_label} : {formatMoney(context.amount, currency)} · durée {context.duration_months} mois · {CREDIT_LABELS.periodicity[context.periodicity] || context.periodicity} · {CREDIT_LABELS.repayment_mechanism[context.mechanism] || context.mechanism}.
         {context.rates.interest_rate != null && ` Taux annuel ${context.rates.interest_rate} %, épargne obligatoire ${context.rates.mandatory_savings_rate ?? 0} % du capital par échéance.`}</p>}
       {context?.legacy && <p className="form-error" role="note">Les règles utilisées lors de la décision initiale n'ont pas été archivées pour ce dossier historique. Ce recalcul ne reconstitue pas la décision passée ; les indicateurs enregistrés sont consultables séparément ci-dessous.</p>}
@@ -1010,8 +1057,12 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
         <div className={`metric ${a.flags.capacity_ok === true ? "metric-ok" : a.flags.capacity_ok === false ? "metric-warn" : ""}`}><span className="metric-label">{corp || group ? "Marge de trésorerie après crédit" : "Reste à vivre après crédit et épargne"}</span><span className="metric-value">{money("safety_margin")}</span><small>{a.flags.capacity_ok == null ? "Non calculable" : a.flags.capacity_ok ? "Effort couvert" : "Effort non couvert"}</small></div>
         {card("Effort moyen sur la durée (hors dettes existantes)", "average_monthly_cash_payment")}
         {card("Pic d'échéance du nouveau crédit, épargne comprise", "peak_cash_payment")}
+        {group && m.repayment_capacity_basis !== "creation_forecast" && n("largest_contribution_monthly") != null && n("safety_margin") != null &&
+          <div className="metric"><span className="metric-label">Marge mensuelle si le principal cotisant cesse de payer</span><span className="metric-value">{formatMoney(Number(m.safety_margin) - Number(m.largest_contribution_monthly), currency)}</span></div>}
       </div>
-      {n("campaign_monthly_surplus") != null && <p className="muted small">Le surplus de campagne {money("campaign_surplus")} est réparti sur {String(m.campaign_duration_months ?? "—")} mois, soit {money("campaign_monthly_surplus")} par mois. Pour une personne physique, ce montant remplace le chiffre d&apos;affaires ordinaire de l&apos;activité dans le revenu retenu et dans le taux d&apos;endettement.</p>}
+      {["IN_FINE", "BULLET"].includes(context?.mechanism || "") && <p className={m.forecast_calendar_funded === true ? "muted small" : "form-error"}>
+        {m.forecast_calendar_funded === true ? "Capital à terme couvert par la trésorerie prévisionnelle datée." : m.forecast_calendar_funded === false ? "La trésorerie prévisionnelle devient négative avant ou à l’échéance finale." : "Le financement du capital à terme reste à établir sur le calendrier complet."}</p>}
+      {m.repayment_capacity_basis === "campaign" && <p className="muted small">Le surplus de campagne de {money("campaign_surplus")} est réparti sur {String(m.campaign_duration_months ?? "—")} mois, soit {money("campaign_monthly_surplus")} par mois. Pour une personne physique, ce montant entre dans le revenu retenu et le taux d&apos;endettement.</p>}
       {n("tpe_safety_pct") != null && <>
         <h5>Retenue de prudence</h5>
         <p className="muted small">Base : capacité avant le nouveau crédit, dettes existantes déjà déduites. Les échéances en cours ne sont pas retirées une seconde fois. Cette retenue n'est pas le taux d'endettement.</p>

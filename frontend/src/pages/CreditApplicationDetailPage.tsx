@@ -90,6 +90,7 @@ import {
 } from "@/auth/routePerms";
 import { PermLink } from "@/components/PermLink";
 import { ApprovalConditionsCard } from "@/components/ApprovalConditionsCard";
+import { financedShare } from "@/components/financingPlan";
 import { CollateralSummaryCard } from "@/components/CollateralSummaryCard";
 import { DecisionPanel } from "@/components/DecisionPanel";
 import { CreditGovernancePanel } from "@/components/CreditGovernancePanel";
@@ -101,8 +102,8 @@ import { Badge, ErrorState, Spinner, formatDate, formatMoney } from "@/component
 type CbsCreditSituation = {
   settled?: boolean;
   outstanding?: string;
-  days_overdue?: number;
-  overdue_amount?: string;
+  days_overdue?: number | null;
+  overdue_amount?: string | null;
   currency?: string;
   num_demande?: string;
   ref_demande?: string;
@@ -125,6 +126,11 @@ interface WorkflowInstance {
     acted_by_display: string | null;
     decision_comment: string;
     proposed_amount: string | null;
+    committee_record?: {
+      minutes?: { name: string; version: number; sha256: string; amount: string };
+      counts?: { eligible: number; for: number; against: number; abstentions: number };
+      participants?: { user: string; name: string; vote: "FOR" | "AGAINST" | "ABSTAIN"; conflict: boolean }[];
+    };
   }[];
 }
 
@@ -146,6 +152,7 @@ const TIMELINE_LABELS: Record<string, string> = {
   CREATED: "Création du dossier",
   SUBMITTED: "Soumis au circuit d'approbation",
   RESUBMITTED: "Re-soumis après correction",
+  REROUTED: "Montant révisé soumis au circuit compétent",
   SETUP_REVIEWED: "Contrôle final validé",
   SETUP_COMPLEMENTS_REQUESTED: "Compléments demandés par l'administration crédit",
   SETUP_AUTHORIZED: "Mise en place autorisée par l'administration crédit",
@@ -163,6 +170,7 @@ const TIMELINE_TONE: Record<string, string> = {
   CREATED: "muted",
   SUBMITTED: "info",
   RESUBMITTED: "info",
+  REROUTED: "info",
   SETUP_REVIEWED: "info",
   SETUP_COMPLEMENTS_REQUESTED: "warning",
   SETUP_AUTHORIZED: "success",
@@ -829,16 +837,18 @@ function Metric({
   );
 }
 
-function AnalysisDetail({
+export function AnalysisDetail({
   analysis,
   currency,
   appId,
   paymentCycle,
+  standalone = false,
 }: {
   analysis: FinancialAnalysis;
   currency: string;
   appId: string;
   paymentCycle?: { client: number | null; supplier: number | null };
+  standalone?: boolean;
 }) {
   const qc = useQueryClient();
   const removeAnalysis = useMutation({
@@ -904,14 +914,14 @@ function AnalysisDetail({
               }
             />
           )}
-          <Link
+          {!standalone && <Link
             className="btn btn-ghost btn-sm"
             to={`/dossiers/${appId}/analyse-financiere/${analysis.id}?lecture=1`}
           >
             <FileText size={14} />
             Consulter
-          </Link>
-          {analysis.can_edit && (
+          </Link>}
+          {!standalone && analysis.can_edit && (
             <Link
               className="btn btn-ghost btn-sm"
               to={`/dossiers/${appId}/analyse-financiere/${analysis.id}`}
@@ -920,7 +930,7 @@ function AnalysisDetail({
               {analysis.is_draft ? "Continuer" : "Modifier"}
             </Link>
           )}
-          {analysis.can_edit && (
+          {!standalone && analysis.can_edit && (
             <button
               type="button"
               className="btn btn-ghost btn-sm"
@@ -948,9 +958,53 @@ function AnalysisDetail({
         {` · enregistrée le ${formatDate(analysis.created_at)}`}
       </p>
 
+      <div className="metric-grid">
+        <Metric label="Montant de référence de l’analyse" value={formatMoney(analysis.calculation_context?.amount ?? null, cur)} />
+        <Metric label="Capacité mensuelle retenue" value={formatMoney(analysis.repayment_capacity, cur)} />
+        <Metric label="Échéance maximale avec épargne" value={formatMoney(mNum(m, "peak_cash_payment"), cur)} />
+        <Metric label="Marge après dette et épargne" value={formatMoney(mNum(m, "safety_margin"), cur)} tone={boolTone(flags?.capacity_ok)} />
+      </div>
+      {(analysis.strengths ||
+        analysis.weaknesses ||
+        analysis.recommended_conditions ||
+        (typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan)) && (
+        <SubSection icon={NotebookPen} title="Synthèse structurée">
+          {analysis.strengths && (
+            <div className="synthesis-block synthesis-ok">
+              <strong>Points forts</strong>
+              <p className="prose">{analysis.strengths}</p>
+            </div>
+          )}
+          {analysis.weaknesses && (
+            <div className="synthesis-block synthesis-warn">
+              <strong>Points de vigilance</strong>
+              <p className="prose">{analysis.weaknesses}</p>
+            </div>
+          )}
+          {analysis.recommended_conditions && (
+            <div className="synthesis-block">
+              <strong>Conditions / recommandations</strong>
+              <p className="prose">{analysis.recommended_conditions}</p>
+            </div>
+          )}
+          {typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan && (
+            <div className="analysis-note">
+              <p className="subsection-label">Plan de suivi</p>
+              <p className="prose">{analysis.analysis_details.monitoring_plan}</p>
+            </div>
+          )}
+        </SubSection>
+      )}
+
+      {analysis.comment && (
+        <SubSection icon={NotebookPen} title="Avis de l'analyste">
+          <p className="prose">{analysis.comment}</p>
+        </SubSection>
+      )}
+
       <FinancialAnalysisReadout analysis={analysis} currency={cur} part="topics" paymentCycle={paymentCycle} />
 
-      {hasSector && sectionAllowed("fa-sector", path) && (
+      {hasSector && sectionAllowed("fa-sector", path, analysis.protected_analysis_sections) && (
         <SubSection icon={Factory} title="Analyse sectorielle">
           <dl className="def-list two">
             {analysis.sector && (
@@ -1001,7 +1055,7 @@ function AnalysisDetail({
         </SubSection>
       )}
 
-      {hasES && sectionAllowed("fa-es", path) && (
+      {hasES && sectionAllowed("fa-es", path, analysis.protected_analysis_sections) && (
         <SubSection
           icon={Leaf}
           title="Analyse environnementale & sociale (E&S)"
@@ -1095,44 +1149,6 @@ function AnalysisDetail({
         </SubSection>
       )}
 
-      {(analysis.strengths ||
-        analysis.weaknesses ||
-        analysis.recommended_conditions ||
-        (typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan)) && (
-        <SubSection icon={NotebookPen} title="Synthèse structurée">
-          {analysis.strengths && (
-            <div className="synthesis-block synthesis-ok">
-              <strong>Points forts</strong>
-              <p className="prose">{analysis.strengths}</p>
-            </div>
-          )}
-          {analysis.weaknesses && (
-            <div className="synthesis-block synthesis-warn">
-              <strong>Points de vigilance</strong>
-              <p className="prose">{analysis.weaknesses}</p>
-            </div>
-          )}
-          {analysis.recommended_conditions && (
-            <div className="synthesis-block">
-              <strong>Conditions / recommandations</strong>
-              <p className="prose">{analysis.recommended_conditions}</p>
-            </div>
-          )}
-          {typeof analysis.analysis_details?.monitoring_plan === "string" && analysis.analysis_details.monitoring_plan && (
-            <div className="analysis-note">
-              <p className="subsection-label">Plan de suivi</p>
-              <p className="prose">{analysis.analysis_details.monitoring_plan}</p>
-            </div>
-          )}
-        </SubSection>
-      )}
-
-      {analysis.comment && (
-        <SubSection icon={NotebookPen} title="Avis de l'analyste">
-          <p className="prose">{analysis.comment}</p>
-        </SubSection>
-      )}
-
       {analysis.documents.length > 0 && (
         <SubSection icon={Paperclip} title="Pièces justificatives">
           <div className="doc-row">
@@ -1178,10 +1194,11 @@ function AnalysisDetail({
             ) : isGroupement ? (
               <>
                 <Metric label="Taux d'endettement global" value={fPct(mNum(m, "debt_ratio"))} tone={boolTone(flags?.debt_ratio_ok)} />
-                <Metric label="Revenus collectifs" value={formatMoney(mNum(m, "collective_income"), cur)} />
+                <Metric label="Revenus collectifs historiques" value={formatMoney(mNum(m, "collective_income"), cur)} />
                 <Metric label="Charges collectives" value={formatMoney(mNum(m, "collective_charges"), cur)} />
-                <Metric label="Capacité nette" value={formatMoney(mNum(m, "collective_net_capacity"), cur)} tone={boolTone(flags?.capacity_ok)} />
+                <Metric label="Capacité nette retenue" value={formatMoney(mNum(m, "repayment_capacity"), cur)} tone={boolTone(flags?.capacity_ok)} />
                 <Metric label="Participation des cotisants" value={fPct(mNum(m, "contribution_concentration"))} />
+                <Metric label="Part du principal cotisant" value={fPct(mNum(m, "largest_contributor_share"))} />
               </>
             ) : (
               <>
@@ -1880,7 +1897,7 @@ export function CreditApplicationDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { user } = useAuth();
+  const { user, activeTenant } = useAuth();
   const [showSchedule, setShowSchedule] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [cbsSituationOpen, setCbsSituationOpen] = useState(false);
@@ -2024,10 +2041,11 @@ export function CreditApplicationDetailPage() {
   });
 
   const { data: myTasks } = useQuery({
-    queryKey: ["my-pending-tasks"],
+    queryKey: ["my-pending-tasks", activeTenant || user?.tenant, user?.id, id],
     queryFn: async () =>
-      (await api.get<Paginated<ApprovalTask>>("/approval-tasks/my_pending/"))
+      (await api.get<Paginated<ApprovalTask>>("/approval-tasks/my_pending/", { params: { application: id } }))
         .data,
+    enabled: !!id && hasPerm(user, "workflow.view_approvaltask"),
   });
 
   const { data: conditions } = useQuery({
@@ -2337,32 +2355,6 @@ export function CreditApplicationDetailPage() {
     .sort((left, right) => String(right.updated_at).localeCompare(String(left.updated_at)))[0];
   const canContributeVisit = app.can_add_field_visit === true;
   const cur = app.currency;
-
-  const activeGuarantees = (guarantees?.results ?? []).filter(
-    (g) => g.status === "ACTIVE",
-  );
-  const excludedGuaranteeCount = (guarantees?.results ?? []).filter((g) =>
-    ["REALIZED", "RELEASED", "TRANSFERRED"].includes(g.status),
-  ).length;
-  const guaranteeTotal = activeGuarantees.reduce(
-    (s, g) => s + Number(g.current_value || 0),
-    0,
-  );
-  const coverageBase = Number(
-    ([
-      "APPROVED",
-      "CONTRACT_GENERATED",
-      "DISBURSEMENT_PENDING",
-      "DISBURSED",
-      "CLOSED",
-    ].includes(app.status) &&
-      app.amount_approved) ||
-      app.amount_proposed ||
-      app.amount_requested ||
-      0,
-  );
-  const coveragePct =
-    coverageBase > 0 ? (guaranteeTotal / coverageBase) * 100 : null;
 
   const schedule = computeSchedulePreview(app);
 
@@ -2758,13 +2750,13 @@ export function CreditApplicationDetailPage() {
                       value={
                         cbsSituation.days_overdue != null
                           ? String(cbsSituation.days_overdue)
-                          : "—"
+                          : "Non confirmé"
                       }
                     />
                     <Row
                       term="Montant en retard"
-                      value={formatMoney(
-                        cbsSituation.overdue_amount ?? null,
+                      value={cbsSituation.overdue_amount == null ? "Non confirmé" : formatMoney(
+                        cbsSituation.overdue_amount,
                         cbsSituation.currency || app.currency || "XOF",
                       )}
                     />
@@ -3258,11 +3250,19 @@ export function CreditApplicationDetailPage() {
           </ViewSection>
 
           <ViewSection id="sec-financing" icon={Wallet} title="Plan de financement">
-            {(Number(app.project_total_cost) > 0 || Number(app.personal_contribution) > 0 || app.financed_quota) ? (
+            {(app.project_total_cost != null || app.personal_contribution != null || app.verified_contribution != null || app.confirmed_cofinancing != null || app.financed_quota) ? (
               <dl className="def-list two">
                 <Row term="Coût total du projet" value={Number(app.project_total_cost) > 0 ? formatMoney(app.project_total_cost!, cur) : undefined} />
                 <Row term="Apport personnel" value={Number(app.personal_contribution) > 0 ? formatMoney(app.personal_contribution!, cur) : undefined} />
-                <Row term="Quotité financée" value={app.financed_quota ? `${Number(app.financed_quota).toFixed(1)} %` : undefined} />
+                <Row term="Part demandée du coût total" value={financedShare(app.amount_requested, app.project_total_cost)} />
+                <Row term="Part proposée du coût total" value={financedShare(app.amount_proposed, app.project_total_cost)} />
+                <Row term="Part accordée du coût total" value={financedShare(app.amount_approved, app.project_total_cost)} />
+                <Row term="Crédit net après frais (indicatif)" value={formatMoney(app.fees_breakdown?.net_after_fees ?? null, cur)} />
+                <Row term="Apport propre vérifié" value={formatMoney(app.verified_contribution ?? null, cur)} />
+                <Row term="Autres financements confirmés" value={formatMoney(app.confirmed_cofinancing ?? null, cur)} />
+                <Row term="Preuve des fonds" value={app.funding_evidence || undefined} />
+                <Row term="Fonds vérifiés le" value={app.funding_verified_on ? formatDate(app.funding_verified_on) : undefined} />
+                <Row term="Besoin restant après crédit net et ressources confirmées" value={app.financing_summary?.funding_gap == null ? "À établir" : formatMoney(app.financing_summary.funding_gap, cur)} />
               </dl>
             ) : (
               <p className="muted small">Coût du projet, apport et quotité financée non renseignés.</p>
@@ -3382,7 +3382,7 @@ export function CreditApplicationDetailPage() {
                     <span className="muted">
                       {formatMoney(g.current_value, cur)}
                       {g.guarantee_type === "MORTGAGE" && g.ltv_ratio && (
-                        <> · Couverture {(Number(g.ltv_ratio) * 100).toFixed(0)} %</>
+                        <> · Valeur à considérer / crédit {(Number(g.ltv_ratio) * 100).toFixed(0)} %</>
                       )}
                     </span>
                     <GuaranteeDossierStatus g={g} />
@@ -3391,30 +3391,6 @@ export function CreditApplicationDetailPage() {
               </ul>
             ) : (
               <p className="muted small">Aucune garantie rattachée.</p>
-            )}
-            {(guaranteeTotal > 0 || excludedGuaranteeCount > 0) && (
-              <div className="finance-recap" style={{ marginTop: 10 }}>
-                <div className="recap-item">
-                  <span className="recap-label">Valeur des garanties actives</span>
-                  <span className="recap-value">{formatMoney(guaranteeTotal, cur)}</span>
-                </div>
-                {coveragePct !== null && (
-                  <div className={`recap-item${coveragePct >= 100 ? " strong" : ""}`}>
-                    <span className="recap-label">Taux de couverture</span>
-                    <span className="recap-value">{coveragePct.toFixed(0)} %</span>
-                  </div>
-                )}
-                {excludedGuaranteeCount > 0 && (
-                  <p className="muted small" style={{ marginTop: 6 }}>
-                    {excludedGuaranteeCount} garantie
-                    {excludedGuaranteeCount > 1 ? "s" : ""} réalisée
-                    {excludedGuaranteeCount > 1 ? "s" : ""}, levée
-                    {excludedGuaranteeCount > 1 ? "s" : ""} ou transférée
-                    {excludedGuaranteeCount > 1 ? "s" : ""} exclue
-                    {excludedGuaranteeCount > 1 ? "s" : ""} du taux.
-                  </p>
-                )}
-              </div>
             )}
             {canAttachCollateral && canAddGuarantee && (
               <Link
@@ -4020,8 +3996,11 @@ export function CreditApplicationDetailPage() {
                   }
                 />
               </p>
-              <ol className="workflow-steps">
-                {instance.tasks.map((t) => (
+              {[instance, ...appInstances.filter((cycle) => cycle.id !== instance.id)].map((cycle) => (
+              <details key={cycle.id} open={cycle.id === instance.id}>
+                <summary>{cycle.id === instance.id ? "Étapes du circuit" : "Ancien circuit"}{cycle.created_at && ` du ${formatDate(cycle.created_at)}`} · {WORKFLOW_LABELS.instance_status[cycle.status] || cycle.status}</summary>
+                <ol className="workflow-steps">
+                {cycle.tasks.map((t) => (
                   <li key={t.id}>
                     <div className="workflow-step-line">
                       <span>{t.step_name}</span>
@@ -4050,9 +4029,30 @@ export function CreditApplicationDetailPage() {
                         « {t.decision_comment} »
                       </p>
                     )}
+                    {t.committee_record?.counts && (
+                      <p className="muted small">
+                        Votes hors conflits · {t.committee_record.counts.for} pour · {t.committee_record.counts.against} contre · {t.committee_record.counts.abstentions} abstention(s)
+                      </p>
+                    )}
+                    {Boolean(t.committee_record?.participants?.length) && <details>
+                      <summary>Présences et votes consignés</summary>
+                      <ul>{t.committee_record?.participants?.map((participant) => <li key={participant.user}>
+                        {participant.name} · {{ FOR: "Pour", AGAINST: "Contre", ABSTAIN: "Abstention" }[participant.vote]}
+                        {participant.conflict && " · conflit d’intérêts déclaré"}
+                      </li>)}</ul>
+                    </details>}
+                    {t.committee_record?.minutes && (
+                      <details>
+                        <summary>PV de séance · {t.committee_record.minutes.name} · v{t.committee_record.minutes.version}</summary>
+                        <p className="muted small">Montant examiné · {formatMoney(t.committee_record.minutes.amount, cur)}</p>
+                        <p className="muted small">Empreinte SHA-256 · <code>{t.committee_record.minutes.sha256}</code></p>
+                      </details>
+                    )}
                   </li>
                 ))}
               </ol>
+              </details>
+              ))}
             </>
           )}
           </ViewSection>

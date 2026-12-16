@@ -260,21 +260,33 @@ def recent_applications(application_qs):
 
 def portfolio_kpis(loan_qs, installment_qs):
     """Encours et santé du portefeuille de prêts."""
-    outstanding = installment_qs.filter(
+    remaining = installment_qs.filter(
         status__in=OPEN_INSTALLMENT_STATUSES
-    ).aggregate(
+    ).values("loan__application__currency").order_by().annotate(
         total=Sum(
             ExpressionWrapper(
                 F("total_due") - F("amount_paid"),
                 output_field=DecimalField(max_digits=20, decimal_places=2),
             )
         )
-    )["total"] or 0
+    )
+    remaining_by_currency = {row["loan__application__currency"]: row["total"] for row in remaining}
+    balances = []
+    for row in loan_qs.values("application__currency").order_by("application__currency").annotate(
+        principal=Sum("principal"), loans=Count("id"), active=Count("id", filter=Q(status=Loan.Status.ACTIVE)),
+    ):
+        currency = row["application__currency"]
+        balances.append({"currency": currency, "disbursed": row["principal"],
+                         "outstanding": remaining_by_currency.get(currency, 0), "active": row["active"], "loans": row["loans"]})
+    from .performance import portfolio_cohorts
+
     return {
-        "active_loans": loan_qs.filter(status=Loan.Status.ACTIVE).count(),
-        "total_loans": loan_qs.count(),
-        "disbursed_total": loan_qs.aggregate(total=Sum("principal"))["total"] or 0,
-        "outstanding": outstanding,
+        "cohorts": portfolio_cohorts(loan_qs),
+        "balances_by_currency": balances,
+        "active_loans": sum(row["active"] for row in balances),
+        "total_loans": sum(row["loans"] for row in balances),
+        "disbursed_total": None if len(balances) > 1 else sum(row["disbursed"] for row in balances),
+        "outstanding": None if len(balances) > 1 else sum(row["outstanding"] for row in balances),
         "overdue_installments": installment_qs.filter(
             status=Installment.Status.OVERDUE
         ).count(),

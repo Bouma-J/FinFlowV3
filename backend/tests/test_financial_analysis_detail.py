@@ -114,6 +114,59 @@ def test_campaign_replaces_the_ordinary_activity_and_keeps_another(tenant_a, cli
         assert metrics["debt_ratio"] == (metrics["installment"] / Decimal("40000") * Decimal("100")).quantize(Decimal("0.01"))
 
 
+def test_service_hypotheses_and_internal_transfers_reconcile_without_adding_income():
+    app = CreditApplication(activity_nature="SERVICE", tax_regime="INFORMAL")
+    analysis = FinancialAnalysis(application=app, client_type="INDIVIDUAL", individual_profile="MIXTE",
+        salary_income=Decimal("120000"), activity_turnover=Decimal("150000"), reference_period="MONTHLY")
+    income = analysis.monthly_total_income
+    analysis.analysis_details = validate_details({
+        "service_billable_days": "15", "service_jobs_per_day": "2", "service_unit_price": "5000",
+        "service_main_customer_sales": "90000", "collection_rhythm": "MONTH", "collection_amount": "125000",
+        "mixed_household_deposits": "135000", "mixed_internal_transfers": "15000",
+    })
+    result = detail_metrics(analysis)
+    assert result["service_estimated_monthly_sales"] == Decimal("150000.00")
+    assert result["service_customer_share_pct"] == 60
+    assert result["service_collections_gap"] == -25000
+    assert result["mixed_external_deposits"] == 120000
+    assert analysis.monthly_total_income == income
+    analysis.analysis_details["mixed_internal_transfers"] = "140000"
+    assert detail_metrics(analysis)["mixed_transfers_reconciled"] is False
+    assert "mixed_external_deposits" not in detail_metrics(analysis)
+
+
+def test_campaign_price_yield_and_timing_stress_are_independent_of_base():
+    app = CreditApplication(duration_months=12)
+    analysis = FinancialAnalysis(application=app, client_type="INDIVIDUAL", individual_profile="INDEPENDANT",
+        analysis_details=validate_details({
+            "campaign_open": "yes", "campaign_quantity": "200", "campaign_unit_price": "500",
+            "campaign_revenue": "100000", "campaign_charges": "60000",
+            "campaign_yield_loss_pct": "20", "campaign_price_loss_pct": "10",
+            "campaign_collection_date": "2026-12-25", "campaign_delay_days": "10",
+        }))
+    analysis._financial_schedule = [
+        {"due_date": date(2026, 12, 24), "total": Decimal("50")},
+        {"due_date": date(2026, 12, 25), "total": Decimal("20000")},
+        {"due_date": date(2027, 1, 4), "total": Decimal("30000")},
+    ]
+    result = detail_metrics(analysis)
+    assert result["campaign_sales_estimate"] == 100000 and result["campaign_sales_gap"] == 0
+    assert result["campaign_scenario_revenue"] == 72000 and result["campaign_scenario_surplus"] == 12000
+    assert result["campaign_delayed_receipt"] == "2027-01-04"
+    assert result["campaign_service_before_delayed_receipt"] == 20000
+    analysis.analysis_details["campaign_open"] = "no"
+    assert "campaign_scenario_revenue" not in detail_metrics(analysis)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"campaign_delay_days": "-1"}, {"campaign_delay_days": "1.5"}, {"campaign_price_loss_pct": "101"},
+    {"service_billable_days": "32"}, {"mixed_internal_transfers": "-12"},
+])
+def test_reject_invalid_operating_hypotheses(invalid):
+    with pytest.raises(ValidationError):
+        validate_details(invalid)
+
+
 def test_long_term_debt_is_part_of_total():
     analysis = FinancialAnalysis(
         ongoing_credit_balance=1000, long_term_debt=700,

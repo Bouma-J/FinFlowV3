@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Undo2, X } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { api } from "@/api/client";
 import type { ApprovalTask, Paginated, RejectReason } from "@/api/types";
@@ -25,25 +25,35 @@ const PROCESS_OPINIONS: { value: Opinion; label: string }[] = [
   { value: "DEFAVORABLE", label: WORKFLOW_LABELS.opinion.DEFAVORABLE },
 ];
 
+const emptyReserve = { description: "", stage: "APPROVAL", due_date: "", expected_evidence: "" };
+
 /**
  * Panneau de décision : avis structuré, réserves, montant proposé,
  * motif de rejet et actions (valider / renvoyer / rejeter).
  */
-export function DecisionPanel({
-  task,
-  onDone,
-}: {
+type DecisionPanelProps = {
   task: ApprovalTask;
   onDone?: () => void;
-}) {
+};
+
+export function DecisionPanel(props: DecisionPanelProps) {
+  return <DecisionTaskForm key={props.task.id} {...props} />;
+}
+
+function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
   const qc = useQueryClient();
   const { user } = useAuth();
   const [participants, setParticipants] = useState<{ user: string; vote: string; conflict: boolean }[]>([]);
   const colleagues = useQuery({ queryKey: ["committee-participants", task.id], enabled: Boolean(task.is_committee), queryFn: async () => (await api.get<{ id: string; display_name: string }[]>(`/approval-tasks/${task.id}/committee_participants/`)).data });
   const [comment, setComment] = useState("");
   const [amount, setAmount] = useState("");
+  const [minutesId, setMinutesId] = useState("");
   const [opinion, setOpinion] = useState<Opinion | "">("");
-  const [reservesText, setReservesText] = useState("");
+  const nextReserve = useRef(1);
+  const [reserves, setReserves] = useState([{ id: 0, ...emptyReserve }]);
+  function editReserve(id: number, field: keyof typeof emptyReserve, value: string) {
+    setReserves((rows) => rows.map((row) => row.id === id ? { ...row, [field]: value } : row));
+  }
   const [rejectReasonId, setRejectReasonId] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -51,6 +61,15 @@ export function DecisionPanel({
   const isCredit =
     task.target_meta?.kind === "CREDIT" || Boolean(task.application);
   const opinions = isCredit ? CREDIT_OPINIONS : PROCESS_OPINIONS;
+  const needsMinutes = isCredit && task.is_committee && task.committee_pv_required !== false;
+  const minutes = useQuery({
+    queryKey: ["committee-minutes", task.id],
+    enabled: Boolean(needsMinutes),
+    queryFn: async () => (await api.get<{ id: string; name: string; version: number }[]>(
+      `/approval-tasks/${task.id}/committee_minutes/`,
+    )).data,
+  });
+  const selectedMinutes = minutesId || (minutes.data?.length === 1 ? minutes.data[0].id : "");
 
   const { data: rejectReasons } = useQuery({
     queryKey: ["reject-reasons"],
@@ -71,6 +90,7 @@ export function DecisionPanel({
       returnToSubmitter?: boolean;
     }) => {
       const payload: Record<string, unknown> = { decision, comment };
+      if (needsMinutes && decision === "APPROVED" && selectedMinutes) payload.committee_minutes_id = selectedMinutes;
       if (task.is_committee && participants.length) payload.committee_record = { participants };
       if (opinion) payload.opinion = opinion;
       if (isCredit && decision === "APPROVED" && amount) {
@@ -82,11 +102,10 @@ export function DecisionPanel({
       if (decision === "RETURNED" && returnToSubmitter) {
         payload.return_to_submitter = true;
       }
-      if (isCredit && opinion === "FAVORABLE_SOUS_RESERVE") {
-        payload.reserves = reservesText
-          .split("\n")
-          .map((l) => l.trim())
-          .filter(Boolean);
+      if (isCredit && decision === "APPROVED" && opinion === "FAVORABLE_SOUS_RESERVE") {
+        payload.reserves = reserves.map(({ description, stage, due_date, expected_evidence }) => ({
+          description: description.trim(), stage, due_date: due_date || null, expected_evidence,
+        }));
       }
       return (await api.post(`/approval-tasks/${task.id}/decide/`, payload)).data;
     },
@@ -137,7 +156,7 @@ export function DecisionPanel({
       if (
         isCredit &&
         opinion === "FAVORABLE_SOUS_RESERVE" &&
-        !reservesText.trim()
+        (!reserves.length || reserves.some((row) => !row.description.trim()))
       ) {
         setError("Les réserves sont obligatoires pour un avis favorable sous réserve.");
         return;
@@ -173,7 +192,18 @@ export function DecisionPanel({
     <div className="decision-panel">
       {task.is_committee && <div className="stack">
         <p className="subsection-label">Comité : quorum {task.committee_quorum ?? 1} hors conflits d'intérêts</p>
-        <p className="muted small">Retranscrire les présences et votes du comité.{isCredit && task.committee_pv_required !== false ? " Le PV doit être déposé au dossier avant validation." : ""}</p>
+        <p className="muted small">Retranscrire les présences et votes du comité.</p>
+        {needsMinutes && <div>
+          <label className="field"><span>Procès-verbal de cette séance</span>
+            <select value={selectedMinutes} onChange={(event) => setMinutesId(event.target.value)}>
+              <option value="">Sélectionner le PV</option>
+              {minutes.data?.map((doc) => <option key={doc.id} value={doc.id}>{doc.name} · v{doc.version}</option>)}
+            </select>
+          </label>
+          {minutes.isError ? <p className="form-error">Chargement des procès-verbaux impossible.</p>
+            : minutes.data?.length === 0 && <p className="muted small">Déposez le PV de cette séance au dossier, puis actualisez la liste.</p>}
+          <button className="btn btn-ghost btn-sm" type="button" onClick={() => minutes.refetch()}>Actualiser les PV</button>
+        </div>}
         <p className="muted small">{task.committee_majority === "QUALIFIED" ? `Majorité qualifiée : au moins ${task.committee_majority_numerator}/${task.committee_majority_denominator}` : task.committee_majority === "UNANIMOUS" ? "Unanimité" : "Majorité stricte : plus de la moitié"} · Abstentions {task.committee_abstentions === "EXCLUDE" ? "exclues" : "incluses"} dans la base de calcul. Les personnes en conflit ne comptent ni dans le quorum ni dans la majorité.</p>
         {participants.map((participant, index) => <div className="form-grid two-col" key={index}>
           <label className="field"><span>Participant</span><select value={participant.user} onChange={(event) => setParticipants(participants.map((row, i) => i === index ? { ...row, user: event.target.value } : row))}><option value="">Choisir</option>{colleagues.data?.map((person) => <option key={person.id} value={person.id}>{person.display_name}{person.id === user?.id ? " (vous)" : ""}</option>)}</select></label>
@@ -229,15 +259,23 @@ export function DecisionPanel({
       </fieldset>
 
       {isCredit && opinion === "FAVORABLE_SOUS_RESERVE" && (
-        <label className="field">
-          <span>Réserves / conditions * (une par ligne)</span>
-          <textarea
-            rows={3}
-            placeholder="Ex. Fournir garantie complémentaire&#10;Domicilier le salaire"
-            value={reservesText}
-            onChange={(e) => setReservesText(e.target.value)}
-          />
-        </label>
+        <div className="stack">
+          {reserves.map((row) => <fieldset key={row.id}>
+            <legend>Réserve</legend>
+            <label className="field"><span>Condition *</span>
+              <textarea value={row.description} onChange={(event) => editReserve(row.id, "description", event.target.value)} />
+            </label>
+            <div className="form-grid two-col">
+              <label className="field"><span>Stade de contrôle</span><select value={row.stage} onChange={(event) => editReserve(row.id, "stage", event.target.value)}>
+                {Object.entries(WORKFLOW_LABELS.condition_stage).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select></label>
+              <label className="field"><span>Date limite</span><input type="date" value={row.due_date} onChange={(event) => editReserve(row.id, "due_date", event.target.value)} /></label>
+            </div>
+            <label className="field"><span>Justificatif attendu</span><input maxLength={500} value={row.expected_evidence} onChange={(event) => editReserve(row.id, "expected_evidence", event.target.value)} /></label>
+            {reserves.length > 1 && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReserves(reserves.filter((item) => item.id !== row.id))}>Retirer la réserve</button>}
+          </fieldset>)}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReserves([...reserves, { id: nextReserve.current++, ...emptyReserve }])}>Ajouter une réserve</button>
+        </div>
       )}
 
       <div className="form-grid two-col">
@@ -246,11 +284,15 @@ export function DecisionPanel({
             <span>Montant proposé (en cas de validation)</span>
             <input
               type="number"
-              min={0}
+              min={0.01}
+              step="0.01"
               placeholder={String(currentProposed)}
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
             />
+            {amount && Number(amount) !== Number(currentProposed) && (
+              <small>Si le montant relève d’un autre circuit, les avis seront repris dans le circuit compétent.</small>
+            )}
           </label>
         ) : (
           <div />

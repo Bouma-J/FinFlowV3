@@ -47,6 +47,7 @@ export function SuretyEngagementActions({
     qc.invalidateQueries({ queryKey: ["surety-engagements"] });
     qc.invalidateQueries({ queryKey: ["sureties"] });
     qc.invalidateQueries({ queryKey: ["credit-readiness"] });
+    qc.invalidateQueries({ queryKey: ["collateral-summary"] });
     qc.invalidateQueries({ queryKey: ["generated-contracts"] });
   }
 

@@ -2,9 +2,11 @@ import json
 from copy import copy
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.utils import timezone
 
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from .models import Client, ClientPhone
 
@@ -71,6 +73,12 @@ class ClientSerializer(serializers.ModelSerializer):
     phones = ClientPhoneSerializer(many=True, read_only=True)
     additional_phones = PhonesInputField(write_only=True, required=False)
     configuration_application = serializers.UUIDField(write_only=True, required=False)
+    independent_review = serializers.BooleanField(write_only=True, required=False)
+    kyc_reviewer = serializers.SerializerMethodField()
+
+    def get_kyc_reviewer(self, client):
+        reviewer = client.kyc_reviewed_by
+        return (reviewer.get_full_name() or reviewer.username) if reviewer else None
 
     def get_fields(self):
         fields = super().get_fields()
@@ -116,7 +124,7 @@ class ClientSerializer(serializers.ModelSerializer):
             "cbs_point_of_service_name", "cbs_external_id",
             "cbs_context", "cbs_message", "cbs_synced_at", "cbs_situation",
             # KYC / statut
-            "kyc_status", "kyc_validated_at", "is_active", "custom_fields", "configuration_application",
+            "kyc_status", "kyc_validated_at", "kyc_reviewer", "independent_review", "is_active", "custom_fields", "configuration_application",
             "created_at", "updated_at",
         ]
         read_only_fields = [
@@ -173,9 +181,10 @@ class ClientSerializer(serializers.ModelSerializer):
                 )
         from apps.common.tenancy import get_current_tenant_id
         from apps.configuration.forms_catalog import validate_custom_values
-        from .compliance import client_configuration, dossier_configuration, kyc_failures
+        from .compliance import client_configuration, dossier_configuration
 
         configuration_application = attrs.pop("configuration_application", None)
+        request_review = attrs.pop("independent_review", False)
         candidate = copy(self.instance) if self.instance else Client(tenant_id=get_current_tenant_id())
         for key, value in attrs.items():
             if key != "additional_phones":
@@ -196,14 +205,49 @@ class ClientSerializer(serializers.ModelSerializer):
             except DjangoValidationError as exc:
                 raise serializers.ValidationError({"custom_fields": exc.messages}) from exc
             candidate.custom_fields = attrs["custom_fields"]
+        self._validate_kyc(attrs, candidate, config, request_review)
+        return attrs
+
+    def _validate_kyc(self, attrs, candidate, config, request_review):
+        from .compliance import kyc_failures, prepared_kyc_fields
+
+        previous = self.instance
+        user = getattr(self.context.get("request"), "user", None)
+        evidence_changed = previous is None or any(
+            isinstance(value, UploadedFile) or value != getattr(previous, key)
+            for key, value in attrs.items() if key not in {"kyc_status", "additional_phones"}
+        )
+        if previous is not None and "additional_phones" in attrs and not evidence_changed:
+            old = sorted(previous.phones.values_list("number", "label"))
+            new = sorted((phone["number"], phone.get("label", "")) for phone in attrs["additional_phones"])
+            evidence_changed = old != new
+        validating = attrs.get("kyc_status") == "VALIDATED"
+        if evidence_changed:
+            for field, value in prepared_kyc_fields(candidate, user).items():
+                setattr(candidate, field, value)
+                attrs[field] = value
+        strict = config["kyc"].get("independent_review", False)
+        giving_visa = request_review or (strict and validating)
+        if giving_visa:
+            if not user or not user.has_perm("clients.validate_client_kyc"):
+                raise PermissionDenied("Le droit de visa KYC indépendant est requis.")
+            if evidence_changed or not previous.kyc_prepared_by_id or user.pk in (previous.kyc_prepared_by_id, previous.created_by_id):
+                raise serializers.ValidationError({"kyc_status": "Le visa doit être donné par une personne distincte de celle qui a créé ou préparé la fiche, après enregistrement des pièces."})
+            attrs["kyc_status"] = candidate.kyc_status = "VALIDATED"
+            attrs["kyc_reviewed_by"] = candidate.kyc_reviewed_by = user
+        elif candidate.kyc_status == "VALIDATED" and strict and not candidate.kyc_reviewed_by_id:
+            attrs["kyc_status"] = candidate.kyc_status = "PENDING"
         if candidate.kyc_status == "VALIDATED":
-            if not self.instance or self.instance.kyc_status != "VALIDATED" or attrs.get("kyc_status") == "VALIDATED":
+            legacy_validation = validating and not candidate.kyc_reviewed_by_id
+            if giving_visa or legacy_validation or not previous or previous.kyc_status != "VALIDATED":
                 candidate.kyc_validated_at = timezone.localdate()
                 attrs["kyc_validated_at"] = candidate.kyc_validated_at
             failures = kyc_failures(candidate, configuration=config)
             if failures:
                 raise serializers.ValidationError({"kyc_status": failures})
-        return attrs
+        else:
+            attrs["kyc_reviewed_by"] = None
+            attrs["kyc_validated_at"] = None
 
     def _sync_phones(self, client, phones):
         for entry in phones:

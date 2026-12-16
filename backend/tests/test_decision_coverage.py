@@ -155,6 +155,7 @@ def test_credit_under_threshold_is_decided_by_the_agency_step(
         application = CreditApplication.objects.create(
             tenant=tenant_a, reference="COV-1", client=client_a,
             product=product_a, amount_requested=Decimal("1500000"),
+            purpose_type="CONSUMPTION",
             duration_months=12, risk_level=1, submitted_by=submitter,
         )
         FinancialAnalysis.objects.create(

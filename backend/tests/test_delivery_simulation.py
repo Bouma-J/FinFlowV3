@@ -161,6 +161,31 @@ def test_financial_capacity_uses_exact_same_conventions(tenant_a, product_a, cli
 
 
 @pytest.mark.django_db
+def test_forecast_calendar_uses_dossier_amount_and_includes_quiet_months(tenant_a, product_a, client_a):
+    from apps.accounts.models import User
+    from apps.common.tenancy import tenant_context
+    from apps.credits.models import CreditApplication, FinancialAnalysis
+    from apps.credits.views import CreditApplicationViewSet
+    from rest_framework.test import APIRequestFactory, force_authenticate
+
+    actor = User.objects.create_superuser(username="forecast-calendar", password="test", tenant=tenant_a)
+    with tenant_context(tenant_a.pk):
+        app = CreditApplication.objects.create(
+            tenant=tenant_a, client=client_a, product=product_a, amount_requested=Decimal("100000"),
+            amount_proposed=Decimal("90000"), interest_rate=Decimal("0"), duration_months=3, created_by=actor,
+            periodicity="MONTHLY", repayment_mechanism="BULLET", first_due_date=date(2026, 2, 1),
+        )
+        request = APIRequestFactory().get("/", {"analysis_date": "2026-01-01"}, HTTP_X_TENANT_ID=str(tenant_a.pk))
+        force_authenticate(request, actor)
+        response = CreditApplicationViewSet.as_view({"get": "forecast_calendar"})(request, pk=app.pk)
+        assert response.status_code == 200, response.data
+        assert [row["month"] for row in response.data] == ["2026-02", "2026-03", "2026-04"]
+        assert [Decimal(row["new_service"]) for row in response.data[:2]] == [0, 0]
+        analysis = FinancialAnalysis(application=app, analysis_date=date(2026, 1, 1))
+        assert Decimal(response.data[-1]["new_service"]) == analysis._compute_loan_schedule()[-1]["total"]
+
+
+@pytest.mark.django_db
 def test_simulation_endpoint_uses_published_conventions(tenant_a, product_a):
     from django.contrib.auth.models import Permission
     from django.utils import timezone

@@ -54,6 +54,29 @@ def missing_required_contracts(application) -> list[str]:
     ]
 
 
+def surety_contract_matches(contract, engagement):
+    from .context import fmt_money, surety_terms
+
+    if contract.application_id != engagement.application_id or contract.surety_engagement_id != engagement.pk:
+        return False
+    context = contract.context_snapshot or {}
+    if "surety_terms" in context:
+        return context["surety_terms"] == surety_terms(engagement)
+    # Les versions historiques contiennent les variables réellement rendues.
+    return (
+        context.get("caution_montant") == fmt_money(engagement.amount)
+        and context.get("caution_nom_complet") == engagement.surety.display_name
+        and context.get("caution_type_engagement_code") == engagement.engagement_type
+    )
+
+
+def assert_surety_contract_current(contract, engagement):
+    from rest_framework.exceptions import ValidationError
+
+    if not surety_contract_matches(contract, engagement):
+        raise ValidationError("Le montant ou les conditions de la caution ont changé ou ne sont pas vérifiables. Régénérez le cautionnement.")
+
+
 def missing_surety_signed_contracts(application) -> list[str]:
     """
     Engagements de caution actifs sans contrat de cautionnement signé.
@@ -77,7 +100,7 @@ def missing_surety_signed_contracts(application) -> list[str]:
             application=application,
             status=SuretyEngagement.Status.ACTIVE,
         )
-        .select_related("surety")
+        .select_related("surety", "application")
         .prefetch_related("generated_contracts")
     )
     for eng in engagements:
@@ -87,6 +110,8 @@ def missing_surety_signed_contracts(application) -> list[str]:
             missing.append(f"Cautionnement — {label} (non généré)")
         elif policy.require_surety_signed_contracts and (gc.status != GeneratedContract.Status.SIGNED or not gc.signed_file):
             missing.append(f"Cautionnement — {label} (non signé)")
+        elif not surety_contract_matches(gc, eng):
+            missing.append(f"Cautionnement — {label} (montant, caution ou conditions à vérifier, nouvel acte requis)")
     return missing
 
 

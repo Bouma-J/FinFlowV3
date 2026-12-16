@@ -97,7 +97,7 @@ const TEXT_KEYS = [
   "document_validity_date", "address",
   "expertise_date", "expertise_firm", "expert_name", "expertise_reference",
   "value_to_consider",
-  "occupancy_status", "mortgage_rank", "prior_lien_amount",
+  "occupancy_status", "mortgage_rank", "prior_lien_amount", "lien_valuation_basis", "realization_costs",
   "insurance_reference", "insured_amount", "insurance_end_date",
   // Gage — moyen roulant
   "chassis_number", "engine_number", "brand", "model_name", "registration",
@@ -136,6 +136,8 @@ const FIELD_LABELS: Record<string, string> = {
   occupancy_status: "Statut d'occupation",
   mortgage_rank: "Rang de l'hypothèque",
   prior_lien_amount: "Montant des inscriptions antérieures",
+  lien_valuation_basis: "Base de la valeur à considérer",
+  realization_costs: "Frais de réalisation estimés",
   insurance_reference: "Référence d'assurance",
   insured_amount: "Montant assuré",
   insurance_end_date: "Fin de l'assurance",
@@ -369,7 +371,7 @@ export function GuaranteeForm({
         if (applicationId) fd.append("application", applicationId);
       }
       const alwaysSent = new Set<TextKey>([
-        "mortgage_rank", "prior_lien_amount", "insurance_reference", "insured_amount", "insurance_end_date",
+        "mortgage_rank", "prior_lien_amount", "lien_valuation_basis", "realization_costs", "insurance_reference", "insured_amount", "insurance_end_date",
       ]);
       for (const key of TEXT_KEYS) {
         if (
@@ -988,7 +990,7 @@ function MortgageSection({
           />
           <Text label="Valeur à considérer (XOF)" type="number" value={text.value_to_consider} onChange={set("value_to_consider")} />
           <label className="field">
-            <span>Taux de couverture (auto)</span>
+            <span>Valeur à considérer / montant du crédit</span>
             <input
               className="readonly"
               readOnly
@@ -998,6 +1000,11 @@ function MortgageSection({
           <Select label="Statut d'occupation" value={text.occupancy_status} onChange={set("occupancy_status")} options={OCCUPANCY} />
           <Select label="Rang de l'hypothèque" value={text.mortgage_rank} onChange={set("mortgage_rank")} options={MORTGAGE_RANKS} />
           <Text label="Montant des inscriptions antérieures" type="number" value={text.prior_lien_amount} onChange={set("prior_lien_amount")} />
+          <Select label="Base de la valeur à considérer" value={text.lien_valuation_basis} onChange={set("lien_valuation_basis")} options={[
+            { value: "GROSS", label: "Avant inscriptions antérieures" },
+            { value: "NET", label: "Inscriptions antérieures déjà déduites" },
+          ]} />
+          <Text label="Frais de réalisation estimés" type="number" value={text.realization_costs} onChange={set("realization_costs")} />
           <InsuranceFields text={text} set={set} isInsured={isInsured} setIsInsured={setIsInsured} />
         </div>
       </Card>

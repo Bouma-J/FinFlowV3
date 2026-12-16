@@ -1,3 +1,5 @@
+from django.db import transaction
+from django.db.models import Sum
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -93,18 +95,26 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
                 f"dossier « {application.get_status_display()} »."
             )
 
+    def _check_ceiling(self, surety, amount, engagement_id=None):
+        locked = Surety.objects.select_for_update().get(pk=surety.pk)
+        if locked.commitment_ceiling:
+            others = locked.engagements.exclude(pk=engagement_id).filter(
+                status__in=(SuretyEngagement.Status.ACTIVE, SuretyEngagement.Status.CALLED)
+            ).aggregate(total=Sum("amount"))["total"] or 0
+            if amount > locked.commitment_ceiling - others:
+                raise ValidationError("Le montant dépasse le plafond disponible de la caution.")
+
+    @transaction.atomic
     def perform_create(self, serializer):
-        surety = serializer.validated_data["surety"]
         amount = serializer.validated_data["amount"]
         application = serializer.validated_data.get("application")
         self._assert_application_allows_collateral(application)
-        if surety.commitment_ceiling and amount > surety.available_ceiling:
-            raise ValidationError(
-                "Le montant dépasse le plafond disponible de la caution."
-            )
+        self._check_ceiling(serializer.validated_data["surety"], amount)
         serializer.save()
 
+    @transaction.atomic
     def perform_update(self, serializer):
+        serializer.instance = SuretyEngagement.objects.select_for_update().get(pk=serializer.instance.pk)
         application = serializer.validated_data.get(
             "application", serializer.instance.application
         )
@@ -115,17 +125,17 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
         surety = serializer.validated_data.get(
             "surety", serializer.instance.surety
         )
-        if surety.commitment_ceiling:
-            other = surety.total_committed
-            if serializer.instance.status in (
-                SuretyEngagement.Status.ACTIVE,
-                SuretyEngagement.Status.CALLED,
-            ):
-                other = other - serializer.instance.amount
-            if amount > (surety.commitment_ceiling - other):
-                raise ValidationError(
-                    "Le montant dépasse le plafond disponible de la caution."
-                )
+        previous = serializer.instance
+        if previous.status != SuretyEngagement.Status.RELEASED:
+            self._check_ceiling(surety, amount, previous.pk)
+        if (amount != previous.amount or surety.pk != previous.surety_id
+            or application.pk != previous.application_id
+            or serializer.validated_data.get("engagement_type", previous.engagement_type) != previous.engagement_type):
+            from apps.contracts.models import GeneratedContract
+            previous.generated_contracts.exclude(status=GeneratedContract.Status.CANCELLED).update(
+                status=GeneratedContract.Status.CANCELLED
+            )
+            serializer.validated_data["signed_date"] = None
         super().perform_update(serializer)
 
     @action(detail=True, methods=["post"])

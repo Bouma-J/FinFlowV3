@@ -32,6 +32,21 @@ def app(tenant_a, client_a, product_a):
             duration_months=12, interest_rate=10, decision_date=timezone.now().date())
 
 
+def test_pending_mortgage_must_remain_attached_after_approval(tenant_a, app):
+    from apps.guarantees.models import Guarantee
+
+    with tenant_context(tenant_a.pk):
+        mortgage = Guarantee.objects.create(tenant=tenant_a, client=app.client, application=app,
+            reference="G-APP", guarantee_type="MORTGAGE", status="PENDING")
+        freeze_approval(app)
+        mortgage.status = "ACTIVE"
+        mortgage.save(update_fields=["status"])
+        assert not any("garantie" in msg.lower() for msg in setup_checks(app))
+        mortgage.application = None
+        mortgage.save(update_fields=["application"])
+        assert any("garantie en attente" in msg for msg in setup_checks(app))
+
+
 def test_contract_requirement_and_signature_switches(tenant_a, app):
     with tenant_context(tenant_a.pk):
         template = ContractTemplate.objects.create(tenant=tenant_a, name="Prêt", is_required=True)

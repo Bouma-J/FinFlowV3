@@ -294,6 +294,7 @@ def submit_application(application, user):
     from .instruction_policy import (
         assert_policy_submit_gates,
         assert_product_bounds,
+        financing_purpose_error,
     )
     from .models import FinancialAnalysis
     from .risk import risk_level_from_analysis
@@ -336,6 +337,9 @@ def submit_application(application, user):
     refresh_reference_analysis(application)
     reference = assert_analysis_ready_for_submission(application)
     assert_policy_submit_gates(application)
+    purpose_error = financing_purpose_error(application)
+    if purpose_error:
+        raise WorkflowError(purpose_error)
     from .eligibility import assert_configured_rules
 
     assert_configured_rules(application, "SUBMIT")

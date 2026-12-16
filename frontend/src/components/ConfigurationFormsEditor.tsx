@@ -39,6 +39,16 @@ export function ConfigurationFormsEditor({ value, catalogue, disabled, onChange 
       </details>
     </Card>
     <Card title="Exigences KYC"><p className="muted">Les exigences s'appliquent à la validation KYC et aux contrôles du dossier selon la clientèle, l'agence et le produit. La fiche client seule utilise le contexte sans produit.</p>
+      <label className="field"><span>Visa KYC indépendant</span>
+        <select disabled={disabled} value={kyc.independent_review === undefined ? "" : String(kyc.independent_review)} onChange={(event) => {
+          const next = { ...kyc };
+          if (event.target.value === "") delete next.independent_review;
+          else next.independent_review = event.target.value === "true";
+          onChange({ ...value, kyc: next });
+        }}>
+          <option value="">Hériter</option><option value="true">Obligatoire</option><option value="false">Facultatif</option>
+        </select>
+      </label>
       {(["required_fields", "required_documents"] as const).map((key) => <details key={key}><summary>{key === "required_fields" ? "Informations obligatoires" : "Pièces obligatoires"}</summary><div className="form-grid two-col">
         {(key === "required_fields" ? catalogue.kyc_fields : catalogue.kyc_documents).map((field) => <label className="checkbox-line" key={field.key}><input type="checkbox" disabled={disabled} checked={kyc[key]?.includes(field.key) || false}
           onChange={(event) => onChange({ ...value, kyc: { ...kyc, [key]: event.target.checked ? [...(kyc[key] || []), field.key] : (kyc[key] || []).filter((item) => item !== field.key) } })} />{field.label}</label>)}

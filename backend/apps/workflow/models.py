@@ -304,6 +304,10 @@ class ApprovalTask(TenantScopedModel):
     decision_comment = models.TextField("commentaire de décision", blank=True)
     decision_snapshot = models.JSONField(default=dict, blank=True)
     committee_record = models.JSONField(default=dict, blank=True)
+    committee_minutes = models.OneToOneField(
+        "documents.Document", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="committee_task", verbose_name="procès-verbal de la séance",
+    )
     proposed_amount = models.DecimalField(
         "montant proposé à cette étape", max_digits=18, decimal_places=2,
         null=True, blank=True,
@@ -338,14 +342,18 @@ class ApprovalCondition(TenantScopedModel):
     """Réserve émise lors d'un avis favorable sous réserve.
 
     Cycle de vie : PENDING → LIFTED (par le chargé de dossier) → VALIDATED
-    (par l'émetteur de la réserve). Tant qu'une réserve n'est pas validée,
-    le dossier reste en cours de validation.
+    (par l'émetteur). Le stade détermine l'étape à laquelle elle est exigée.
     """
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "En attente de levée"
         LIFTED = "LIFTED", "Levée — en attente de validation"
         VALIDATED = "VALIDATED", "Validée"
+
+    class Stage(models.TextChoices):
+        APPROVAL = "APPROVAL", "Avant accord"
+        DISBURSEMENT = "DISBURSEMENT", "Avant mise en place"
+        MONITORING = "MONITORING", "Suivi après mise en place"
 
     application = models.ForeignKey(
         "credits.CreditApplication",
@@ -360,6 +368,15 @@ class ApprovalCondition(TenantScopedModel):
         verbose_name="tâche d'origine",
     )
     description = models.TextField("description de la réserve")
+    stage = models.CharField("stade de contrôle", max_length=20, choices=Stage.choices, default=Stage.APPROVAL)
+    due_date = models.DateField("date limite", null=True, blank=True)
+    expected_evidence = models.CharField("justificatif attendu", max_length=500, blank=True)
+    responsible = models.ForeignKey(
+        "accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="assigned_credit_conditions",
+    )
+    evidence_document = models.ForeignKey(
+        "documents.Document", null=True, blank=True, on_delete=models.PROTECT, related_name="credit_conditions",
+    )
     status = models.CharField(
         max_length=20, choices=Status.choices, default=Status.PENDING
     )
@@ -399,3 +416,24 @@ class ApprovalCondition(TenantScopedModel):
 
     def __str__(self):
         return f"{self.description[:60]} — {self.get_status_display()}"
+
+    @property
+    def is_current_cycle(self):
+        cycle = self.task.instance
+        if cycle.status in (WorkflowInstance.Status.REJECTED, WorkflowInstance.Status.RETURNED, WorkflowInstance.Status.CANCELLED):
+            return False
+        if cycle.status == WorkflowInstance.Status.APPROVED and self.application.status in ("DRAFT", "RETURNED", "CANCELLED"):
+            return False
+        if not hasattr(self, "latest_cycle_id"):
+            from .services import latest_credit_cycle
+            latest = latest_credit_cycle(self.application)
+            self.latest_cycle_id = latest.pk if latest else None
+        return self.latest_cycle_id == cycle.pk
+
+    @property
+    def actionable_cycle(self):
+        state = self.task.instance.status
+        return self.is_current_cycle and (
+            state in (WorkflowInstance.Status.IN_PROGRESS, WorkflowInstance.Status.AWAITING_CONDITIONS)
+            or (state == WorkflowInstance.Status.APPROVED and self.stage != self.Stage.APPROVAL)
+        )

@@ -319,6 +319,9 @@ class ApprovalTaskSerializer(serializers.ModelSerializer):
 
 
 class ApprovalConditionSerializer(serializers.ModelSerializer):
+    responsible_display = serializers.SerializerMethodField()
+    evidence_document_display = serializers.CharField(source="evidence_document.name", default="", read_only=True)
+    cycle_status = serializers.CharField(source="task.instance.status", read_only=True)
     issued_by_display = serializers.SerializerMethodField()
     lifted_by_display = serializers.SerializerMethodField()
     validated_by_display = serializers.SerializerMethodField()
@@ -329,6 +332,10 @@ class ApprovalConditionSerializer(serializers.ModelSerializer):
     def get_issued_by_display(self, obj):
         return str(obj.issued_by) if obj.issued_by_id else ""
 
+    def get_responsible_display(self, obj):
+        person = obj.responsible or obj.application.submitted_by or obj.application.created_by
+        return str(person) if person else ""
+
     def get_lifted_by_display(self, obj):
         return str(obj.lifted_by) if obj.lifted_by_id else ""
 
@@ -338,8 +345,9 @@ class ApprovalConditionSerializer(serializers.ModelSerializer):
     class Meta:
         model = ApprovalCondition
         fields = [
-            "id", "application", "task", "step_name", "description", "status",
-            "issued_by", "issued_by_display", "issued_at",
+            "id", "application", "task", "step_name", "description", "status", "cycle_status", "is_current_cycle",
+            "issued_by", "issued_by_display", "issued_at", "stage", "due_date",
+            "responsible", "responsible_display", "expected_evidence", "evidence_document", "evidence_document_display",
             "lifted_by", "lifted_by_display", "lifted_at", "lift_comment",
             "validated_by", "validated_by_display", "validated_at",
             "validation_comment", "can_lift", "can_validate", "created_at",
@@ -348,7 +356,7 @@ class ApprovalConditionSerializer(serializers.ModelSerializer):
 
     def get_can_lift(self, obj):
         request = self.context.get("request")
-        if not request or not request.user.is_authenticated:
+        if not request or not request.user.is_authenticated or not obj.actionable_cycle:
             return False
         user = request.user
         app = obj.application
@@ -356,12 +364,12 @@ class ApprovalConditionSerializer(serializers.ModelSerializer):
             return obj.status == ApprovalCondition.Status.PENDING
         return (
             obj.status == ApprovalCondition.Status.PENDING
-            and user.id in {app.submitted_by_id, app.created_by_id}
+            and user.id in {app.submitted_by_id, app.created_by_id, obj.responsible_id}
         )
 
     def get_can_validate(self, obj):
         request = self.context.get("request")
-        if not request or not request.user.is_authenticated:
+        if not request or not request.user.is_authenticated or not obj.actionable_cycle:
             return False
         user = request.user
         if obj.status != ApprovalCondition.Status.LIFTED:
@@ -384,8 +392,21 @@ class WorkflowInstanceSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class ReserveInputSerializer(serializers.Serializer):
+    description = serializers.CharField(max_length=2000)
+    stage = serializers.ChoiceField(choices=ApprovalCondition.Stage.choices, required=False)
+    due_date = serializers.DateField(required=False, allow_null=True)
+    expected_evidence = serializers.CharField(max_length=500, required=False, allow_blank=True)
+
+    def to_internal_value(self, data):
+        if isinstance(data, str):
+            data = {"description": data}
+        return super().to_internal_value(data)
+
+
 class DecisionSerializer(serializers.Serializer):
     committee_record = serializers.JSONField(required=False)
+    committee_minutes_id = serializers.UUIDField(required=False)
     decision = serializers.ChoiceField(
         choices=["APPROVED", "REJECTED", "RETURNED"]
     )
@@ -399,15 +420,11 @@ class DecisionSerializer(serializers.Serializer):
         allow_blank=True,
     )
     comment = serializers.CharField(required=False, allow_blank=True)
-    reserves = serializers.ListField(
-        child=serializers.CharField(max_length=2000),
-        required=False,
-        allow_empty=True,
-    )
+    reserves = ReserveInputSerializer(many=True, required=False)
     reject_reason = serializers.UUIDField(required=False, allow_null=True)
     proposed_amount = serializers.DecimalField(
         max_digits=18, decimal_places=2, required=False, allow_null=True,
-        min_value=Decimal("0"),
+        min_value=Decimal("0.01"),
     )
     # Pour un renvoi (RETURNED) : True = renvoyer directement au soumissionnaire
     # (le dossier repasse en correction) ; False/absent = renvoyer à l'étape
@@ -417,3 +434,7 @@ class DecisionSerializer(serializers.Serializer):
 
 class ConditionActionSerializer(serializers.Serializer):
     comment = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class ConditionLiftSerializer(ConditionActionSerializer):
+    evidence_document = serializers.UUIDField(required=False, allow_null=True)

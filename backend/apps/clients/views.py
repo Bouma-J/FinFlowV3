@@ -1,6 +1,7 @@
 import mimetypes
 import os
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 
 from django.http import FileResponse, HttpResponse
 from rest_framework.decorators import action
@@ -71,7 +72,7 @@ class ClientViewSet(AgencyScopedViewSet):
     Écriture : reste limitée au périmètre data_scope (agence / propre).
     """
 
-    queryset = Client.objects.select_related("agency").all()
+    queryset = Client.objects.select_related("agency", "kyc_reviewed_by").all()
     serializer_class = ClientSerializer
     enforce_model_permissions = True
     action_perms = {
@@ -140,6 +141,8 @@ class ClientViewSet(AgencyScopedViewSet):
     def get_queryset(self):
         # TenantContextMixin uniquement (pas le filtre agence/propre).
         qs = super(AgencyScopedMixin, self).get_queryset()
+        if self.action in ("update", "partial_update"):
+            qs = qs.select_for_update(of=("self",))
         if self.action != "list":
             qs = qs.prefetch_related("phones")
         if getattr(self, "action", None) in self.TENANT_READ_ACTIONS:
@@ -150,6 +153,10 @@ class ClientViewSet(AgencyScopedViewSet):
                 qs, user, self.agency_field, self.owner_field
             )
         return qs
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
 
     def _serve_client_file(self, pk, field: str):
         label = FILE_FIELD_LABELS.get(field, "document")

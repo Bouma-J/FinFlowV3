@@ -169,6 +169,7 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
   expect((await contextResponse).status()).toBe(200);
 
   await page.getByLabel("Montant demandé").fill("250000");
+  await page.getByLabel("Type de besoin").selectOption("CONSUMPTION");
   await page.getByLabel("Durée du crédit (mois)").fill("12");
   const createResponse = page.waitForResponse((response) =>
     isApiResponse(response, "/credit-applications/", "POST"),
@@ -299,10 +300,6 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
   await expect(readySection.locator(".form-section-title")).toHaveText("Préparation à la soumission");
   await readySection.locator(".form-section-head").click();
   await expect(readySection.getByText("Le dossier peut être soumis au circuit.")).toBeVisible();
-  const workflowResponse = page.waitForResponse((response) => {
-    return isApiResponse(response, "/workflow-instances/")
-      && new URL(response.url()).searchParams.get("object_id") === createdApplication.id;
-  });
   const submitResponse = page.waitForResponse((response) =>
     isApiResponse(response, `/credit-applications/${createdApplication.id}/submit/`, "POST"),
   );
@@ -313,14 +310,12 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
     id: createdApplication.id,
     status: "IN_APPROVAL",
   });
-  const workflowCreated = await workflowResponse;
-  expect(workflowCreated.status(), "le circuit d'approbation doit être relisible").toBe(200);
-  const workflow = await workflowCreated.json() as {
+  const workflow = await browserApiGet<{
     results: Array<{
       status: string;
       tasks: Array<{ id: string; status: string; step_kind: string; step_order: number }>;
     }>;
-  };
+  }>(page, `/workflow-instances/?object_id=${createdApplication.id}`);
   expect(workflow.results).toHaveLength(1);
   expect(workflow.results[0]).toMatchObject({ status: "IN_PROGRESS" });
   const consultantTask = workflow.results[0].tasks.find((task) => task.status === "PENDING" && task.step_order === 1);
@@ -353,9 +348,8 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
     my_step_order: 1,
   });
   await page.locator(".valid-card").filter({ hasText: createdApplication.reference }).click();
-  await expect(page.getByRole("button", { name: "Décision à rendre" })).toBeVisible();
-  await page.getByRole("button", { name: "Décision à rendre" }).click();
-  await page.getByLabel("Favorable", { exact: true }).check();
+  await expect(page).toHaveURL(new RegExp(`/dossiers/${createdApplication.id}$`));
+  await page.locator("#sec-decision").getByLabel("Favorable", { exact: true }).check();
   const analystDecisionResponse = page.waitForResponse((response) =>
     isApiResponse(response, `/approval-tasks/${consultantTask!.id}/decide/`, "POST"),
   );
@@ -390,14 +384,10 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
     my_step_order: managerTask!.step_order,
   });
   await page.locator(".valid-card").filter({ hasText: createdApplication.reference }).click();
-  await expect(page.getByRole("button", { name: "Décision à rendre" })).toBeVisible();
-  await page.getByRole("button", { name: "Décision à rendre" }).click();
-  await page.getByLabel("Favorable", { exact: true }).check();
+  await expect(page).toHaveURL(new RegExp(`/dossiers/${createdApplication.id}$`));
+  await page.locator("#sec-decision").getByLabel("Favorable", { exact: true }).check();
   const managerDecisionResponse = page.waitForResponse((response) =>
     isApiResponse(response, `/approval-tasks/${managerTask!.id}/decide/`, "POST"),
-  );
-  const finalApplicationResponse = page.waitForResponse((response) =>
-    isApiResponse(response, `/credit-applications/${createdApplication.id}/`),
   );
   await page.getByRole("button", { name: "Valider et transmettre" }).click();
   const managerDecision = await managerDecisionResponse;
@@ -408,8 +398,8 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
   };
   expect(approvedWorkflow.status).toBe("APPROVED");
   expect(approvedWorkflow.tasks.every((task) => task.status === "APPROVED")).toBe(true);
-  const finalApplication = await finalApplicationResponse;
-  expect(await finalApplication.json()).toMatchObject({
+  const finalApplication = await browserApiGet(page, `/credit-applications/${createdApplication.id}/`);
+  expect(finalApplication).toMatchObject({
     id: createdApplication.id,
     status: "APPROVED",
   });

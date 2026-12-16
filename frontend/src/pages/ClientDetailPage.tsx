@@ -35,6 +35,7 @@ import { useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "@/api/client";
+import { apiErrorMessage } from "@/utils/apiError";
 import {
   CLIENT_LABELS,
   type AuditLog,
@@ -755,11 +756,20 @@ export function ClientDetailPage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const canChange = hasPerm(user, "clients.change_client");
   const canDelete = hasPerm(user, "clients.delete_client");
+  const canReview = canChange && hasPerm(user, "clients.validate_client_kyc");
 
   const { data: c, isLoading, isError, refetch } = useQuery({
     queryKey: ["client", id],
     queryFn: async () => (await api.get<Client>(`/clients/${id}/`)).data,
     enabled: !!id,
+  });
+
+  const review = useMutation({
+    mutationFn: async () => api.patch(`/clients/${id}/`, { independent_review: true }),
+    onSuccess: async () => {
+      await refetch();
+      qc.invalidateQueries({ queryKey: ["clients"] });
+    },
   });
 
   const deleteMutation = useMutation({
@@ -834,6 +844,9 @@ export function ClientDetailPage() {
                   label={label(CLIENT_LABELS.client_type, c.client_type)}
                 />
                 <Badge value={c.kyc_status} />
+                {c.kyc_reviewer && <span>Visa de {c.kyc_reviewer} le {c.kyc_validated_at}</span>}
+                {canReview && <button type="button" className="btn btn-banner" disabled={review.isPending} onClick={() => review.mutate()}>Viser le KYC</button>}
+                {review.isError && <span role="alert">{apiErrorMessage(review.error, "Le visa KYC a échoué.")}</span>}
                 <span className={`dot-status ${c.is_active ? "on" : "off"}`}>
                   {c.is_active ? "Actif" : "Inactif"}
                 </span>

@@ -110,6 +110,10 @@ def test_committee_pv_required_on_approve(
             sla_hours=24,
         )
         assert is_credit_committee_step(step)
+        ApprovalStep.objects.create(
+            tenant=tenant_a, definition=definition, name="Seconde séance",
+            order=2, required_group=committee_g, step_kind=ApprovalStep.StepKind.DECISIONAL,
+        )
 
         instance = start_workflow(
             app, amount=app.amount_requested, definition=definition
@@ -127,7 +131,7 @@ def test_committee_pv_required_on_approve(
 
         cat = DocumentCategory.objects.get(tenant=tenant_a, code="PV_COMITE")
         ct = ContentType.objects.get_for_model(CreditApplication)
-        Document.objects.create(
+        first_pv = Document.objects.create(
             tenant=tenant_a,
             category=cat,
             name="PV séance",
@@ -146,7 +150,34 @@ def test_committee_pv_required_on_approve(
             opinion=ApprovalTask.Opinion.FAVORABLE,
             comment="validé avec PV",
         )
+        assert instance.status == instance.Status.IN_PROGRESS
+        task.refresh_from_db()
+        assert task.committee_minutes == first_pv
+        assert task.committee_record["minutes"]["task"] == str(task.pk)
+        assert Decimal(task.committee_record["minutes"]["amount"]) == app.amount_requested
+        assert len(task.committee_record["minutes"]["sha256"]) == 64
+        from apps.documents.views import DocumentViewSet
+        from rest_framework.exceptions import ValidationError
+
+        with pytest.raises(ValidationError, match="servi à une décision"):
+            DocumentViewSet()._editable_evidence(first_pv.pk)
+        next_task = instance.tasks.get(status=ApprovalTask.Status.PENDING)
+        with pytest.raises(WorkflowError, match="PV_COMITE"):
+            process_decision(next_task, user, "APPROVED", opinion="FAVORABLE", committee_minutes_id=first_pv.pk)
+        second_pv = Document.objects.create(
+            tenant=tenant_a, category=cat, name="PV seconde séance", file=SimpleUploadedFile("seance2.pdf", b"%PDF-1.4 seconde"),
+            content_type=ct, object_id=app.pk, uploaded_by=user,
+        )
+        Document.objects.create(
+            tenant=tenant_a, category=cat, name="PV annexe", file=SimpleUploadedFile("annexe.pdf", b"%PDF-1.4 annexe"),
+            content_type=ct, object_id=app.pk, uploaded_by=user,
+        )
+        with pytest.raises(WorkflowError, match="Sélectionnez"):
+            process_decision(next_task, user, "APPROVED", opinion="FAVORABLE")
+        instance = process_decision(next_task, user, "APPROVED", opinion="FAVORABLE", committee_minutes_id=second_pv.pk)
         assert instance.status == instance.Status.APPROVED
+        next_task.refresh_from_db()
+        assert next_task.committee_minutes == second_pv
 
 
 @pytest.mark.django_db

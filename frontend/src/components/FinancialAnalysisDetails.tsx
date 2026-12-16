@@ -3,6 +3,21 @@ import { formatMoney } from "@/components/ui";
 
 type Column = { key: string; label: string; type?: string };
 export const ANALYSIS_TABLES: Record<string, { label: string; columns: Column[] }> = {
+  project_phases: { label: "Financement restant par étape du projet", columns: [
+    { key: "milestone", label: "Étape ou tranche" }, { key: "as_of", label: "Date de situation", type: "date" },
+    { key: "cost_to_complete", label: "Coût restant à engager", type: "number" },
+    { key: "available_cash", label: "Trésorerie disponible, préventes déjà encaissées comprises", type: "number" },
+    { key: "committed_undrawn", label: "Financements confirmés encore mobilisables", type: "number" },
+    { key: "presales_collected", label: "Pour mémoire, cumul des préventes encaissées", type: "number" },
+    { key: "evidence", label: "Justificatif d’avancement ou de financement" },
+  ] },
+  repayment_evidence: { label: "Justificatifs du financement et du remboursement", columns: [
+    { key: "assumption", label: "Flux, apport ou hypothèse vérifiée" },
+    { key: "amount", label: "Montant vérifié", type: "number" },
+    { key: "source", label: "Pièce, référence ou observation terrain" },
+    { key: "observed_on", label: "Date de vérification", type: "date" },
+    { key: "expected_on", label: "Date prévue du flux", type: "date" },
+  ] },
   products: { label: "Fiches produits / services — période de référence", columns: [
     { key: "nature", label: "Nature : RESOLD, MANUFACTURED ou SERVICE" },
     { key: "name", label: "Produit / service" }, { key: "unit", label: "Unité" },
@@ -121,6 +136,6 @@ export function FinancialAnalysisDetails({ name, value, onChange, currency = "XO
       </div>
       <button type="button" className="btn btn-ghost" onClick={() => onChange({ ...value, [name]: rows.filter((_, i) => i !== index) })}>Retirer la ligne</button>
     </div>)}
-    {rows.length < 120 && <button type="button" className="btn btn-ghost" onClick={() => onChange({ ...value, [name]: [...rows, {}] })}>Ajouter une ligne</button>}
+    {rows.length < (name === "cashflow" ? 1200 : 120) && <button type="button" className="btn btn-ghost" onClick={() => onChange({ ...value, [name]: [...rows, {}] })}>Ajouter une ligne</button>}
   </div>;
 }

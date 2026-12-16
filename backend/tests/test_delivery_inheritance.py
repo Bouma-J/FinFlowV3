@@ -29,6 +29,24 @@ def authenticated(user):
     return api
 
 
+def test_product_income_weight_is_used_for_submission_capacity(tenant_a, client_a, product_a):
+    from apps.credits.analysis_validation import capacity_blocks_submission
+    from apps.credits.models import FinancialAnalysis
+
+    with tenant_context(tenant_a.pk):
+        application = CreditApplication.objects.create(
+            tenant=tenant_a, reference="CAP-PROD", client=client_a, product=product_a,
+            amount_requested=120000, duration_months=12,
+        )
+        analysis = FinancialAnalysis.objects.create(
+            tenant=tenant_a, application=application, client_type="INDIVIDUAL",
+            other_income=100000, individual_profile="SALARIE",
+        )
+        assert not capacity_blocks_submission(application, analysis)
+        published(tenant_a, "product-weight", {"thresholds": {"informal_income_weight": 0}}, product=product_a)
+        assert capacity_blocks_submission(application, analysis)
+
+
 def grant_tenant_admin(user):
     role = create_tenant_role(user.tenant, f"Configuration admin {user.username}")
     role.group.permissions.add(*capability_permissions({TENANT_ADMIN}))
