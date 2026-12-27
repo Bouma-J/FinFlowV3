@@ -18,18 +18,13 @@ def _restrict_django_admin():
     filiales. On le réserve donc au superuser et au niveau Groupe.
     """
     from django.contrib import admin
+    from django.contrib.auth.signals import user_logged_in, user_logged_out
+    from apps.accounts.admin_login import (
+        TechnicalAdminLoginForm, admin_session_allowed, close_admin_login, record_admin_login,
+    )
 
-    def has_permission(request):
-        user = getattr(request, "user", None)
-        if not (
-            user
-            and user.is_authenticated
-            and user.is_active
-            and user.is_staff
-        ):
-            return False
-        return bool(
-            user.is_superuser or getattr(user, "is_group_level", False)
-        )
-
-    admin.site.has_permission = has_permission
+    admin.site.login_form = TechnicalAdminLoginForm
+    admin.site.login_template = "admin/finflow_login.html"
+    admin.site.has_permission = admin_session_allowed
+    user_logged_in.connect(record_admin_login, dispatch_uid="finflow.admin_mfa_session")
+    user_logged_out.connect(close_admin_login, dispatch_uid="finflow.admin_idle_logout")

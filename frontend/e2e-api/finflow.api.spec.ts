@@ -1,4 +1,6 @@
-import { expect, test, type Page, type Response } from "@playwright/test";
+import { expect, test, type Browser, type Page, type Response } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 const apiBasePath = "/api/v1";
 
@@ -60,6 +62,168 @@ async function browserApiGet<T>(page: Page, path: string): Promise<T> {
   expect(result.status, `GET ${path}`).toBe(200);
   return result.data as T;
 }
+
+function deliveredEmailCode(recipient: string, expectedCount: number) {
+  const readTestMailbox = `
+import re, sys
+from email import policy
+from email.parser import BytesParser
+from pathlib import Path
+codes = []
+for path in sorted(Path(sys.argv[1]).glob("*.log"), key=lambda p: p.stat().st_mtime_ns):
+    message = BytesParser(policy=policy.default).parsebytes(path.read_bytes())
+    if message["To"] and any(to.addr_spec == sys.argv[2] for to in message["To"].addresses):
+        body = message.get_body(preferencelist=("plain",))
+        match = body and re.search(r"\\b[0-9]{6}\\b", body.get_content())
+        if match:
+            codes.append(match.group())
+if len(codes) != int(sys.argv[3]):
+    raise SystemExit("Nombre inattendu de messages MFA dans la boite de recette")
+print(codes[-1])
+`;
+  return execFileSync(process.env.FINFLOW_SMOKE_PYTHON!, ["-c", readTestMailbox,
+    process.env.FINFLOW_SMOKE_MAILBOX!, recipient, String(expectedCount),
+  ], { encoding: "utf8", windowsHide: true }).trim();
+}
+
+async function checkIndividualMfa(page: Page, browser: Browser, method: "TOTP" | "EMAIL") {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Nécessite la base de recette isolée.");
+  const username = `recette-mfa-${method.toLowerCase()}`;
+  const recipient = `${username}@example.test`;
+  const password = randomUUID();
+  const newPassword = randomUUID();
+  await loginDemoAdmin(page);
+  const me = await browserApiGet<{ tenant: string }>(page, "/users/me/");
+  const agencies = await browserApiGet<{ results: { id: string }[] }>(page, "/agencies/?is_active=true");
+  const bearer = await page.evaluate(() => localStorage.getItem("finflow_access"));
+  const created = await page.request.post("/api/v1/users/", {
+    headers: { Authorization: `Bearer ${bearer}` },
+    data: {
+      username, tenant: me.tenant, agency: agencies.results[0].id, email: recipient,
+      data_scope: "AGENCY", first_name: "Agent", last_name: "A",
+      password_delivery: "manual", password, password_confirm: password,
+    },
+  });
+  const createdData = await created.json();
+  expect(created.status(), JSON.stringify(createdData.errors)).toBe(201);
+  const id = createdData.id;
+  await openPage(page, "/admin/utilisateurs");
+  const account = page.getByRole("row").filter({ hasText: username });
+  await account.getByRole("button", { name: "Modifier" }).click();
+  await page.getByLabel("Méthode MFA").selectOption(method);
+  await page.getByLabel("Exiger l’authentification à deux facteurs (MFA) pour ce compte").check();
+  const updated = page.waitForResponse(r => isApiResponse(r, `/users/${id}/`, "PATCH"));
+  await page.getByRole("button", { name: "Enregistrer", exact: true }).click();
+  expect((await updated).status()).toBe(200);
+  await expect(account).toContainText("Obligatoire, à configurer");
+
+  const holder = await browser.newContext({ baseURL: process.env.FINFLOW_API_BASE_URL });
+  try {
+    const signIn = await holder.newPage();
+    await openPage(signIn, "/login");
+    await signIn.getByPlaceholder("votre identifiant").fill(username);
+    await signIn.getByPlaceholder("••••••••").fill(password);
+    await signIn.getByRole("button", { name: "Se connecter" }).click();
+    const key = signIn.getByLabel(/Ajoutez cette clé/);
+    const isEmail = method === "EMAIL";
+    const codeField = signIn.getByLabel(isEmail ? /Code reçu par e-mail/ : /Code MFA/);
+    await expect(codeField).toBeVisible();
+    if (isEmail) {
+      await expect(key).toHaveCount(0);
+      await expect(signIn.getByRole("button", { name: /Renvoyer le code/ })).toBeDisabled();
+    }
+    expect(await signIn.evaluate(() => localStorage.getItem("finflow_access"))).toBeNull();
+    const secret = isEmail ? "" : await key.inputValue();
+    const currentCode = (sequence: number) => isEmail ? deliveredEmailCode(recipient, sequence) : execFileSync(process.env.FINFLOW_SMOKE_PYTHON!, ["-c",
+      "import sys, pyotp; print(pyotp.TOTP(sys.stdin.read().strip()).now())",
+    ], { input: secret, encoding: "utf8", windowsHide: true }).trim();
+    await codeField.fill(currentCode(1));
+    await signIn.getByRole("button", { name: isEmail ? "Valider le code" : "Activer et se connecter" }).click();
+    await expect(signIn).toHaveURL(/\/changer-mot-de-passe/);
+    await signIn.getByLabel(/^Mot de passe temporaire/).fill(password);
+    await signIn.getByLabel(/^Nouveau mot de passe/).fill(newPassword);
+    await signIn.getByLabel(/^Confirmer le nouveau mot de passe/).fill(newPassword);
+    await signIn.getByRole("button", { name: "Enregistrer et continuer" }).click();
+    await expect(signIn).not.toHaveURL(/\/changer-mot-de-passe/);
+    await openPage(signIn, "/profil");
+    await expect(signIn.getByText("Le second facteur est obligatoire pour ce compte.")).toBeVisible();
+    await expect(signIn.getByRole("button", { name: "Désactiver le second facteur" })).toHaveCount(0);
+    await signIn.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
+    await openPage(signIn, "/login");
+    await signIn.getByPlaceholder("votre identifiant").fill(username);
+    await signIn.getByPlaceholder("••••••••").fill(newPassword);
+    await signIn.getByRole("button", { name: "Se connecter" }).click();
+    await expect(codeField).toBeVisible();
+    await expect(key).toHaveCount(0);
+    expect(await signIn.evaluate(() => localStorage.getItem("finflow_access"))).toBeNull();
+    await codeField.fill(currentCode(2));
+    await signIn.getByRole("button", { name: "Valider le code" }).click();
+    await expect(signIn).not.toHaveURL(/\/login/);
+    await page.reload();
+    await expect(account).toContainText("Obligatoire, activé");
+  } finally {
+    await holder.close();
+  }
+}
+
+for (const method of ["TOTP", "EMAIL"] as const) {
+  test(`MFA individuel ${method} : paramétrage et connexions du titulaire`, async ({ page, browser }) => {
+    await checkIndividualMfa(page, browser, method);
+  });
+}
+
+test("l’inactivité verrouille un dossier en saisie puis rend les champs et la pièce jointe au titulaire", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Nécessite le compte administrateur de la base isolée.");
+  await loginDemoAdmin(page);
+  const me = await browserApiGet<{ id: string; idle_timeout_minutes: number }>(page, "/users/me/");
+  await openPage(page, "/admin/utilisateurs");
+  const account = page.getByRole("row").filter({ has: page.getByRole("cell", { name: "fil01_admin", exact: true }) });
+  await account.getByRole("button", { name: "Modifier" }).click();
+  await page.getByLabel("Délai d’inactivité (minutes)").fill("1");
+  const updated = page.waitForResponse(response => isApiResponse(response, `/users/${me.id}/`, "PATCH"));
+  await page.getByRole("button", { name: "Enregistrer", exact: true }).click();
+  expect((await updated).status()).toBe(200);
+
+  const clients = await browserApiGet<{ results: { id: string }[] }>(page, "/clients/?search=CLI-0001");
+  await openPage(page, `/dossiers/nouveau?client=${clients.results[0].id}#sec-conditions`);
+  const originalUrl = page.url();
+  const amount = page.getByLabel("Montant demandé");
+  await amount.fill("371000");
+  const product = page.getByLabel("Type de crédit");
+  await expect(product.locator("option").nth(1)).toBeAttached();
+  await product.selectOption({ index: 1 });
+  const productId = await product.inputValue();
+  const letter = page.getByLabel(/Scan de la lettre de demande/);
+  const filename = "demande-recette.png";
+  await letter.setInputFiles({
+    name: filename, mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP6kAAAAASUVORK5CYII=", "base64"),
+  });
+  const previous = await page.evaluate(() => ({
+    access: localStorage.getItem("finflow_access"), refresh: localStorage.getItem("finflow_refresh"),
+  }));
+  const resume = page.getByRole("button", { name: "Reprendre ma session" });
+  await expect(resume).toBeVisible({ timeout: 85_000 });
+  await expect(page).toHaveURL(originalUrl);
+  await expect(amount).toBeHidden();
+  expect(await page.evaluate(() => localStorage.getItem("finflow_access"))).toBeNull();
+  const oldAccess = await page.request.get("/api/v1/users/me/", { headers: { Authorization: `Bearer ${previous.access}` } });
+  expect(oldAccess.status()).toBe(401);
+  const oldRefresh = await page.request.post("/api/v1/auth/token/refresh/", { data: { refresh: previous.refresh } });
+  expect(oldRefresh.status()).toBe(401);
+
+  await page.getByPlaceholder("••••••••").fill(process.env.FINFLOW_SMOKE_PASSWORD!);
+  await resume.click();
+  await expect(amount).toBeVisible();
+  await expect(page).toHaveURL(originalUrl);
+  await expect(amount).toHaveValue("371000");
+  await expect(product).toHaveValue(productId);
+  expect(await letter.evaluate(el => (el as HTMLInputElement).files?.[0]?.name)).toBe(filename);
+  const bearer = await page.evaluate(() => localStorage.getItem("finflow_access"));
+  expect((await page.request.patch(`/api/v1/users/${me.id}/`, {
+    headers: { Authorization: `Bearer ${bearer}` }, data: { idle_timeout_minutes: me.idle_timeout_minutes },
+  })).status()).toBe(200);
+});
 
 test("parcours métier sur l'API de recette isolée", async ({ page }) => {
   const password = process.env.FINFLOW_SMOKE_PASSWORD;

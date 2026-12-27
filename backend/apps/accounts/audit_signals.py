@@ -9,7 +9,7 @@ from .models import User, Delegation, TenantRole
 
 
 FIELDS = {
-    User: ("username", "is_active", "is_staff", "is_superuser", "tenant_id", "agency_id", "data_scope", "is_group_level", "mfa_enabled", "must_change_password"),
+    User: ("username", "is_active", "is_staff", "is_superuser", "tenant_id", "agency_id", "data_scope", "is_group_level", "mfa_required", "mfa_method", "mfa_enabled", "mfa_reenrollment_pending", "idle_timeout_minutes", "must_change_password"),
     Delegation: ("delegator_id", "delegate_id", "reason", "start_date", "end_date", "is_active", "max_amount", "product_id", "agency_id", "step_kind", "approval_required", "approved_by_id", "approved_at"),
     TenantRole: ("tenant_id", "name", "group_id", "pack_code"),
     Group: ("name",),

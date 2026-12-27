@@ -6,6 +6,7 @@ import { api } from "@/api/client";
 import type { Delegation, DelegationColleague } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
 import { Badge, Card, PageHeader } from "@/components/ui";
+import { ProfileMfa } from "@/components/ProfileMfa";
 import { apiErrorMessage } from "@/utils/apiError";
 
 function todayISO() {
@@ -27,6 +28,7 @@ export function ProfilePage() {
     email: user?.email ?? "",
     phone: "",
   });
+  const emailManagedByAdmin = user?.mfa_method === "EMAIL";
   const [pwd, setPwd] = useState({
     current_password: "",
     new_password: "",
@@ -61,7 +63,7 @@ export function ProfilePage() {
         await api.patch("/users/me/", {
           first_name: profile.first_name,
           last_name: profile.last_name,
-          email: profile.email,
+          ...(emailManagedByAdmin ? {} : { email: profile.email }),
         })
       ).data,
     onSuccess: async () => {
@@ -197,12 +199,14 @@ export function ProfilePage() {
               <span>E-mail *</span>
               <input
                 type="email"
-                value={profile.email}
+                value={emailManagedByAdmin ? user.email : profile.email}
+                readOnly={emailManagedByAdmin}
                 onChange={(e) =>
                   setProfile({ ...profile, email: e.target.value })
                 }
                 required
               />
+              {emailManagedByAdmin && <span className="field-hint">Contactez un administrateur pour modifier l’adresse qui reçoit vos codes de connexion.</span>}
             </label>
           </div>
           {profileMsg && <p className="muted small">{profileMsg}</p>}
@@ -323,6 +327,7 @@ export function ProfilePage() {
         )}
       </Card>
 
+      <ProfileMfa key={`${user.id}:${user.mfa_method}:${user.email}`} />
       <Card title="Changer mon mot de passe">
         <form className="inline-form" onSubmit={onPassword}>
           <div className="form-grid">

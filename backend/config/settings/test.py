@@ -13,6 +13,7 @@ PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 CELERY_TASK_ALWAYS_EAGER = True
 ALLOW_SIMULATED_CBS_SETUP = True
 EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+MFA_ALLOW_TEST_MAIL_BACKENDS = True
 # Tests : docs montées pour les tests qui en ont besoin ; le test P3 vérifie le gate
 ENABLE_API_DOCS = False
 # Clé Fernet stable pour les tests (évite la dérivation SECRET_KEY)

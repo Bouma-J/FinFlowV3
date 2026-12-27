@@ -13,16 +13,21 @@ from apps.accounts.auth_views import (
     MfaConfirmView,
     MfaDisableView,
     MfaSetupView,
+    SessionActivityView,
+    SessionLockView,
     ThrottledTokenObtainPairView,
     ThrottledTokenRefreshView,
 )
 from apps.common.async_tasks import AsyncTaskStatusView
+from apps.accounts.admin_session_views import admin_reauthenticate, admin_session_confirmed, admin_session_state
 from apps.common.health import HealthView, MetricsView, OpsStatusView
 
 api_v1 = [
     path("auth/token/", ThrottledTokenObtainPairView.as_view(), name="token_obtain_pair"),
     path("auth/token/refresh/", ThrottledTokenRefreshView.as_view(), name="token_refresh"),
     path("auth/logout/", LogoutView.as_view(), name="token_logout"),
+    path("auth/session/activity/", SessionActivityView.as_view(), name="session_activity"),
+    path("auth/session/lock/", SessionLockView.as_view(), name="session_lock"),
     path("auth/mfa/setup/", MfaSetupView.as_view(), name="mfa_setup"),
     path("auth/mfa/confirm/", MfaConfirmView.as_view(), name="mfa_confirm"),
     path("auth/mfa/disable/", MfaDisableView.as_view(), name="mfa_disable"),
@@ -53,6 +58,9 @@ api_v1 = [
 ]
 
 urlpatterns = [
+    path("django-admin/session/state/", admin_session_state, name="admin_session_state"),
+    path("django-admin/session/reconnect/", admin_reauthenticate, name="admin_reauthenticate"),
+    path("django-admin/session/confirmed/", admin_session_confirmed, name="admin_session_confirmed"),
     # Hors du préfixe /admin/ réservé à la SPA React (sinon F5 → admin Django).
     path("django-admin/", admin.site.urls),
     path("api/v1/", include((api_v1, "api"), namespace="v1")),

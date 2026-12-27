@@ -1,0 +1,16 @@
+{% extends "admin/base_site.html" %}
+{% load static admin_session %}
+
+{% block extrahead %}
+  {{ block.super }}
+  {% if request.user.is_authenticated and request.session.admin_idle_session and request.admin_idle_policy and request.resolver_match.url_name != 'login' and request.resolver_match.url_name != 'admin_reauthenticate' %}
+    <link rel="stylesheet" href="{% static 'accounts/admin_session.css' %}">
+    <script defer src="{% static 'accounts/admin_session.js' %}"
+            data-session="{{ request.session.admin_idle_session }}"
+            data-authority="{% admin_authority request.user %}"
+            data-remaining="{{ request.admin_idle_policy.idle_remaining_ms }}"
+            data-state="{% url 'admin_session_state' %}"
+            data-login="{% url 'admin_reauthenticate' %}"
+            data-home="{% url 'admin:index' %}"></script>
+  {% endif %}
+{% endblock %}

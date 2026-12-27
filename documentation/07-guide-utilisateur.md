@@ -6,8 +6,16 @@ Guide orienté **opérateurs** de la SPA (http://localhost:8080 en Docker Compos
 
 1. Ouvrir l’application.
 2. Saisir identifiant / mot de passe.
-3. Si MFA activé : saisir le code de l’application d’authentification (Google Authenticator, etc.).
+3. Si FinFlow vous demande un second facteur, suivez l’indication affichée après votre mot de passe.
+   - **E-mail**. Consultez la boîte correspondant à l’adresse masquée et saisissez le code à six chiffres. Il est valable dix minutes et utilisable une fois. Vous pouvez demander un nouvel envoi après une minute. Utilisez alors le code du dernier message.
+   - **Application d’authentification**. À la première connexion, ajoutez la clé affichée dans Microsoft Authenticator, Google Authenticator ou une autre application compatible TOTP. Choisissez un code basé sur le temps. Saisissez le code à six chiffres généré par l’application, puis un code courant à chaque nouvelle connexion.
 4. Utilisateur **Groupe** : choisir une **filiale** dans la barre supérieure avant de créer des objets.
+
+### Reprendre une saisie après une période d’inactivité
+
+Si FinFlow demande de vous reconnecter pendant que vous travaillez, laissez l’onglet ouvert. Saisissez votre mot de passe puis, si votre compte l’exige, votre code MFA. Vous retrouvez la même page dans la même filiale, avec les valeurs saisies et les fichiers sélectionnés. Vous pouvez alors poursuivre et enregistrer le formulaire.
+
+Cette reprise conserve le travail en mémoire dans l’onglet. Enregistrez le brouillon avant de fermer ou de recharger la page, ou de quitter pour changer de compte.
 
 ## 2. Tableau de bord
 

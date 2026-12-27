@@ -1,5 +1,7 @@
 import { lazy, Suspense } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, type Location } from "react-router-dom";
+import { LoginPage } from "@/pages/LoginPage";
+import { ForceChangePasswordPage } from "@/pages/ForceChangePasswordPage";
 
 import {
   PERM_ADMIN_AGENCIES,
@@ -80,8 +82,6 @@ const CollectionCaseDetailPage = lazy(() => import("@/pages/CollectionCaseDetail
 const LegalPartiesPage = lazy(() => import("@/pages/admin/LegalPartiesPage").then((module) => ({ default: module.LegalPartiesPage })));
 const LitigationDetailPage = lazy(() => import("@/pages/LitigationDetailPage").then((module) => ({ default: module.LitigationDetailPage })));
 const SuretyEngagementAddPage = lazy(() => import("@/pages/SuretyEngagementAddPage").then((module) => ({ default: module.SuretyEngagementAddPage })));
-const LoginPage = lazy(() => import("@/pages/LoginPage").then((module) => ({ default: module.LoginPage })));
-const ForceChangePasswordPage = lazy(() => import("@/pages/ForceChangePasswordPage").then((module) => ({ default: module.ForceChangePasswordPage })));
 const ProfilePage = lazy(() => import("@/pages/ProfilePage").then((module) => ({ default: module.ProfilePage })));
 const ProductsPage = lazy(() => import("@/pages/ProductsPage").then((module) => ({ default: module.ProductsPage })));
 const SimulatorPage = lazy(() => import("@/pages/SimulatorPage").then((module) => ({ default: module.SimulatorPage })));
@@ -112,9 +112,9 @@ function FallbackHome() {
   return <Navigate to={homePath(user)} replace />;
 }
 
-export default function App() {
+export default function App({ location }: { location: Location }) {
   return (
-    <Routes>
+    <Routes location={location}>
       <Route
         path="/login"
         element={

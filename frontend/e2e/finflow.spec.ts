@@ -371,6 +371,97 @@ async function openPage(page: Page, path: string) {
   await page.goto(path, { waitUntil: "domcontentloaded" });
 }
 
+test("une horloge de poste décalée respecte le temps restant indiqué par le serveur", async ({ page }) => {
+  const user = { ...makeUser(["clients.view_client"]), idle_timeout_minutes: 2,
+    idle_expires_at: "2026-10-25T08:02:00Z", idle_remaining_ms: 20_000 };
+  await page.clock.install({ time: new Date("2030-03-25T23:00:00Z") });
+  await authenticateInBrowser(page, user);
+  await openPage(page, "/clients");
+  const heading = page.getByRole("heading", { name: "Clients" });
+  await expect(heading).toBeVisible();
+  await page.clock.fastForward(6_000);
+  await expect(heading).toBeVisible();
+  await page.clock.fastForward(15_000);
+  await expect(page.getByRole("button", { name: "Reprendre ma session" })).toBeVisible();
+  await expect(heading).toHaveCount(0);
+});
+
+test("le verrouillage conserve le travail dans deux onglets et attend la confirmation MFA", async ({ page, context }) => {
+  const user = makeUser(["clients.view_client"]);
+  await authenticateInBrowser(page, user);
+  const other = await context.newPage();
+  await installApiMocks(other, { user });
+  await openPage(page, "/clients?onglet=1#recherche");
+  const search = (tab: Page) => tab.getByPlaceholder("Nom, référence, téléphone, pièce, CBS…");
+  await search(page).fill("première recherche");
+  await openPage(other, "/clients?onglet=2");
+  await search(other).fill("deuxième recherche");
+  await page.route("**/auth/token/", route => route.request().postDataJSON().otp === "123456"
+    ? route.fulfill({ json: { access: "access-reprise", refresh: "refresh-reprise" } })
+    : route.fulfill({ json: { code: "mfa_email_required", destination: "a***@example.test", expires_in: 600, resend_after: 60 } }));
+  await page.evaluate(() => localStorage.setItem("finflow_idle_expires_at", String(Date.now() - 1)));
+  for (const tab of [page, other]) {
+    await expect(tab.getByRole("button", { name: "Reprendre ma session" })).toBeVisible();
+    await expect(search(tab)).toHaveCount(0);
+  }
+  await page.getByPlaceholder("••••••••").fill("password-recette");
+  await page.getByRole("button", { name: "Reprendre ma session" }).click();
+  await page.getByLabel("Code reçu par e-mail").fill("123456");
+  await expect(search(page)).toHaveCount(0);
+  await page.getByRole("button", { name: "Valider le code" }).click();
+  await expect(search(page)).toHaveValue("première recherche");
+  await expect(page).toHaveURL(/clients\?onglet=1#recherche$/);
+  await expect(search(other)).toHaveValue("deuxième recherche");
+  await expect(other).toHaveURL(/clients\?onglet=2$/);
+});
+
+test("changer de compte écarte la saisie verrouillée", async ({ page }) => {
+  const user = makeUser(["clients.view_client"]);
+  await authenticateInBrowser(page, user);
+  await openPage(page, "/clients");
+  const search = page.getByPlaceholder("Nom, référence, téléphone, pièce, CBS…");
+  await search.fill("confidentiel");
+  await page.evaluate(() => localStorage.setItem("finflow_idle_expires_at", String(Date.now() - 1)));
+  await expect(page.getByRole("button", { name: "Reprendre ma session" })).toBeVisible();
+  await page.route("**/users/me/", route => route.fulfill({ json: { ...user, id: "autre-id", username: "autre" } }));
+  await page.getByPlaceholder("••••••••").fill("password-recette");
+  await page.getByRole("button", { name: "Reprendre ma session" }).click();
+  await expect(page.getByRole("alert")).toContainText("compte d’origine");
+  await expect(search).toHaveCount(0);
+  await page.getByRole("button", { name: "Quitter et changer de compte" }).click();
+  await page.getByPlaceholder("votre identifiant").fill("autre");
+  await page.getByPlaceholder("••••••••").fill("password-recette");
+  await page.getByRole("button", { name: "Se connecter" }).click();
+  await expect(search).toHaveValue("");
+});
+
+test("un refresh expiré préserve la page pendant le changement de mot de passe imposé à la reprise", async ({ page }) => {
+  const user = makeUser(["clients.view_client"]);
+  await authenticateInBrowser(page, user);
+  await openPage(page, "/clients?reprise=1");
+  const search = page.getByPlaceholder("Nom, référence, téléphone, pièce, CBS…");
+  await expect(search).toBeVisible();
+  await page.route(/\/clients\/\?.*search=/, route => route.fulfill({ status: 401, json: { detail: "Jeton expiré" } }));
+  await page.route("**/auth/token/refresh/", route => route.fulfill({ status: 401, json: { errors: { code: "session_idle_expired" } } }));
+  await search.fill("vérification brouillon");
+  await expect(page.getByRole("button", { name: "Reprendre ma session" })).toBeVisible();
+  await page.unroute(/\/clients\/\?.*search=/);
+  user.must_change_password = true;
+  await page.route("**/users/me/change-password/", route => {
+    user.must_change_password = false;
+    return route.fulfill({ json: { must_change_password: false } });
+  });
+  await page.getByPlaceholder("••••••••").fill("temporaire-recette");
+  await page.getByRole("button", { name: "Reprendre ma session" }).click();
+  await page.getByLabel(/^Mot de passe temporaire/).fill("temporaire-recette");
+  await expect(search).toHaveCount(0);
+  await page.getByLabel(/^Nouveau mot de passe/).fill("un-nouveau-mot-de-passe");
+  await page.getByLabel(/^Confirmer le nouveau/).fill("un-nouveau-mot-de-passe");
+  await page.getByRole("button", { name: "Enregistrer et continuer" }).click();
+  await expect(search).toHaveValue("vérification brouillon");
+  await expect(page).toHaveURL(/clients\?reprise=1$/);
+});
+
 test("l’historique paginé des analyses retrouve la référence et ouvre une archive après une erreur", async ({ page }) => {
   await authenticateInBrowser(page, makeUser(["credits.view_creditapplication", "credits.view_financialanalysis"]));
   await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: editableCreditFixture }));
@@ -451,6 +542,123 @@ test("la connexion ouvre la page autorisée et les filtres clients déclenchent 
 
   await openPage(page, "/admin/roles");
   await expect(page.getByText("Vous n'avez pas les droits pour accéder à cette page.")).toBeVisible();
+});
+
+test("le profil active puis désactive le second facteur", async ({ page }) => {
+  const user = makeUser([]);
+  await authenticateInBrowser(page, user);
+  await page.route("**/delegations/mine/", route => route.fulfill({ json: [] }));
+  await page.route("**/delegations/colleagues/", route => route.fulfill({ json: [] }));
+  await page.route("**/auth/mfa/setup/", route => route.fulfill({ json: { secret: "CLE-DE-RECETTE" } }));
+  await page.route("**/auth/mfa/confirm/", route => {
+    expect(route.request().postDataJSON()).toEqual({ otp: "123456" });
+    user.mfa_enabled = true;
+    return route.fulfill({ json: { mfa_enabled: true } });
+  });
+  await page.route("**/auth/mfa/disable/", route => {
+    expect(route.request().postDataJSON()).toEqual({ password: "recette-locale", otp: "654321" });
+    user.mfa_enabled = false;
+    return route.fulfill({ json: { mfa_enabled: false } });
+  });
+  await openPage(page, "/profil");
+  await page.getByRole("button", { name: "Configurer le second facteur" }).click();
+  await expect(page.getByLabel("Ajoutez cette clé")).toHaveValue("CLE-DE-RECETTE");
+  await page.getByLabel("Code de l’application d’authentification").fill("123456");
+  await page.getByRole("button", { name: "Confirmer l’activation" }).click();
+  await expect(page.getByText("Activée sur ce compte.", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Désactiver le second facteur" }).click();
+  await page.getByLabel("Mot de passe du compte").fill("recette-locale");
+  await page.getByLabel("Code de l’application d’authentification").fill("654321");
+  await page.getByRole("button", { name: "Confirmer la désactivation" }).click();
+  await expect(page.getByText("Désactivée sur ce compte.", { exact: true })).toBeVisible();
+});
+
+test("le code MFA par e-mail expire, peut être renvoyé après une erreur et précède le changement de mot de passe", async ({ page }) => {
+  const user = { ...makeUser([]), mfa_method: "EMAIL", must_change_password: true };
+  await installApiMocks(page, { user });
+  const challenge = { code: "mfa_email_required", destination: "e***@example.test", expires_in: 60, resend_after: 10 };
+  let sends = 0;
+  await page.route("**/auth/token/", route => {
+    const body = route.request().postDataJSON();
+    if (!body.otp) {
+      sends += 1;
+      if (sends === 2) {
+        return route.fulfill({ status: 503, json: { errors: { detail: "Le code n’a pas pu être envoyé." } } });
+      }
+      return route.fulfill({ json: challenge });
+    }
+    if (body.otp !== "234567") {
+      return route.fulfill({ status: 401, json: { errors: { code: "mfa_invalid" } } });
+    }
+    return route.fulfill({ json: { access: "access-apres-mfa", refresh: "refresh-apres-mfa", must_change_password: true } });
+  });
+  await openPage(page, "/login");
+  await page.clock.install();
+  await page.getByPlaceholder("votre identifiant").fill(user.username);
+  await page.getByPlaceholder("••••••••").fill("mot-de-passe-factice");
+  await page.getByRole("button", { name: "Se connecter" }).click();
+  await expect(page.getByText(challenge.destination)).toBeVisible();
+  await expect(page.getByRole("button", { name: /Renvoyer le code/ })).toBeDisabled();
+  const code = page.getByLabel("Code reçu par e-mail");
+  const verify = page.getByRole("button", { name: "Valider le code" });
+  await code.fill("000000");
+  await verify.click();
+  await expect(page.getByRole("alert")).toContainText("Code invalide ou expiré");
+  expect(await page.evaluate(() => localStorage.getItem("finflow_access"))).toBeNull();
+  await page.clock.fastForward(61_000);
+  await expect(verify).toBeDisabled();
+  await expect(page.getByText("Ce code a expiré.", { exact: false })).toBeVisible();
+  const resend = page.getByRole("button", { name: "Renvoyer le code", exact: true });
+  await resend.click();
+  await expect(page.getByRole("alert")).toContainText("Le code n’a pas pu être envoyé");
+  await resend.click();
+  await expect(code).toBeEnabled();
+  await code.fill("234567");
+  await verify.click();
+  await expect(page).toHaveURL(/\/changer-mot-de-passe$/);
+  expect(await page.evaluate(() => localStorage.getItem("finflow_refresh"))).toBe("refresh-apres-mfa");
+});
+
+test("le profil confirme l’activation et la désactivation par e-mail avec renouvellement des jetons", async ({ page }) => {
+  const user = { ...makeUser([]), mfa_method: "EMAIL" };
+  await authenticateInBrowser(page, user);
+  await page.route("**/delegations/mine/", route => route.fulfill({ json: [] }));
+  await page.route("**/delegations/colleagues/", route => route.fulfill({ json: [] }));
+  const challenge = { code: "mfa_email_required", destination: "e***@example.test", expires_in: 600, resend_after: 60 };
+  await page.route("**/auth/mfa/setup/", route => route.fulfill({ json: challenge }));
+  await page.route("**/auth/mfa/confirm/", route => {
+    expect(route.request().postDataJSON()).toEqual({ otp: "123456" });
+    user.mfa_enabled = true;
+    return route.fulfill({ json: { mfa_enabled: true, access: "access-active", refresh: "refresh-active" } });
+  });
+  await page.route("**/auth/mfa/disable/", route => {
+    expect(route.request().headers().authorization).toBe("Bearer access-active");
+    const body = route.request().postDataJSON();
+    if (!body.otp) {
+      expect(body).toEqual({ password: "recette-locale" });
+      return route.fulfill({ json: challenge });
+    }
+    expect(body).toEqual({ password: "recette-locale", otp: "654321" });
+    user.mfa_enabled = false;
+    return route.fulfill({ json: { mfa_enabled: false, access: "access-inactif", refresh: "refresh-inactif" } });
+  });
+  await openPage(page, "/profil");
+  await expect(page.getByLabel("E-mail *", { exact: false })).toHaveJSProperty("readOnly", true);
+  const send = page.getByRole("button", { name: "Envoyer le code par e-mail" });
+  const code = page.getByLabel("Code reçu par e-mail");
+  await send.click();
+  await expect(page.getByText(challenge.destination)).toBeVisible();
+  await code.fill("123456");
+  await page.getByRole("button", { name: "Confirmer l’activation" }).click();
+  await expect(page.getByText("Activée sur ce compte.", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Désactiver le second facteur" }).click();
+  await page.getByLabel("Mot de passe du compte").fill("recette-locale");
+  await send.click();
+  await expect(page.getByText(challenge.destination)).toBeVisible();
+  await code.fill("654321");
+  await page.getByRole("button", { name: "Confirmer la désactivation" }).click();
+  await expect(page.getByText("Désactivée sur ce compte.", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("finflow_refresh"))).toBe("refresh-inactif");
 });
 
 test("le profil enregistre les coordonnées, valide le mot de passe et délègue ses tâches", async ({ page }) => {
@@ -2691,9 +2899,16 @@ test("la création d'utilisateur respecte l'agence et le périmètre choisis", a
   await expect(page.getByRole("heading", { name: "Utilisateurs" })).toBeVisible();
   await page.getByRole("button", { name: "Nouvel utilisateur" }).click();
   await page.getByLabel("Identifiant *").fill("agent-e2e");
-  await page.getByLabel(/E-mail/).fill("agent-e2e@example.test");
+  await page.getByRole("textbox", { name: /^E-mail/ }).fill("agent-e2e@example.test");
   await page.getByLabel("Agence principale *").selectOption(agency.id);
 
+  const timeout = page.getByRole("spinbutton", { name: "Délai d’inactivité (minutes)" });
+  await expect(timeout).toHaveValue("2");
+  await timeout.fill("0");
+  await page.getByRole("button", { name: "Créer l'utilisateur" }).click();
+  expect(await timeout.evaluate((field: HTMLInputElement) => field.validity.rangeUnderflow)).toBe(true);
+  expect(createPayload).toBeNull();
+  await timeout.fill("25");
   const createRequest = page.waitForRequest((request) =>
     request.url().endsWith("/api/v1/users/") && request.method() === "POST",
   );
@@ -2702,9 +2917,55 @@ test("la création d'utilisateur respecte l'agence et le périmètre choisis", a
 
   expect(createPayload).toMatchObject({
     username: "agent-e2e", email: "agent-e2e@example.test", tenant: tenantId,
-    agency: agency.id, agency_ids: [agency.id], data_scope: "AGENCY", password_delivery: "email",
+    agency: agency.id, agency_ids: [agency.id], data_scope: "AGENCY", password_delivery: "email", idle_timeout_minutes: 25,
   });
   await expect(page.getByText("Utilisateur créé.")).toBeVisible();
+});
+
+test("la modification du délai d’inactivité valide les minutes et conserve les réglages inchangés", async ({ page }) => {
+  const user = makeUser(["accounts.view_user", "accounts.change_user"]);
+  await installApiMocks(page, { user });
+  await page.addInitScript(() => {
+    localStorage.setItem("finflow_access", "e2e-access");
+    localStorage.setItem("finflow_refresh", "e2e-refresh");
+  });
+  const account = {
+    ...user, id: "account-idle", username: "agent-test", idle_timeout_minutes: 17,
+    groups: [], is_active: true, mfa_method: "TOTP", mfa_required: false,
+  };
+  const changes: Record<string, unknown>[] = [];
+  await page.route(/\/api\/v1\/users\/(?:account-idle\/)?(?:\?|$)/, async (route) => {
+    if (route.request().method() === "PATCH") {
+      const body = route.request().postDataJSON();
+      changes.push(body);
+      Object.assign(account, body);
+      return route.fulfill({ json: account });
+    }
+    return route.fulfill({ json: paginated([account]) });
+  });
+  await openPage(page, "/admin/utilisateurs");
+  const modify = page.getByRole("button", { name: "Modifier", exact: true });
+  await modify.click();
+  const timeout = page.getByRole("spinbutton", { name: "Délai d’inactivité (minutes)" });
+  await expect(timeout).toHaveValue("17");
+  const save = page.getByRole("button", { name: "Enregistrer", exact: true });
+  for (const invalid of ["1441", "0.5", ""]) {
+    await timeout.fill(invalid);
+    await save.click();
+    expect(await timeout.evaluate((field: HTMLInputElement) => field.validity.valid)).toBe(false);
+  }
+  expect(changes).toHaveLength(0);
+  await timeout.fill("21");
+  await save.click();
+  await expect(page.getByText("Délai d’inactivité enregistré.")).toBeVisible();
+  expect(changes[0]).toMatchObject({ idle_timeout_minutes: 21 });
+  await expect(page.getByRole("cell", { name: "21 min" })).toBeVisible();
+  await modify.click();
+  await expect(timeout).toHaveValue("21");
+  await save.click();
+  await expect(timeout).toHaveCount(0);
+  expect(changes).toHaveLength(2);
+  expect(changes[1]).not.toHaveProperty("idle_timeout_minutes");
 });
 
 test("une agence exige son code et son nom, puis transmet ses paramètres", async ({ page }) => {
@@ -2883,6 +3144,7 @@ test("les écrans d'administration en lecture seule masquent toutes les actions 
 
   await openPage(page, "/admin/utilisateurs");
   await expect(page.getByText("compte-lecture")).toBeVisible();
+  await expect(page.getByRole("spinbutton", { name: "Délai d’inactivité (minutes)" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Nouvel utilisateur" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Modifier", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Actif" })).toHaveCount(0);

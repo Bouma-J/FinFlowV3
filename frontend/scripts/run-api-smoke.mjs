@@ -167,6 +167,7 @@ try {
 
   isolatedDirectory = await mkdtemp(join(tmpdir(), "finflow-api-smoke-"));
   const sqliteFile = join(isolatedDirectory, "finflow.sqlite3");
+  const mailbox = join(isolatedDirectory, "mail");
   const backendEnv = {
     ...process.env,
     DATABASE_URL: sqliteUrl(sqliteFile),
@@ -174,7 +175,8 @@ try {
     DJANGO_SECRET_KEY: randomBytes(48).toString("base64url"),
     DJANGO_ALLOWED_HOSTS: "127.0.0.1,localhost",
     MEDIA_ROOT: join(isolatedDirectory, "media"),
-    EMAIL_BACKEND: "django.core.mail.backends.locmem.EmailBackend",
+    EMAIL_BACKEND: "django.core.mail.backends.filebased.EmailBackend",
+    EMAIL_FILE_PATH: mailbox,
     PYTHONUTF8: "1",
   };
 
@@ -217,6 +219,10 @@ try {
   const smokeEnv = {
     ...frontendEnv,
     FINFLOW_API_BASE_URL: frontendBaseUrl,
+    FINFLOW_SMOKE_DJANGO_BASE_URL: apiBaseUrl,
+    FINFLOW_ISOLATED_API_TEST: "1",
+    FINFLOW_SMOKE_PYTHON: python,
+    FINFLOW_SMOKE_MAILBOX: mailbox,
     FINFLOW_API_TEST_OUTPUT_DIR: join(isolatedDirectory, "playwright-results"),
     FINFLOW_SMOKE_USERNAME: process.env.FINFLOW_SMOKE_USERNAME || "fil01_admin",
     FINFLOW_SMOKE_PASSWORD: process.env.FINFLOW_SMOKE_PASSWORD || "FinFlow2026!",
@@ -225,7 +231,7 @@ try {
   };
   await runCommand(
     process.execPath,
-    [playwrightCli, "test", "--config=playwright.api.config.ts"],
+    [playwrightCli, "test", "--config=playwright.api.config.ts", ...process.argv.slice(2)],
     { cwd: frontendRoot, env: smokeEnv },
     "Le smoke test Playwright avec l'API",
   );

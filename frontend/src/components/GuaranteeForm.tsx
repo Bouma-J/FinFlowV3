@@ -17,6 +17,8 @@ import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 
 import { api } from "@/api/client";
+import { useAuth } from "@/auth/AuthContext";
+import { workspaceElement } from "@/auth/workspaceElement";
 import { CLIENT_LABELS, type Guarantee, type Surety } from "@/api/types";
 import {
   FreeDocumentsEditor,
@@ -243,18 +245,13 @@ const REGIME_LABELS: Record<string, string> = {
   SEPARATION: "Séparation de biens",
 };
 
-function draftKey(applicationId?: string) {
-  return applicationId ? `finflow-guarantee-draft:${applicationId}` : "";
-}
-
-function peekPendingDraft(applicationId?: string): {
+function peekPendingDraft(key: string): {
   gType?: string;
   pledgeCat?: string;
   isInsured?: boolean;
   text?: Partial<TextState>;
   jewelry?: JewelryItem[];
 } | null {
-  const key = draftKey(applicationId);
   if (!key) return null;
   try {
     const raw = sessionStorage.getItem(key);
@@ -317,13 +314,16 @@ export function GuaranteeForm({
   onCreateSurety,
 }: GuaranteeFormProps) {
   const qc = useQueryClient();
+  const { user, activeTenant } = useAuth();
+  const draftKey = user && applicationId
+    ? `finflow-guarantee-draft:${user.id}:${activeTenant ?? user.tenant ?? "groupe"}:${applicationId}`
+    : "";
   const [error, setError] = useState<string | null>(null);
   const [existingAlert, setExistingAlert] = useState<AlreadyTaken | null>(null);
-  const [draft] = useState(() => peekPendingDraft(applicationId));
+  const [draft] = useState(() => peekPendingDraft(draftKey));
   useEffect(() => {
-    const key = draftKey(applicationId);
-    if (key && draft) sessionStorage.removeItem(key);
-  }, [applicationId, draft]);
+    if (draftKey && draft) sessionStorage.removeItem(draftKey);
+  }, [draftKey, draft]);
 
   const [gType, setGType] = useState(draft?.gType || initial?.guarantee_type || "MORTGAGE");
   const [pledgeCat, setPledgeCat] = useState(
@@ -411,8 +411,7 @@ export function GuaranteeForm({
       return (await api.post("/guarantees/", fd)).data;
     },
     onSuccess: () => {
-      const key = draftKey(applicationId);
-      if (key) sessionStorage.removeItem(key);
+      if (draftKey) sessionStorage.removeItem(draftKey);
       qc.invalidateQueries({ queryKey: ["guarantees"] });
       qc.invalidateQueries({ queryKey: ["collateral-summary"] });
       if (guaranteeId)
@@ -482,10 +481,9 @@ export function GuaranteeForm({
   const selectedSurety = suretyQuery.data ?? null;
 
   function leaveToCreateSurety() {
-    const key = draftKey(applicationId);
-    if (key) {
+    if (draftKey) {
       sessionStorage.setItem(
-        key,
+        draftKey,
         JSON.stringify({
           pending: true,
           gType,
@@ -623,7 +621,7 @@ export function GuaranteeForm({
             </div>
           </div>
         </div>,
-        document.body,
+        workspaceElement,
       )}
       <Card
         title={

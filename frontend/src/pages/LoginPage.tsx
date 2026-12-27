@@ -13,7 +13,10 @@ import {
   useAuth,
 } from "@/auth/AuthContext";
 import { clearIdleNotice, peekIdleNotice } from "@/auth/idleSession";
+import { useEmailMfaTiming, type EmailMfaChallenge } from "@/auth/emailMfa";
 import { homePath } from "@/auth/routePerms";
+import { MfaEnrollmentKey } from "@/components/MfaEnrollmentKey";
+import { MfaEmailFields } from "@/components/MfaEmailFields";
 import {
   applyTenantTheme,
   readRememberedLoginTenantCode,
@@ -33,18 +36,24 @@ function initialTenantCode(
   ).toUpperCase();
 }
 
-export function LoginPage() {
-  const { user, login, sessionExpired } = useAuth();
+type MfaStep =
+  | { kind: "verify" }
+  | { kind: "enroll"; secret: string }
+  | { kind: "email"; challenge: EmailMfaChallenge };
+
+export function LoginPage({ resume = false }: { resume?: boolean }) {
+  const { user, login, logout } = useAuth();
   const navigate = useNavigate();
   const { tenantCode: routeCode } = useParams<{ tenantCode?: string }>();
   const [searchParams] = useSearchParams();
   const [tenantCode, setTenantCode] = useState(() =>
     initialTenantCode(routeCode, searchParams.get("filiale")),
   );
-  const [username, setUsername] = useState("");
+  const [username, setUsername] = useState(resume ? user?.username ?? "" : "");
   const [password, setPassword] = useState("");
   const [otp, setOtp] = useState("");
-  const [mfaStep, setMfaStep] = useState(false);
+  const [mfaStep, setMfaStep] = useState<MfaStep | null>(null);
+  const emailTiming = useEmailMfaTiming(mfaStep?.kind === "email" ? mfaStep.challenge : null);
   const [error, setError] = useState<string | null>(null);
   const [idleNotice] = useState(peekIdleNotice);
   const [submitting, setSubmitting] = useState(false);
@@ -69,7 +78,7 @@ export function LoginPage() {
     }
   }, [routeCode]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (user) {
+  if (user && !resume) {
     return (
       <Navigate
         to={user.must_change_password ? "/changer-mot-de-passe" : homePath(user)}
@@ -78,10 +87,10 @@ export function LoginPage() {
     );
   }
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function authenticate(code?: string) {
+    if (submitting) return;
     setError(null);
-    clearIdleNotice();
+    if (!resume) clearIdleNotice();
     setSubmitting(true);
     try {
       if (resolvedCode) {
@@ -89,11 +98,18 @@ export function LoginPage() {
       } else if (tenantCode.trim()) {
         rememberLoginTenantCode(tenantCode);
       }
-      const result = await login(
-        username,
-        password,
-        mfaStep ? otp : undefined,
-      );
+      const result = await login(username, password, code);
+      if (result.step === "email") {
+        setMfaStep({ kind: "email", challenge: result.challenge });
+        setOtp("");
+        return;
+      }
+      if (result.step === "enrollment") {
+        setMfaStep({ kind: "enroll", secret: result.secret });
+        setOtp("");
+        return;
+      }
+      if (resume) return;
       navigate(
         result.mustChangePassword
           ? "/changer-mot-de-passe"
@@ -102,15 +118,17 @@ export function LoginPage() {
       );
     } catch (err) {
       if (err instanceof MfaRequiredError) {
-        setMfaStep(true);
+        setMfaStep({ kind: "verify" });
+        setOtp("");
         setError(null);
       } else if (err instanceof MfaInvalidError) {
-        setError("Code MFA invalide.");
+        setOtp("");
+        setError(mfaStep?.kind === "email" ? "Code invalide ou expiré. Vérifiez le dernier e-mail reçu." : "Code MFA invalide.");
       } else {
         setError(
           err instanceof Error ? err.message : "Identifiants invalides.",
         );
-        setMfaStep(false);
+        if (mfaStep?.kind !== "email") setMfaStep(null);
         setOtp("");
       }
     } finally {
@@ -118,9 +136,15 @@ export function LoginPage() {
     }
   }
 
+  function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!emailTiming.expired) void authenticate(mfaStep ? otp : undefined);
+  }
+
   const subtitle = branding
     ? `Connexion — ${tenantName}`
     : "Gestion des dossiers de crédit — Thuin Tech";
+  const mfaAction = mfaStep?.kind === "enroll" ? "Activer et se connecter" : "Valider le code";
 
   return (
     <div className="login-screen">
@@ -137,13 +161,13 @@ export function LoginPage() {
             <span className="login-tenant-chip">{resolvedCode}</span>
           )}
         </div>
-        {(idleNotice || sessionExpired) && (
-          <div className="notice-warning">Session fermée après 2 minutes sans activité.</div>
+        {(idleNotice || resume) && (
+          <div className="notice-warning" role="status">Session expirée. Reconnectez-vous pour reprendre votre travail.</div>
         )}
         <form onSubmit={handleSubmit} className="login-form">
           {!mfaStep ? (
             <>
-              <label className="field">
+              {!resume && <label className="field">
                 <span>Code filiale</span>
                 <div className="input-icon">
                   <Building2 />
@@ -170,13 +194,15 @@ export function LoginPage() {
                     Filiale introuvable ou inactive — charte par défaut affichée.
                   </span>
                 )}
-              </label>
+              </label>}
               <label className="field">
                 <span>Identifiant</span>
                 <div className="input-icon">
                   <User />
                   <input
                     value={username}
+                    readOnly={submitting || (resume && Boolean(user?.username))}
+                    autoComplete="username"
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="votre identifiant"
                     autoFocus={!tenantCode}
@@ -191,6 +217,9 @@ export function LoginPage() {
                   <input
                     type="password"
                     value={password}
+                    readOnly={submitting}
+                    autoComplete="current-password"
+                    autoFocus={resume}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
                     required
@@ -198,39 +227,56 @@ export function LoginPage() {
                 </div>
               </label>
             </>
+          ) : mfaStep.kind === "email" ? (
+            <MfaEmailFields
+              challenge={mfaStep.challenge}
+              {...emailTiming}
+              busy={submitting}
+              otp={otp}
+              onChange={setOtp}
+              onResend={() => void authenticate()}
+            />
           ) : (
-            <label className="field">
-              <span>Code MFA (application d’authentification)</span>
-              <div className="input-icon">
-                <KeyRound />
-                <input
-                  value={otp}
-                  onChange={(e) => setOtp(e.target.value)}
-                  placeholder="123456"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  autoFocus
-                  required
-                />
-              </div>
-            </label>
+            <>
+              {mfaStep.kind === "enroll" && (
+                <>
+                  <p>Votre compte exige un second facteur. Configurez votre application, puis saisissez son code à six chiffres.</p>
+                  <MfaEnrollmentKey secret={mfaStep.secret} />
+                </>
+              )}
+              <label className="field">
+                <span>Code MFA (application d’authentification)</span>
+                <div className="input-icon">
+                  <KeyRound />
+                  <input
+                    value={otp}
+                    onChange={(e) => setOtp(e.target.value)}
+                    placeholder="123456"
+                    inputMode="numeric"
+                    pattern="[0-9]{6}"
+                    maxLength={6}
+                    autoComplete="one-time-code"
+                    autoFocus
+                    required
+                  />
+                </div>
+              </label>
+            </>
           )}
-          {error && <div className="form-error">{error}</div>}
-          <button className="btn btn-primary btn-block" disabled={submitting}>
+          {error && <div className="form-error" role="alert">{error}</div>}
+          <button className="btn btn-primary btn-block" disabled={submitting || emailTiming.expired}>
             <LogIn />
-            {submitting
-              ? "Connexion…"
-              : mfaStep
-                ? "Valider le code"
-                : "Se connecter"}
+            {submitting ? "Connexion…" : mfaStep ? mfaAction : resume ? "Reprendre ma session" : "Se connecter"}
           </button>
           {mfaStep && (
             <button
               type="button"
+              disabled={submitting}
               className="btn btn-ghost btn-block"
               onClick={() => {
-                setMfaStep(false);
+                setMfaStep(null);
                 setOtp("");
+                setPassword("");
                 setError(null);
               }}
             >
@@ -238,6 +284,10 @@ export function LoginPage() {
             </button>
           )}
         </form>
+        {resume && <button type="button" className="btn btn-ghost btn-block" disabled={submitting}
+          onClick={() => { void logout(); navigate("/login", { replace: true }); }}>
+          Quitter et changer de compte
+        </button>}
       </div>
     </div>
   );

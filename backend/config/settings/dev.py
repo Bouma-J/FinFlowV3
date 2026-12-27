@@ -3,6 +3,11 @@ from .base import *  # noqa: F401,F403
 from .base import INSTALLED_APPS, MIDDLEWARE
 
 DEBUG = True
+MFA_ALLOW_TEST_MAIL_BACKENDS = True
+if DATABASES["default"]["ENGINE"] == "django.db.backends.sqlite3":
+    # SQLite réserve l’écriture dès l’ouverture d’une transaction. La connexion
+    # et les signaux d’activité des autres onglets peuvent alors se succéder.
+    DATABASES["default"].setdefault("OPTIONS", {}).setdefault("transaction_mode", "IMMEDIATE")
 ALLOW_SIMULATED_CBS_SETUP = True
 
 INSTALLED_APPS += ["debug_toolbar"]
@@ -16,6 +21,8 @@ EMAIL_BACKEND = env(
     "EMAIL_BACKEND",
     default="django.core.mail.backends.console.EmailBackend",
 )
+if EMAIL_BACKEND == "django.core.mail.backends.filebased.EmailBackend":
+    EMAIL_FILE_PATH = env("EMAIL_FILE_PATH")
 
 # Exécution synchrone des tâches Celery en dev (pas besoin de broker)
 CELERY_TASK_ALWAYS_EAGER = True

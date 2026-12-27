@@ -94,18 +94,25 @@ Alignement des nouvelles actions recouvrement / ML :
 - Encaissement sur dossier → `collections.add_repayment`
 - Dépôt acte signé (main levée) → initiateur **ou** validateur du circuit
 
-Superutilisateur / staff : accès admin Django (`/django-admin/`).
+L’administration technique (`/django-admin/`) est réservée aux utilisateurs staff de niveau Groupe et aux superutilisateurs staff.
 
-## 3. MFA (TOTP)
+## 3. Authentification à deux facteurs par utilisateur
 
-Activation (utilisateur connecté) :
-1. `POST /auth/mfa/setup/` → secret + URI `otpauth://`
-2. Scanner dans une app MFA
-3. `POST /auth/mfa/confirm/` avec un OTP valide
+Dans **Administration → Utilisateurs**, ouvrez **Modifier** sur le compte concerné. Dans **Méthode MFA**, choisissez **Application d’authentification** ou **E-mail**. Cochez **Exiger l’authentification à deux facteurs (MFA) pour ce compte** si le titulaire doit utiliser ce facteur à chaque connexion, puis enregistrez. Ces réglages sont également disponibles à la création. La colonne **MFA** indique l’état de chaque compte.
 
-Désactivation : mot de passe + OTP (`/auth/mfa/disable/`).
+Avec l’application, le titulaire associe la clé à sa première connexion. Avec l’e-mail, vérifiez l’adresse enregistrée et la capacité de FinFlow à y acheminer les messages. Le serveur utilise le SMTP de la filiale lorsqu’il est configuré, ou le service d’envoi de l’instance. Le bouton **Tester l’envoi** dans les paramètres des alertes e-mail permet de contrôler la remise au serveur de messagerie. À la connexion, FinFlow demande le code reçu après la saisie des identifiants.
 
-En cas de perte du second facteur : intervention admin (vider `mfa_secret`, `mfa_enabled=False`) sous procédure contrôlée.
+Une modification de la méthode d’un compte déjà activé, ou de son adresse lorsque le MFA par e-mail est actif, ferme les sessions existantes. Le titulaire doit confirmer le nouveau facteur à sa prochaine connexion à FinFlow, y compris si l’activation était volontaire. Pour un compte facultatif, **Mon profil → Authentification à deux facteurs** permet d’activer la méthode attribuée ou de la désactiver avec le mot de passe et un code. Décocher l’obligation dans l’administration laisse le facteur déjà configuré actif.
+
+### Délai d’inactivité
+
+Dans **Administration → Utilisateurs**, renseignez **Délai d’inactivité (minutes)** à la création ou à la modification du compte. Le délai initial est de 2 minutes. Les valeurs admises vont de 1 à 1 440 minutes. Une modification s’applique aussi aux sessions ouvertes, à partir de leur dernière activité.
+
+La saisie et les interactions dans FinFlow prolongent la session. Les actualisations automatiques en arrière-plan et le renouvellement des jetons laissent courir le délai. À l’expiration, le titulaire se reconnecte dans l’onglet ouvert pour reprendre son travail.
+
+Dans l’administration technique Django, **Se reconnecter** ouvre l’authentification dans un second onglet. Après confirmation, revenez au formulaire d’origine et choisissez **Reprendre** si la fenêtre de verrouillage est encore visible.
+
+Lors de la première mise à jour qui introduit ce réglage, les sessions ouvertes avec l’ancienne version nécessitent une nouvelle connexion. Invitez les utilisateurs à enregistrer leur saisie avant le déploiement.
 
 ## 3 bis. Mots de passe
 

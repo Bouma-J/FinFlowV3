@@ -1,10 +1,10 @@
 """Limitation de débit API (anti-abus)."""
 
-from rest_framework.throttling import AnonRateThrottle, SimpleRateThrottle
+from rest_framework.throttling import SimpleRateThrottle, UserRateThrottle
 
 
-class LoginRateThrottle(AnonRateThrottle):
-    """Limite les tentatives d'obtention de jeton JWT."""
+class LoginRateThrottle(UserRateThrottle):
+    """Limite les connexions par IP ou par compte pour une session déjà identifiée."""
 
     scope = "login"
 

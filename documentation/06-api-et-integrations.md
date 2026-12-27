@@ -20,19 +20,22 @@ POST /api/v1/auth/token/
 {"username":"group_admin","password":"…","otp":"123456"}
 ```
 
-Réponse : `{ "access", "refresh" }`.  
-Si MFA actif sans OTP → `401` avec `code: mfa_required`.
+Une connexion réussie renvoie `access`, `refresh` et `must_change_password`. Pour un compte déjà équipé d’une application, l’absence de code donne `401` avec `mfa_required`. Un code incorrect donne `mfa_invalid`.
+
+Lorsqu’une application doit être associée, les identifiants valides donnent une réponse `200` avec `code: mfa_enrollment_required`, `secret` et `provisioning_uri`. Pour un compte devant confirmer un code par e-mail, la réponse est `200` avec `code: mfa_email_required`, l’adresse masquée `destination` et les délais `expires_in` et `resend_after` en secondes. Dans les deux cas, le client renvoie les identifiants et le champ `otp` au même endpoint pour obtenir la session. Il doit vérifier la présence de la paire de jetons avant d’ouvrir la session. Après le délai de renvoi, il peut demander un nouveau code par e-mail en soumettant à nouveau les identifiants seuls.
 
 | Endpoint | Description |
 |----------|-------------|
 | `POST /auth/token/` | Login |
 | `POST /auth/token/refresh/` | Nouveau access (+ refresh rotaté) |
-| `POST /auth/logout/` | Blacklist du refresh |
-| `POST /auth/mfa/setup/` | Génère secret TOTP |
-| `POST /auth/mfa/confirm/` | Active MFA |
-| `POST /auth/mfa/disable/` | Désactive MFA |
+| `POST /auth/logout/` | Ferme la session courante et invalide son jeton de renouvellement |
+| `POST /auth/session/activity/` | Signale une interaction de l’utilisateur. Renvoie le délai `idle_timeout_minutes`, l’échéance `idle_expires_at` et la durée restante `idle_remaining_ms` |
+| `POST /auth/session/lock/` | Ferme la session identifiée par le jeton courant |
+| `POST /auth/mfa/setup/` | Prépare la clé de l’application ou envoie le code d’activation par e-mail selon la méthode du compte |
+| `POST /auth/mfa/confirm/` | Confirme l’activation volontaire avec le code et renvoie la nouvelle paire de jetons |
+| `POST /auth/mfa/disable/` | Pour l’e-mail, un premier appel avec le mot de passe envoie un code dédié. Le mot de passe et le code de la méthode active confirment la désactivation facultative et renouvellent les jetons |
 
-Profil courant : `GET /users/me/`.
+Le profil courant (`GET /users/me/`) expose la méthode `mfa_method` (`TOTP` ou `EMAIL`), l’obligation `mfa_required` et l’activation `mfa_enabled`. L’administrateur choisit la méthode et l’obligation. Le titulaire confirme l’activation avec un code.
 
 ## 3. Ressources principales (routers)
 

@@ -5,7 +5,7 @@ from rest_framework import serializers
 from apps.common.tenancy import get_current_tenant_id
 from apps.tenants.models import Agency
 
-from .models import DataScope, Delegation, TenantRole, User
+from .models import DataScope, Delegation, MfaMethod, TenantRole, User, validate_mfa_delivery
 from .capabilities import CAPABILITIES
 from .services import (
     create_tenant_role,
@@ -195,6 +195,18 @@ class AgencySummarySerializer(serializers.ModelSerializer):
         fields = ["id", "code", "name"]
 
 
+class PersonalDetailsSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ["first_name", "last_name", "email", "phone"]
+        extra_kwargs = {"email": {"allow_blank": False}}
+
+    def validate_email(self, value):
+        if self.instance.mfa_method == MfaMethod.EMAIL and value != self.instance.email:
+            raise serializers.ValidationError("Demandez à un administrateur de modifier l’adresse de réception de vos codes MFA.")
+        return value
+
+
 class UserSerializer(serializers.ModelSerializer):
     groups = UserGroupSerializer(many=True, read_only=True)
     group_ids = serializers.PrimaryKeyRelatedField(
@@ -218,12 +230,12 @@ class UserSerializer(serializers.ModelSerializer):
             "id", "username", "email", "first_name", "last_name",
             "tenant", "agency", "agencies_detail", "agency_ids",
             "data_scope", "is_group_level", "is_staff", "employee_id",
-            "cbs_id", "phone", "mfa_enabled", "must_change_password", "is_active",
+            "cbs_id", "phone", "mfa_required", "mfa_method", "mfa_enabled", "mfa_reenrollment_pending", "idle_timeout_minutes", "must_change_password", "is_active",
             "groups", "group_ids",
             "date_joined", "last_login",
         ]
         read_only_fields = [
-            "id", "date_joined", "last_login", "is_staff", "must_change_password",
+            "id", "date_joined", "last_login", "is_staff", "must_change_password", "mfa_enabled", "mfa_reenrollment_pending",
         ]
 
     def validate_cbs_id(self, value):
@@ -252,6 +264,10 @@ class UserSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         validate_account_administration(attrs, self.instance, self.context)
+        validate_mfa_delivery(
+            attrs.get("mfa_method", getattr(self.instance, "mfa_method", MfaMethod.TOTP)),
+            attrs.get("email", getattr(self.instance, "email", "")),
+        )
         request = self.context.get("request")
         actor = getattr(request, "user", None) if request else None
         if "is_staff" in attrs:
@@ -406,7 +422,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
             "id", "username", "email", "first_name", "last_name",
             "tenant", "agency", "agency_ids", "data_scope",
             "is_group_level", "employee_id", "cbs_id", "phone",
-            "is_active", "group_ids", "as_filiale_admin",
+            "is_active", "group_ids", "as_filiale_admin", "mfa_required", "mfa_method", "idle_timeout_minutes",
             "password_delivery", "password", "password_confirm",
             "email_sent", "password_delivery_mode",
         ]
@@ -431,6 +447,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
         from .password_services import validate_password_delivery
 
         validate_account_administration(attrs, None, self.context)
+        validate_mfa_delivery(attrs.get("mfa_method"), attrs.get("email"))
         as_admin = attrs.pop("as_filiale_admin", False)
         request = self.context.get("request")
         actor = getattr(request, "user", None) if request else None
@@ -556,6 +573,9 @@ class UserCreateSerializer(serializers.ModelSerializer):
                 phone=validated_data.get("phone", ""),
                 employee_id=validated_data.get("employee_id", ""),
                 cbs_id=validated_data.get("cbs_id", ""),
+                mfa_required=validated_data.get("mfa_required", False),
+                mfa_method=validated_data.get("mfa_method"),
+                idle_timeout_minutes=validated_data.get("idle_timeout_minutes"),
                 agency_ids=agencies,
                 send_credentials=send_mail,
                 must_change_password=True,
@@ -606,6 +626,9 @@ class ProvisionFilialeAdminSerializer(serializers.Serializer):
     """Payload dédié : création d'un admin filiale par l'admin Groupe."""
 
     username = serializers.CharField(max_length=150)
+    mfa_required = serializers.BooleanField(required=False)
+    mfa_method = serializers.ChoiceField(choices=MfaMethod.choices, required=False)
+    idle_timeout_minutes = serializers.IntegerField(required=False, min_value=1, max_value=1440)
     email = serializers.EmailField(required=False, allow_blank=True)
     first_name = serializers.CharField(
         required=False, allow_blank=True, default="", max_length=150
@@ -722,6 +745,9 @@ class ProvisionFilialeAdminSerializer(serializers.Serializer):
             employee_id=validated_data.get("employee_id", ""),
             cbs_id=validated_data.get("cbs_id", ""),
             agency_ids=validated_data.get("agency_objs") or [],
+            mfa_required=validated_data.get("mfa_required", False),
+            mfa_method=validated_data.get("mfa_method"),
+            idle_timeout_minutes=validated_data.get("idle_timeout_minutes"),
             send_credentials=send_mail,
             must_change_password=True,
         )
@@ -796,6 +822,8 @@ class ChangePasswordSerializer(serializers.Serializer):
 
 
 class MeSerializer(serializers.ModelSerializer):
+    idle_expires_at = serializers.DateTimeField(read_only=True, default=None)
+    idle_remaining_ms = serializers.SerializerMethodField()
     permissions = serializers.SerializerMethodField()
     roles = serializers.SerializerMethodField()
     tenant_branding = serializers.SerializerMethodField()
@@ -810,10 +838,16 @@ class MeSerializer(serializers.ModelSerializer):
         fields = [
             "id", "username", "email", "first_name", "last_name",
             "tenant", "agency", "agencies_detail", "data_scope",
-            "is_group_level", "is_staff", "is_superuser", "mfa_enabled",
-            "must_change_password", "roles", "permissions", "tenant_branding",
+            "is_group_level", "is_staff", "is_superuser", "mfa_required", "mfa_method", "mfa_enabled", "mfa_reenrollment_pending",
+            "must_change_password", "idle_timeout_minutes", "idle_expires_at", "idle_remaining_ms", "roles", "permissions", "tenant_branding",
             "features", "capabilities",
         ]
+
+    def get_idle_remaining_ms(self, obj):
+        from .idle_sessions import remaining_ms
+
+        deadline = getattr(obj, "idle_expires_at", None)
+        return remaining_ms(deadline) if deadline else None
 
     def get_permissions(self, obj):
         return sorted(obj.get_all_permissions())

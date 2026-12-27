@@ -7,4 +7,4 @@ class AccountsConfig(AppConfig):
     verbose_name = "Utilisateurs et habilitations"
 
     def ready(self):
-        from . import audit_signals  # noqa: F401
+        from . import audit_signals, schema  # noqa: F401

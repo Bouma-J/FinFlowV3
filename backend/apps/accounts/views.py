@@ -1,4 +1,6 @@
 from django.contrib.auth.models import Permission
+from django.core.exceptions import ValidationError as ModelValidationError
+from django.db import transaction
 from django.db.models import Count
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -23,6 +25,7 @@ from .serializers import (
     DelegationGiveSerializer,
     DelegationSerializer,
     MeSerializer,
+    PersonalDetailsSerializer,
     PermissionSerializer,
     ProvisionFilialeAdminSerializer,
     TenantRoleSerializer,
@@ -70,6 +73,8 @@ class UserViewSet(TenantContextMixin, viewsets.ModelViewSet):
         qs = User.objects.select_related("tenant", "agency").prefetch_related(
             "groups__tenant_role", "agencies"
         )
+        if self.action in {"update", "partial_update"}:
+            qs = qs.select_for_update(of=("self",))
         if not is_group_context():
             tenant_id = get_current_tenant_id()
             qs = qs.filter(tenant_id=tenant_id) if tenant_id else qs.none()
@@ -80,6 +85,10 @@ class UserViewSet(TenantContextMixin, viewsets.ModelViewSet):
             else:
                 qs = qs.filter(is_group_level=True)
         return qs
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -126,19 +135,19 @@ class UserViewSet(TenantContextMixin, viewsets.ModelViewSet):
     def me(self, request):
         """Profil de l'utilisateur connecté (lecture / mise à jour limitée)."""
         if request.method == "PATCH":
-            allowed = {"first_name", "last_name", "email", "phone"}
-            payload = {k: v for k, v in request.data.items() if k in allowed}
-            if "email" in payload and not str(payload["email"]).strip():
-                raise ValidationError({
-                    "email": "L'adresse e-mail ne peut pas être vide."
-                })
-            if payload:
-                for key, value in payload.items():
-                    setattr(request.user, key, value)
-                request.user.save(update_fields=list(payload.keys()))
-            invalidate_prefix("me", request.user.id)
+            with transaction.atomic():
+                account = User.objects.select_for_update().get(pk=request.user.pk)
+                serializer = PersonalDetailsSerializer(account, data=request.data, partial=True)
+                serializer.is_valid(raise_exception=True)
+                payload = serializer.validated_data
+                if payload:
+                    for key, value in payload.items():
+                        setattr(account, key, value)
+                    account.save(update_fields=list(payload))
+            invalidate_prefix("me", account.id)
+            account.idle_expires_at = getattr(request.user, "idle_expires_at", None)
             return Response(
-                MeSerializer(request.user, context={"request": request}).data
+                MeSerializer(account, context={"request": request}).data
             )
 
         data = MeSerializer(request.user, context={"request": request}).data
@@ -254,6 +263,8 @@ class UserViewSet(TenantContextMixin, viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         try:
             user = serializer.save()
+        except ModelValidationError as exc:
+            raise ValidationError(exc.message_dict) from exc
         except ValueError as exc:
             raise ValidationError({"detail": str(exc)}) from exc
         created = getattr(user, "_provision_created", True)

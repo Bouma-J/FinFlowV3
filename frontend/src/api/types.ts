@@ -18,6 +18,7 @@ export interface TenantBranding {
 }
 
 export type DataScope = "OWN" | "AGENCY" | "TENANT";
+export type MfaMethod = "TOTP" | "EMAIL";
 
 export interface AgencySummary {
   id: string;
@@ -39,6 +40,12 @@ export interface CurrentUser {
   is_staff: boolean;
   is_superuser: boolean;
   mfa_enabled: boolean;
+  mfa_required: boolean;
+  idle_timeout_minutes: number;
+  idle_expires_at: string | null;
+  idle_remaining_ms: number | null;
+  mfa_method: MfaMethod;
+  mfa_reenrollment_pending: boolean;
   must_change_password: boolean;
   roles: string[];
   capabilities: string[];
@@ -117,6 +124,11 @@ export interface AdminUser {
   is_group_level: boolean;
   is_staff: boolean;
   is_active: boolean;
+  mfa_required: boolean;
+  mfa_enabled: boolean;
+  idle_timeout_minutes: number;
+  mfa_method: MfaMethod;
+  mfa_reenrollment_pending: boolean;
   must_change_password?: boolean;
   employee_id: string;
   cbs_id?: string;

@@ -32,7 +32,7 @@ function extractError(err: unknown): string {
   return apiErrorMessage(err, "Impossible de changer le mot de passe.");
 }
 
-export function ForceChangePasswordPage() {
+export function ForceChangePasswordPage({ resume = false }: { resume?: boolean }) {
   const { user, refreshUser, logout, markPasswordChanged } = useAuth();
   const { branding, logoUrl, tenantName, tenantCode } = useTenantBranding();
   const navigate = useNavigate();
@@ -60,6 +60,7 @@ export function ForceChangePasswordPage() {
       } catch {
         // Le drapeau local suffit pour sortir de l'écran forcé.
       }
+      if (resume) return;
       const nextUser = user
         ? { ...user, must_change_password: false }
         : user;

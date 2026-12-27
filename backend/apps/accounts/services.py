@@ -1043,6 +1043,9 @@ def provision_filiale_admin(
     agency_ids=None,
     send_credentials=True,
     must_change_password=True,
+    mfa_required=False,
+    mfa_method=None,
+    idle_timeout_minutes=None,
 ):
     """
     Crée (ou met à jour) un administrateur de filiale :
@@ -1076,7 +1079,7 @@ def provision_filiale_admin(
                 "Toutes les agences doivent appartenir à la filiale."
             )
 
-    user, created = User.objects.get_or_create(
+    user, created = User.objects.select_for_update().get_or_create(
         username=username,
         defaults={
             "email": email,
@@ -1092,6 +1095,9 @@ def provision_filiale_admin(
             "employee_id": employee_id,
             "cbs_id": cbs_id,
             "must_change_password": must_change_password,
+            "mfa_required": mfa_required,
+            **({"mfa_method": mfa_method} if mfa_method is not None else {}),
+            **({"idle_timeout_minutes": idle_timeout_minutes} if idle_timeout_minutes is not None else {}),
         },
     )
     email_sent = False
@@ -1125,6 +1131,14 @@ def provision_filiale_admin(
         user.data_scope = DataScope.TENANT
         user.is_staff = True
         user.is_active = True
+        # Un reprovisionnement conserve les obligations déjà posées. Leur
+        # retrait se fait depuis la modification explicite du compte.
+        if mfa_required:
+            user.mfa_required = True
+        if mfa_method is not None:
+            user.mfa_method = mfa_method
+        if idle_timeout_minutes is not None:
+            user.idle_timeout_minutes = idle_timeout_minutes
         if first_name:
             user.first_name = first_name
         if last_name:

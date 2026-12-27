@@ -4,8 +4,9 @@ from django.contrib.auth.admin import GroupAdmin as BaseGroupAdmin
 from django.contrib.auth.forms import UserChangeForm, UserCreationForm
 from django.contrib.auth.models import Group
 from django import forms
+from apps.common.permissions import is_configuration_administrator
 
-from .models import Delegation, TenantRole, User
+from .models import Delegation, MfaMethod, TenantRole, User
 from .capabilities import CAPABILITIES, group_capabilities, validate_capability_combination
 from .services import validate_groups_for_tenant, validate_sod_role_assignment
 
@@ -94,19 +95,42 @@ class TenantRoleAdmin(admin.ModelAdmin):
 class UserAdmin(BaseUserAdmin):
     form = AccountChangeForm
     add_form = AccountCreationForm
+    readonly_fields = (*BaseUserAdmin.readonly_fields, "mfa_enabled", "mfa_reenrollment_pending")
     list_display = [
         "username", "email", "first_name", "last_name",
         "tenant", "is_group_level", "is_active",
     ]
-    list_filter = ["is_group_level", "is_active", "tenant", "groups"]
+    list_filter = ["is_group_level", "is_active", "tenant", "groups", "mfa_required", "mfa_method", "mfa_enabled"]
+    add_fieldsets = BaseUserAdmin.add_fieldsets + (
+        ("Authentification", {"fields": ("email", "mfa_required", "mfa_method", "idle_timeout_minutes")}),
+    )
     fieldsets = BaseUserAdmin.fieldsets + (
         ("FIN_FLOW", {
             "fields": (
                 "tenant", "agency", "is_group_level",
-                "employee_id", "cbs_id", "phone", "mfa_enabled",
+                "employee_id", "cbs_id", "phone", "mfa_required", "mfa_method", "mfa_enabled", "mfa_reenrollment_pending", "idle_timeout_minutes",
             )
         }),
     )
+
+    def get_queryset(self, request):
+        users = super().get_queryset(request)
+        if request.method == "POST" and getattr(request.resolver_match, "url_name", None) == "accounts_user_change":
+            # La méthode et l'adresse restent identiques entre le contrôle des droits et l'écriture.
+            return users.select_for_update(of=("self",))
+        return users
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        actor = request.user
+        outside_tenant = obj and not (actor.is_superuser or actor.is_group_level) and (
+            obj.is_group_level or not actor.tenant_id or actor.tenant_id != obj.tenant_id
+        )
+        if outside_tenant or not is_configuration_administrator(actor):
+            if obj and obj.mfa_method == MfaMethod.EMAIL:
+                return (*fields, "mfa_required", "mfa_method", "email", "idle_timeout_minutes")
+            return (*fields, "mfa_required", "mfa_method", "idle_timeout_minutes")
+        return fields
 
 
 @admin.register(Delegation)

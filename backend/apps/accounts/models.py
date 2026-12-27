@@ -6,9 +6,12 @@ RBAC : on s'appuie sur les groupes et permissions natifs de Django
 temporairement les pouvoirs d'un valideur à un autre.
 """
 import uuid
+from datetime import timedelta
 
 from django.contrib.auth.models import AbstractUser, UserManager as DjangoUserManager
-from django.db import models
+from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator, validate_email
+from django.db import models, router, transaction
 from django.utils import timezone
 
 from .capabilities import CAPABILITY_PERMISSIONS
@@ -18,6 +21,19 @@ class DataScope(models.TextChoices):
     OWN = "OWN", "Ses propres dossiers"
     AGENCY = "AGENCY", "Son agence"
     TENANT = "TENANT", "Toute la filiale"
+
+
+class MfaMethod(models.TextChoices):
+    TOTP = "TOTP", "Application d’authentification"
+    EMAIL = "EMAIL", "E-mail"
+
+
+def validate_mfa_delivery(method, email):
+    if method == MfaMethod.EMAIL:
+        try:
+            validate_email(email or "")
+        except ValidationError as exc:
+            raise ValidationError({"email": "Une adresse e-mail valide est obligatoire pour recevoir les codes MFA."}) from exc
 
 
 class UserManager(DjangoUserManager):
@@ -83,7 +99,15 @@ class User(AbstractUser):
         help_text="Identifiant Perfect / CBS du gestionnaire (optionnel).",
     )
     phone = models.CharField("téléphone", max_length=50, blank=True)
+    idle_timeout_minutes = models.PositiveSmallIntegerField(
+        "délai de déconnexion après inactivité (minutes)", default=2,
+        validators=[MinValueValidator(1), MaxValueValidator(1440)],
+    )
+    mfa_required = models.BooleanField("MFA obligatoire", default=False)
+    mfa_method = models.CharField("méthode MFA", max_length=5, choices=MfaMethod.choices, default=MfaMethod.TOTP)
     mfa_enabled = models.BooleanField("MFA activé", default=False)
+    mfa_reenrollment_pending = models.BooleanField("nouvelle confirmation MFA requise", default=False, editable=False)
+    mfa_session_version = models.PositiveIntegerField(default=0, editable=False)
     mfa_secret_encrypted = models.CharField(
         "secret TOTP",
         max_length=256,
@@ -103,9 +127,34 @@ class User(AbstractUser):
         verbose_name = "utilisateur"
         verbose_name_plural = "utilisateurs"
         permissions = CAPABILITY_PERMISSIONS
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(idle_timeout_minutes__range=(1, 1440)),
+                name="accounts_user_idle_timeout_range",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(mfa_method=MfaMethod.TOTP) | (models.Q(mfa_method=MfaMethod.EMAIL) & ~models.Q(email="")),
+                name="accounts_user_valid_mfa_delivery",
+            ),
+        ]
 
     def __str__(self):
         return self.get_full_name() or self.username
+
+    _policy_inputs = ("mfa_required", "mfa_method", "email", "idle_timeout_minutes")
+    _mfa_state = ("mfa_enabled", "mfa_reenrollment_pending", "mfa_secret_encrypted", "mfa_session_version")
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        user = super().from_db(db, field_names, values)
+        user._loaded_policy_inputs = {name: user.__dict__[name] for name in cls._policy_inputs if name in field_names}
+        return user
+
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        super().refresh_from_db(using=using, fields=fields, from_queryset=from_queryset)
+        snapshot = self.__dict__.setdefault("_loaded_policy_inputs", {})
+        snapshot.update({name: self.__dict__[name] for name in self._policy_inputs
+                         if name in self.__dict__ and (fields is None or name in fields)})
 
     @property
     def mfa_secret(self):
@@ -120,8 +169,9 @@ class User(AbstractUser):
         self.mfa_secret_encrypted = encrypt_str(value)
 
     def clean(self):
-        from django.core.exceptions import ValidationError
-
+        validate_mfa_delivery(self.mfa_method, self.email)
+        if self.data_scope not in DataScope.values:
+            raise ValidationError({"data_scope": "Le périmètre du compte est inconnu."})
         if not self.is_group_level and self.tenant_id is None:
             raise ValidationError(
                 "Un utilisateur filiale doit être rattaché à une filiale."
@@ -146,9 +196,67 @@ class User(AbstractUser):
                 )
 
     def save(self, *args, **kwargs):
-        super().save(*args, **kwargs)
+        fields = kwargs.get("update_fields")
+        inputs = set(self._policy_inputs) if fields is None else set(self._policy_inputs).intersection(fields)
+        if self._state.adding:
+            validate_mfa_delivery(self.mfa_method, self.email)
+        if not self._state.adding and inputs:
+            database = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+            with transaction.atomic(using=database):
+                policy = User.objects.using(database).select_for_update().values(
+                    *self._policy_inputs, *self._mfa_state,
+                ).get(pk=self.pk)
+                if fields is None:
+                    # Un formulaire ouvert avant un changement ne rétablit pas l'ancien facteur.
+                    for name in self._mfa_state:
+                        setattr(self, name, policy[name])
+                    snapshot = getattr(self, "_loaded_policy_inputs", {})
+                    for name in inputs:
+                        if name not in self.__dict__ or (name in snapshot and self.__dict__[name] == snapshot[name]):
+                            setattr(self, name, policy[name])
+                effective = {name: getattr(self, name) if name in inputs else policy[name] for name in self._policy_inputs}
+                validate_mfa_delivery(effective["mfa_method"], effective["email"])
+                factor_changed = effective["mfa_method"] != policy["mfa_method"] or (
+                    effective["mfa_method"] == MfaMethod.EMAIL and effective["email"] != policy["email"]
+                )
+                if factor_changed:
+                    self.mfa_enabled = False
+                    self.mfa_reenrollment_pending = policy["mfa_enabled"] or policy["mfa_reenrollment_pending"]
+                    self.mfa_secret_encrypted = ""
+                    self.mfa_session_version = policy["mfa_session_version"] + 1
+                    if fields is not None:
+                        kwargs["update_fields"] = set(fields) | set(self._mfa_state)
+                elif effective["mfa_required"] != policy["mfa_required"] and not policy["mfa_enabled"]:
+                    self.mfa_secret_encrypted = ""
+                    self.mfa_session_version = policy["mfa_session_version"]
+                    if effective["mfa_required"]:
+                        self.mfa_session_version += 1
+                    if fields is not None:
+                        kwargs["update_fields"] = set(fields) | {"mfa_secret_encrypted", "mfa_session_version"}
+                super().save(*args, **kwargs)
+                if effective["idle_timeout_minutes"] != policy["idle_timeout_minutes"]:
+                    LoginSession.objects.using(database).filter(user=self, expires_at__gt=timezone.now()).update(
+                        expires_at=models.F("last_activity_at") + timedelta(minutes=effective["idle_timeout_minutes"]),
+                    )
+        else:
+            super().save(*args, **kwargs)
+        if inputs:
+            snapshot = self.__dict__.setdefault("_loaded_policy_inputs", {})
+            snapshot.update({name: getattr(self, name) for name in inputs})
         if self.agency_id and not self.agencies.filter(pk=self.agency_id).exists():
             self.agencies.add(self.agency)
+
+
+class LoginSession(models.Model):
+    """Session commune à la paire de jetons et à ses renouvellements."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
+    last_activity_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        indexes = [models.Index(fields=("user", "expires_at"), name="accounts_login_idle_idx")]
 
 
 class Delegation(models.Model):
@@ -228,3 +336,21 @@ class TenantRole(models.Model):
 
     def __str__(self):
         return f"{self.tenant.code} — {self.name}"
+
+
+class EmailMfaChallenge(models.Model):
+    """Un seul code en cours par compte et par opération."""
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
+    purpose = models.CharField(max_length=10)
+    destination = models.EmailField()
+    session_version = models.PositiveIntegerField()
+    code_hash = models.CharField(max_length=128)
+    sent_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "purpose"], name="accounts_mfa_email_operation"),
+        ]

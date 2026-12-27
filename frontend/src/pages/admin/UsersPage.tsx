@@ -1,11 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Plus, Shield, UsersRound, X } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 
 import { api } from "@/api/client";
-import type { AdminUser, Agency, CbsCatalogItem, DataScope, Paginated, RoleOption, Tenant } from "@/api/types";
+import type { AdminUser, Agency, CbsCatalogItem, DataScope, MfaMethod, Paginated, RoleOption, Tenant } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
+import { isFinflowAdmin } from "@/auth/routePerms";
 import { Card, PageHeader, PaginationBar, QueryStatus, TenantScopeNotice } from "@/components/ui";
 import { apiErrorMessage } from "@/utils/apiError";
 
@@ -16,6 +17,33 @@ const DATA_SCOPE_OPTIONS: { value: DataScope; label: string }[] = [
 ];
 
 type PasswordDelivery = "email" | "manual";
+
+const MFA_LABELS: Record<MfaMethod, string> = { TOTP: "Application d’authentification", EMAIL: "E-mail" };
+const DEFAULT_IDLE_MINUTES = 2;
+
+function IdleTimeoutField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const id = useId();
+  return (
+    <div className="field">
+      <label htmlFor={id}>Délai d’inactivité (minutes)</label>
+      <input id={id} aria-describedby={`${id}-help`} type="number" required min={1} max={1440} step={1} value={value}
+        onChange={(event) => onChange(event.target.value)} />
+      <small id={`${id}-help`} className="muted">Choisissez entre 1 et 1 440 minutes. À l’expiration du délai, l’utilisateur doit se reconnecter pour reprendre son travail.</small>
+    </div>
+  );
+}
+
+function MfaMethodField({ value, onChange }: { value: MfaMethod; onChange: (method: MfaMethod) => void }) {
+  return (
+    <label className="field">
+      <span>Méthode MFA</span>
+      <select value={value} onChange={(e) => onChange(e.target.value as MfaMethod)}>
+        <option value="TOTP">{MFA_LABELS.TOTP}</option>
+        <option value="EMAIL">{MFA_LABELS.EMAIL}</option>
+      </select>
+    </label>
+  );
+}
 
 const EMPTY = {
   username: "",
@@ -31,6 +59,9 @@ const EMPTY = {
   data_scope: "AGENCY" as DataScope,
   is_group_level: false,
   is_active: true,
+  mfa_required: false,
+  mfa_method: undefined as MfaMethod | undefined,
+  idleTimeout: undefined as string | undefined,
   group_ids: [] as number[],
   as_filiale_admin: false,
   password_delivery: "email" as PasswordDelivery,
@@ -40,11 +71,11 @@ const EMPTY = {
 
 export function AdminUsersPage() {
   const qc = useQueryClient();
-  const { user, activeTenant } = useAuth();
+  const { user, activeTenant, refreshUser } = useAuth();
   const needsTenant = Boolean(user?.is_group_level && !activeTenant);
-  const canProvisionFilialeAdmin = Boolean(user?.is_group_level && activeTenant);
-  const canCreateUser = hasPerm(user, "accounts.add_user");
-  const canChangeUser = hasPerm(user, "accounts.change_user");
+  const canProvisionFilialeAdmin = Boolean(user?.is_group_level && (user.is_staff || user.is_superuser) && activeTenant);
+  const canCreateUser = isFinflowAdmin(user) && hasPerm(user, "accounts.add_user");
+  const canChangeUser = isFinflowAdmin(user) && hasPerm(user, "accounts.change_user");
   const canOpenCreateForm = canCreateUser || canProvisionFilialeAdmin;
 
   const [showForm, setShowForm] = useState(false);
@@ -53,6 +84,10 @@ export function AdminUsersPage() {
   const [success, setSuccess] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [editing, setEditing] = useState<AdminUser | null>(null);
+  const [mfaPolicyChange, setMfaPolicyChange] = useState<boolean | null>(null);
+  const [mfaMethodChange, setMfaMethodChange] = useState<MfaMethod | null>(null);
+  const [idleTimeoutChange, setIdleTimeoutChange] = useState<string | null>(null);
+  const [emailChange, setEmailChange] = useState<string | null>(null);
   const [resetTarget, setResetTarget] = useState<AdminUser | null>(null);
   const [resetDelivery, setResetDelivery] = useState<PasswordDelivery>("email");
   const [resetPassword, setResetPassword] = useState("");
@@ -111,6 +146,11 @@ export function AdminUsersPage() {
 
   const createMutation = useMutation({
     mutationFn: async (payload: typeof form) => {
+      const sessionSettings = {
+        mfa_required: payload.mfa_required,
+        mfa_method: payload.mfa_method,
+        idle_timeout_minutes: payload.idleTimeout === undefined ? undefined : Number(payload.idleTimeout),
+      };
       const passwordFields = {
         password_delivery: payload.password_delivery,
         ...(payload.password_delivery === "manual"
@@ -130,6 +170,7 @@ export function AdminUsersPage() {
             phone: payload.phone,
             employee_id: payload.employee_id,
             cbs_id: payload.cbs_id,
+            ...sessionSettings,
             tenant: payload.tenant || activeTenant,
             ...(payload.agency ? { agency: payload.agency } : {}),
             agency_ids: payload.agency_ids,
@@ -156,6 +197,7 @@ export function AdminUsersPage() {
         data_scope: payload.data_scope,
         is_group_level: payload.is_group_level,
         is_active: payload.is_active,
+        ...sessionSettings,
         group_ids: payload.group_ids,
         as_filiale_admin: false,
         ...passwordFields,
@@ -195,11 +237,44 @@ export function AdminUsersPage() {
       id: string;
       data: Record<string, unknown>;
     }) => (await api.patch(`/users/${id}/`, data)).data,
-    onSuccess: () => {
+    onSuccess: (_, { id, data }) => {
       invalidate();
       setEditing(null);
+      if (data.idle_timeout_minutes !== undefined) setSuccess("Délai d’inactivité enregistré.");
+      if (id === user?.id && data.idle_timeout_minutes !== undefined) void refreshUser();
     },
   });
+
+  function editUser(account: AdminUser) {
+    patchMutation.reset();
+    setSuccess(null);
+    setMfaPolicyChange(null);
+    setMfaMethodChange(null);
+    setIdleTimeoutChange(null);
+    setEmailChange(null);
+    setEditing(account);
+  }
+
+  function saveEditedUser(event: FormEvent) {
+    event.preventDefault();
+    if (!editing || !canChangeUser) return;
+    patchMutation.mutate({
+      id: editing.id,
+      data: {
+        ...(emailChange === null ? {} : { email: emailChange }),
+        employee_id: editing.employee_id,
+        cbs_id: editing.cbs_id,
+        agency: editing.agency,
+        data_scope: editing.data_scope,
+        ...(mfaPolicyChange === null ? {} : { mfa_required: mfaPolicyChange }),
+        ...(mfaMethodChange === null ? {} : { mfa_method: mfaMethodChange }),
+        ...(idleTimeoutChange === null ? {} : { idle_timeout_minutes: Number(idleTimeoutChange) }),
+        agency_ids: editing.agencies_detail.map((a) => a.id),
+        group_ids: editing.groups.map((g) => g.id),
+        ...(user?.is_group_level ? { is_staff: editing.is_staff } : {}),
+      },
+    });
+  }
 
   const resetPwdMutation = useMutation({
     mutationFn: async ({
@@ -250,6 +325,10 @@ export function AdminUsersPage() {
     }
     if (form.password_delivery === "email" && !form.email.trim()) {
       setError("L'adresse e-mail est obligatoire pour l'envoi du mot de passe.");
+      return;
+    }
+    if (form.mfa_method === "EMAIL" && !form.email.trim()) {
+      setError("Une adresse e-mail est obligatoire pour recevoir les codes MFA.");
       return;
     }
     if (form.password_delivery === "manual") {
@@ -370,7 +449,7 @@ export function AdminUsersPage() {
         ) : undefined}
       />
 
-      {success && <div className="form-success" style={{ marginBottom: 12 }}>{success}</div>}
+      {success && <div className="form-success" role="status" style={{ marginBottom: 12 }}>{success}</div>}
 
       {showForm && (
         <form className="inline-form" onSubmit={submit}>
@@ -408,6 +487,17 @@ export function AdminUsersPage() {
               à la première connexion.
             </p>
           </fieldset>
+          <label className="field checkbox">
+            <input
+              type="checkbox"
+              checked={form.mfa_required}
+              onChange={(e) => setForm({ ...form, mfa_required: e.target.checked })}
+            />
+            <span>Exiger l’authentification à deux facteurs (MFA) pour ce compte</span>
+          </label>
+          <MfaMethodField value={form.mfa_method ?? "TOTP"} onChange={(method) => setForm({ ...form, mfa_method: method })} />
+          <IdleTimeoutField value={form.idleTimeout ?? String(DEFAULT_IDLE_MINUTES)}
+            onChange={(value) => setForm({ ...form, idleTimeout: value })} />
           {canProvisionFilialeAdmin && (
             <label className="checkbox" style={{ marginBottom: 12 }}>
               <input
@@ -436,7 +526,9 @@ export function AdminUsersPage() {
             <label className="field">
               <span>
                 E-mail
-                {form.password_delivery === "email"
+                {form.mfa_method === "EMAIL"
+                  ? " * (réception des codes MFA)"
+                  : form.password_delivery === "email"
                   ? " * (réception du mot de passe)"
                   : " (optionnel)"}
               </span>
@@ -444,7 +536,7 @@ export function AdminUsersPage() {
                 type="email"
                 value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })}
-                required={form.password_delivery === "email"}
+                required={form.password_delivery === "email" || form.mfa_method === "EMAIL"}
               />
             </label>
             {form.password_delivery === "manual" && (
@@ -707,17 +799,17 @@ export function AdminUsersPage() {
         </form>
       )}
 
-      {editing && (
+      {editing && canChangeUser && (
+        <form onSubmit={saveEditedUser}>
         <Card title={`Profil de ${editing.username}`}>
           <div className="form-grid">
             <label className="field">
               <span>E-mail</span>
               <input
                 type="email"
-                value={editing.email ?? ""}
-                onChange={(e) =>
-                  setEditing({ ...editing, email: e.target.value })
-                }
+                value={emailChange ?? editing.email ?? ""}
+                onChange={(e) => setEmailChange(e.target.value === editing.email ? null : e.target.value)}
+                required={(mfaMethodChange ?? editing.mfa_method) === "EMAIL"}
               />
             </label>
             <label className="field">
@@ -791,6 +883,24 @@ export function AdminUsersPage() {
                 <span>Administrateur (accès menus Admin)</span>
               </label>
             )}
+            <label className="field checkbox">
+              <input
+                type="checkbox"
+                checked={mfaPolicyChange ?? editing.mfa_required}
+                onChange={(e) => setMfaPolicyChange(e.target.checked === editing.mfa_required ? null : e.target.checked)}
+              />
+              <span>Exiger l’authentification à deux facteurs (MFA) pour ce compte</span>
+            </label>
+            <MfaMethodField
+              value={mfaMethodChange ?? editing.mfa_method}
+              onChange={(method) => setMfaMethodChange(method === editing.mfa_method ? null : method)}
+            />
+            <IdleTimeoutField value={idleTimeoutChange ?? String(editing.idle_timeout_minutes ?? DEFAULT_IDLE_MINUTES)}
+              onChange={(value) => setIdleTimeoutChange(value === String(editing.idle_timeout_minutes) ? null : value)} />
+            {(editing.mfa_enabled || editing.mfa_reenrollment_pending) &&
+              (mfaMethodChange || (editing.mfa_method === "EMAIL" && emailChange !== null)) && (
+                <p className="muted small">Les sessions seront fermées. L’utilisateur devra confirmer son nouveau facteur à sa prochaine connexion.</p>
+              )}
           </div>
 
           <div className="checkbox-group" style={{ marginTop: 12 }}>
@@ -849,37 +959,29 @@ export function AdminUsersPage() {
             </div>
           </div>
 
+          {patchMutation.isError && (
+            <div className="form-error" role="alert">
+              {apiErrorMessage(patchMutation.error, "La modification du compte a échoué.")}
+            </div>
+          )}
           <div className="row-actions" style={{ marginTop: 12 }}>
             <button
               className="btn btn-primary btn-sm"
-              onClick={() =>
-                patchMutation.mutate({
-                  id: editing.id,
-                  data: {
-                    email: editing.email,
-                    employee_id: editing.employee_id,
-                    cbs_id: editing.cbs_id,
-                    agency: editing.agency,
-                    data_scope: editing.data_scope,
-                    agency_ids: editing.agencies_detail.map((a) => a.id),
-                    group_ids: editing.groups.map((g) => g.id),
-                    ...(user?.is_group_level
-                      ? { is_staff: editing.is_staff }
-                      : {}),
-                  },
-                })
-              }
+              disabled={patchMutation.isPending}
+              type="submit"
             >
               Enregistrer
             </button>
             <button
               className="btn btn-ghost btn-sm"
+              type="button"
               onClick={() => setEditing(null)}
             >
               Annuler
             </button>
           </div>
         </Card>
+        </form>
       )}
 
       <QueryStatus
@@ -899,6 +1001,8 @@ export function AdminUsersPage() {
               <th>Périmètre</th>
               <th>Rôles</th>
               <th>Admin</th>
+              <th>MFA</th>
+              <th>Inactivité</th>
               <th>Actif</th>
               <th></th>
             </tr>
@@ -908,7 +1012,7 @@ export function AdminUsersPage() {
               <tr
                 key={u.id}
                 className={canChangeUser ? "row-clickable" : undefined}
-                onClick={canChangeUser ? () => setEditing(u) : undefined}
+                onClick={canChangeUser ? () => editUser(u) : undefined}
               >
                 <td>{u.username}</td>
                 <td className="small">{u.email || <span className="muted">—</span>}</td>
@@ -941,6 +1045,13 @@ export function AdminUsersPage() {
                   )}
                 </td>
                 <td>
+                  {u.mfa_required
+                    ? (u.mfa_enabled ? "Obligatoire, activé" : "Obligatoire, à configurer")
+                    : (u.mfa_enabled ? "Facultatif, activé" : "Facultatif")}
+                  <div className="muted small">{MFA_LABELS[u.mfa_method]}{u.mfa_reenrollment_pending && " · Nouvelle confirmation requise"}</div>
+                </td>
+                <td>{u.idle_timeout_minutes ?? DEFAULT_IDLE_MINUTES} min</td>
+                <td>
                   {canChangeUser ? (
                     <button
                       className={`badge badge-${u.is_active ? "success" : "muted"} badge-btn`}
@@ -967,7 +1078,7 @@ export function AdminUsersPage() {
                       <>
                         <button
                           className="btn btn-ghost btn-sm"
-                          onClick={() => setEditing(u)}
+                          onClick={() => editUser(u)}
                         >
                           Modifier
                         </button>

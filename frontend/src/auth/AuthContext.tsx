@@ -10,12 +10,14 @@ import {
 } from "react";
 import axios from "axios";
 
-import { api, tokenStore } from "@/api/client";
+import { api, authenticatedProfile, blockWorkspaceRequests, closeSession, revokeSession, SESSION_EXPIRED, tokenStore } from "@/api/client";
 import type { CurrentUser } from "@/api/types";
+import { emailMfaChallenge, type EmailMfaChallenge, type EmailMfaResponse } from "@/auth/emailMfa";
 import {
   clearSessionActivity,
   markIdleLogout,
-  sessionIsIdle,
+  applyIdlePolicy, clearIdleNotice, peekIdleNotice, remainingIdleTime, SESSION_OWNER, SIGN_OUT,
+  WORKSPACE_LOCKING, workspaceScope, type IdlePolicy,
   touchSessionActivity,
 } from "@/auth/idleSession";
 import { rememberLoginTenantCode } from "@/hooks/brandingTheme";
@@ -36,6 +38,16 @@ export class MfaInvalidError extends Error {
   }
 }
 
+type LoginResult =
+  | { step: "email"; challenge: EmailMfaChallenge }
+  | { step: "enrollment"; secret: string }
+  | { step: "authenticated"; mustChangePassword: boolean; user: CurrentUser | null };
+
+type LoginResponse =
+  | EmailMfaResponse
+  | { code: "mfa_enrollment_required"; secret: string }
+  | ({ access: string; refresh: string; must_change_password?: boolean } & IdlePolicy);
+
 interface AuthContextValue {
   user: CurrentUser | null;
   loading: boolean;
@@ -43,7 +55,7 @@ interface AuthContextValue {
     username: string,
     password: string,
     otp?: string,
-  ) => Promise<{ mustChangePassword: boolean; user: CurrentUser | null }>;
+  ) => Promise<LoginResult>;
   logout: () => Promise<void>;
   sessionExpired: boolean;
   refreshUser: () => Promise<void>;
@@ -87,13 +99,21 @@ function raiseAuthError(err: unknown): never {
     }
     if (code === "mfa_invalid") throw new MfaInvalidError();
     const status = err.response?.status;
+    if (status === 503 && typeof detail === "string") {
+      throw new Error(detail);
+    }
     if (status && status >= 500) {
       throw new Error(
         "Le serveur d'authentification a échoué. Réessayez dans un instant.",
       );
     }
     if (status === 429) {
-      throw new Error("Trop de tentatives. Patientez une minute puis réessayez.");
+      const wait = Number(err.response?.headers?.["retry-after"]);
+      throw new Error(
+        Number.isFinite(wait) && wait > 0
+          ? `Trop de tentatives. Réessayez dans ${Math.ceil(wait)} s.`
+          : "Trop de tentatives. Patientez avant de réessayer.",
+      );
     }
     if (status === 401) {
       throw new Error("Identifiants invalides.");
@@ -122,138 +142,241 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const loadProfile = useCallback(async (): Promise<CurrentUser | null> => {
+  const frozen = useRef(false);
+  const currentUser = useRef(user);
+  currentUser.current = user;
+  const currentScope = useRef("");
+  currentScope.current = workspaceScope(user, activeTenant);
+  const generation = useRef(0);
+
+  const discardWorkspace = useCallback(() => {
+    generation.current++;
+    frozen.current = false;
+    blockWorkspaceRequests(false);
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith("finflow-guarantee-draft:")) sessionStorage.removeItem(key);
+    }
+    setUser(null);
+    setActiveTenantState(null);
+    setSessionExpired(false);
+    setLoading(false);
+  }, []);
+
+  const expireForInactivity = useCallback((revoke = true) => {
+    if (frozen.current) return;
+    generation.current++;
+    frozen.current = true;
+    window.dispatchEvent(new Event(WORKSPACE_LOCKING));
+    blockWorkspaceRequests(true);
+    const access = tokenStore.getAccess();
+    markIdleLogout();
+    tokenStore.clearTokens();
+    setSessionExpired(true);
+    setLoading(false);
+    if (access && revoke) void revokeSession(access);
+  }, []);
+
+  const loadProfile = useCallback(async () => {
+    const stamp = generation.current;
     try {
-      const { data } = await api.get<CurrentUser>("/users/me/");
+      const { data } = await api.get<CurrentUser & IdlePolicy>("/users/me/");
+      if (generation.current !== stamp || frozen.current) return;
+      localStorage.setItem(SESSION_OWNER, data.id);
+      applyIdlePolicy(data);
       setUser(data);
       applyUserTenant(data);
-      return data;
     } catch {
-      setUser(null);
-      return null;
+      if (generation.current === stamp && !frozen.current && !currentUser.current) {
+        expireForInactivity(false);
+      }
     } finally {
       setLoading(false);
     }
-  }, [applyUserTenant]);
+  }, [applyUserTenant, expireForInactivity]);
 
-  const refreshUser = useCallback(async () => {
-    try {
-      const { data } = await api.get<CurrentUser>("/users/me/");
-      setUser(data);
-      applyUserTenant(data);
-    } catch {
-      setUser(null);
-    }
-  }, [applyUserTenant]);
-
+  const refreshUser = loadProfile;
   const markPasswordChanged = useCallback(() => {
-    setUser((prev) =>
-      prev ? { ...prev, must_change_password: false } : prev,
-    );
+    setUser(prev => prev ? { ...prev, must_change_password: false } : prev);
   }, []);
 
   const logout = useCallback(async () => {
+    const access = tokenStore.getAccess();
     const refresh = tokenStore.getRefresh();
-    try {
-      if (refresh && tokenStore.getAccess()) {
-        await api.post("/auth/logout/", { refresh });
-      }
-    } catch {
-      // ignore — on nettoie localement dans tous les cas
-    }
+    const closing = access && refresh ? closeSession(access, refresh) : null;
+    clearIdleNotice();
+    localStorage.removeItem(SESSION_OWNER);
+    localStorage.setItem(SIGN_OUT, crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
     tokenStore.clear();
     clearSessionActivity();
-    setUser(null);
-    setActiveTenantState(null);
-  }, []);
-
-  const expiring = useRef(false);
-  const expireForInactivity = useCallback(async () => {
-    if (expiring.current) return;
-    expiring.current = true;
-    setSessionExpired(true);
-    markIdleLogout();
-    try {
-      await logout();
-    } finally {
-      expiring.current = false;
-    }
-  }, [logout]);
+    discardWorkspace();
+    await closing;
+  }, [discardWorkspace]);
 
   useEffect(() => {
-    if (!tokenStore.getAccess()) {
+    const expire = () => expireForInactivity();
+    window.addEventListener(SESSION_EXPIRED, expire);
+    if (peekIdleNotice() || (tokenStore.getAccess() && remainingIdleTime() <= 0)) {
+      expireForInactivity();
+    } else if (tokenStore.getAccess()) {
+      if (!localStorage.getItem("finflow_last_activity")) touchSessionActivity();
+      void loadProfile();
+    } else {
       setLoading(false);
-      return;
     }
-    if (sessionIsIdle()) {
-      void expireForInactivity().finally(() => setLoading(false));
-      return;
-    }
-    touchSessionActivity(true);
-    void loadProfile();
+    return () => window.removeEventListener(SESSION_EXPIRED, expire);
   }, [expireForInactivity, loadProfile]);
 
   const login = useCallback(
-    async (username: string, password: string, otp?: string) => {
+    async (username: string, password: string, otp?: string): Promise<LoginResult> => {
+      const stamp = generation.current;
       try {
         const body: Record<string, string> = { username, password };
         if (otp) body.otp = otp;
-        const { data } = await api.post<{
-          access: string;
-          refresh: string;
-          must_change_password?: boolean;
-        }>("/auth/token/", body);
+        const { data } = await api.post<LoginResponse>("/auth/token/", body);
+        if (stamp !== generation.current) throw new Error("La session a changé. Recommencez la connexion.");
+        if ("code" in data) {
+          if (data.code === "mfa_email_required") {
+            return { step: "email", challenge: emailMfaChallenge(data) };
+          }
+          if (data.code === "mfa_enrollment_required" && data.secret) {
+            return { step: "enrollment", secret: data.secret };
+          }
+          throw new Error("L’initialisation du second facteur a échoué. Recommencez la connexion.");
+        }
+        if (!data.access || !data.refresh) throw new Error("La session n’a pas pu être ouverte.");
+        const profile = await authenticatedProfile(data.access);
+        const owner = currentUser.current?.id ?? localStorage.getItem(SESSION_OWNER);
+        if (stamp !== generation.current || (frozen.current && owner && profile.id !== owner)) {
+          void revokeSession(data.access);
+          throw new Error("Utilisez le compte d’origine pour reprendre le travail en cours.");
+        }
+        localStorage.setItem(SESSION_OWNER, profile.id);
+        clearIdleNotice();
+        clearSessionActivity();
+        applyIdlePolicy(data);
+        applyIdlePolicy(profile);
+        touchSessionActivity();
+        frozen.current = false;
+        const tenant = profile.is_group_level ? tokenStore.getTenant() : profile.tenant;
+        blockWorkspaceRequests(false, currentScope.current === workspaceScope(profile, tenant));
         tokenStore.set(data.access, data.refresh);
+        setUser(profile);
+        setActiveTenantState(tenant);
+        applyUserTenant(profile);
+        setLoading(false);
         setSessionExpired(false);
-        touchSessionActivity(true);
-        const profile = await loadProfile();
         return {
-          mustChangePassword: Boolean(
-            data.must_change_password ?? profile?.must_change_password,
-          ),
+          step: "authenticated",
+          mustChangePassword: Boolean(data.must_change_password ?? profile.must_change_password),
           user: profile,
         };
       } catch (err) {
         return raiseAuthError(err);
       }
     },
-    [loadProfile],
+    [applyUserTenant],
   );
 
   useEffect(() => {
-    if (!user) return;
-    const onActivity = () => touchSessionActivity();
-    const events = ["pointerdown", "keydown", "scroll", "touchstart", "wheel", "mousemove"] as const;
-    for (const event of events) {
-      window.addEventListener(event, onActivity, { passive: true });
-    }
-    let closed = false;
-    const closeIfIdle = () => {
-      if (closed || !sessionIsIdle()) return;
-      closed = true;
-      void expireForInactivity();
+    if (!user || sessionExpired) return;
+    let pending = false;
+    let inFlight = false;
+    let nextSend = 0;
+    let wrote = 0;
+    const stamp = generation.current;
+    const checkExpiry = () => {
+      if (remainingIdleTime() <= 0) expireForInactivity();
+      return frozen.current;
     };
-    const watch = window.setInterval(closeIfIdle, 5_000);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") closeIfIdle();
+    const send = async () => {
+      if (checkExpiry() || !pending || inFlight || Date.now() < nextSend) return;
+      pending = false;
+      inFlight = true;
+      nextSend = Date.now() + 8_000;
+      try {
+        const { data } = await api.post<IdlePolicy>("/auth/session/activity/", {});
+        if (generation.current === stamp && !frozen.current) applyIdlePolicy(data);
+      } catch {
+        // Une requête périodique ou une erreur réseau ne prolonge jamais le délai serveur.
+      } finally {
+        inFlight = false;
+      }
     };
-    document.addEventListener("visibilitychange", onVisible);
+    const activity = (event: Event) => {
+      if (!event.isTrusted) return;
+      if (checkExpiry()) {
+        event.stopImmediatePropagation();
+        if (event.cancelable) event.preventDefault();
+        return;
+      }
+      if (Date.now() - wrote >= 750) {
+        touchSessionActivity();
+        wrote = Date.now();
+      }
+      pending = true;
+      void send();
+    };
+    const events = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart", "input"] as const;
+    for (const event of events) window.addEventListener(event, activity, { capture: true, passive: false });
+    const timer = window.setInterval(() => { if (!checkExpiry()) void send(); }, 1000);
+    const visible = () => { if (document.visibilityState === "visible") checkExpiry(); };
+    document.addEventListener("visibilitychange", visible);
+    window.addEventListener("pageshow", visible);
     return () => {
-      for (const event of events) window.removeEventListener(event, onActivity);
-      window.clearInterval(watch);
-      document.removeEventListener("visibilitychange", onVisible);
+      for (const event of events) window.removeEventListener(event, activity, true);
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("pageshow", visible);
     };
-  }, [user, expireForInactivity]);
+  }, [user?.id, sessionExpired, expireForInactivity]);
 
   useEffect(() => {
-    const onStorage = () => {
-      if (tokenStore.getAccess()) return;
-      setUser(null);
-      setActiveTenantState(null);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === SIGN_OUT || event.key === null) {
+        discardWorkspace();
+        return;
+      }
+      if (peekIdleNotice()) {
+        expireForInactivity(false);
+        return;
+      }
+      if (event.key === "finflow_tenant" && !frozen.current) setActiveTenantState(tokenStore.getTenant());
+      if (event.key !== "finflow_access") return;
+      const access = tokenStore.getAccess();
+      if (!access) {
+        if (!frozen.current) discardWorkspace();
+        return;
+      }
+      const original = currentUser.current?.id;
+      const owner = localStorage.getItem(SESSION_OWNER);
+      if (!frozen.current && original && original === owner) return; // rotation du jeton
+      // Un autre compte ne reçoit jamais l'écran ni les requêtes du titulaire précédent.
+      if (original && owner !== original) {
+        discardWorkspace();
+        window.location.replace("/login");
+        return;
+      }
+      const stamp = generation.current;
+      void authenticatedProfile(access).then(profile => {
+        if (stamp !== generation.current || access !== tokenStore.getAccess()) return;
+        if (original && profile.id !== original) {
+          discardWorkspace();
+          window.location.replace("/login");
+          return;
+        }
+        frozen.current = false;
+        const tenant = profile.is_group_level ? tokenStore.getTenant() : profile.tenant;
+        blockWorkspaceRequests(false, currentScope.current === workspaceScope(profile, tenant));
+        applyIdlePolicy(profile);
+        setSessionExpired(false);
+        setUser(profile);
+        setActiveTenantState(tokenStore.getTenant());
+        applyUserTenant(profile);
+      }).catch(() => { if (access === tokenStore.getAccess()) expireForInactivity(false); });
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, []);
+  }, [applyUserTenant, discardWorkspace, expireForInactivity]);
 
   const setActiveTenant = useCallback((tenantId: string | null) => {
     tokenStore.setTenant(tenantId);

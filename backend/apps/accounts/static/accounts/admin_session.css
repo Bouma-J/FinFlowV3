@@ -1,0 +1,4 @@
+.admin-session-locked body > :not(#admin-session-dialog) { visibility: hidden !important; }
+#admin-session-dialog { max-width: 28rem; border: 1px solid var(--border-color); border-radius: 8px; padding: 2rem; color: var(--body-fg); background: var(--body-bg); }
+#admin-session-dialog::backdrop { background: var(--body-bg); }
+#admin-session-dialog button { margin-inline-start: 1rem; }
