@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 
 const tenantId = "tenant-e2e";
@@ -462,6 +463,90 @@ test("un refresh expiré préserve la page pendant le changement de mot de passe
   await expect(page).toHaveURL(/clients\?reprise=1$/);
 });
 
+test("la piste d’audit suit la filiale sélectionnée pendant une même session", async ({ page }) => {
+  const user = makeUser(["audit.view_auditlog", "tenants.view_tenant"]);
+  user.is_group_level = true;
+  user.is_staff = true;
+  user.tenant = null;
+  await authenticateInBrowser(page, user);
+  const sister = "00000000-0000-4000-8000-000000000002";
+  await page.route("**/api/v1/tenants/", route => route.fulfill({ json: paginated([
+    { id: tenantId, code: "FIL01", name: "Filiale A" }, { id: sister, code: "FIL02", name: "Filiale B" },
+  ]) }));
+  await page.route("**/api/v1/audit-logs/**", route => {
+    const selected = route.request().headers()["x-tenant-id"];
+    return route.fulfill({ json: paginated([{
+      id: selected, action: "UPDATE", timestamp: "2026-09-01T12:00:00Z", model_label: "clients.Client",
+      object_repr: selected === sister ? "Événement filiale B" : "Événement filiale A",
+    }]) });
+  });
+  await openPage(page, "/audit");
+  await expect(page.getByText("Événement filiale A")).toBeVisible();
+  await page.locator("select.tenant-switcher").selectOption(sister);
+  await expect(page.getByText("Événement filiale B")).toBeVisible();
+  await expect(page.getByText("Événement filiale A")).toHaveCount(0);
+});
+
+test("le menu du dossier télécharge le PDF de la filiale et affiche les erreurs d’export", async ({ page }) => {
+  await authenticateInBrowser(page, makeUser(["credits.view_creditapplication"]));
+  await page.route("**/credit-applications/app-e2e/", route => route.fulfill({
+    json: { ...editableCreditFixture, reference: "PRÊT/2026-001" },
+  }));
+  await page.route("**/credit-applications/app-e2e/readiness/", route => route.fulfill({
+    json: { policy: {}, show_checklist: false, checks: [] },
+  }));
+  const url = "**/credit-applications/app-e2e/export-pdf/";
+  const pdf = Buffer.from("%PDF-1.4\n% test\n%%EOF");
+  await page.route(url, route => {
+    expect(route.request().headers()).toMatchObject({
+      authorization: "Bearer e2e-access",
+      "x-tenant-id": tenantId,
+    });
+    return route.fulfill({ contentType: "application/pdf", body: pdf });
+  });
+  await page.route(url, route => route.fulfill({
+    contentType: "text/html", body: "<html>Service indisponible</html>",
+  }), { times: 1 });
+  await page.route(url, route => route.fulfill({
+    status: 403, json: { errors: { detail: "Droit insuffisant pour cette action." } },
+  }), { times: 1 });
+  const filenames: string[] = [];
+  page.on("download", file => filenames.push(file.suggestedFilename()));
+  await openPage(page, "/dossiers/app-e2e");
+  await page.getByRole("button", { name: "Actions du dossier" }).click();
+  const action = page.getByRole("menuitem", { name: "Exporter le dossier en PDF" });
+  await action.click();
+  await expect(page.getByRole("alert")).toHaveText("Droit insuffisant pour cette action.");
+  await action.click();
+  await expect(page.getByRole("alert")).toContainText("Le serveur n’a pas renvoyé un fichier PDF");
+  const [download] = await Promise.all([page.waitForEvent("download"), action.click()]);
+  expect(filenames).toEqual(["dossier-PRÊT-2026-001.pdf"]);
+  expect(await readFile(await download.path())).toEqual(pdf);
+  await expect(action).toHaveCount(0);
+});
+
+test("la fiche présente les échéances enregistrées du prêt", async ({ page }) => {
+  await authenticateInBrowser(page, makeUser(["credits.view_creditapplication"]));
+  await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: {
+    ...editableCreditFixture, status: "DISBURSED", loan_id: "pret-enregistre",
+  } }));
+  await page.route("**/credit-applications/app-e2e/readiness/", route => route.fulfill({ json: {
+    policy: {}, show_checklist: false, checks: [],
+  } }));
+  await page.route("**/credit-applications/app-e2e/schedule/", route => route.fulfill({ json: {
+    recorded: true, origin: "2026-12-01", note: "", first_installment: "911", total_interest: "11",
+    total_savings: "2", total_repayment: "913", rows: [
+      { number: 1, due_date: "2027-03-01", principal: "900", interest: "11", savings: "2", total: "913", balance: "0" },
+    ],
+  } }));
+  await openPage(page, "/dossiers/app-e2e");
+  const section = page.locator("#sec-schedule");
+  await section.getByRole("button", { name: "Échéancier du prêt" }).click();
+  await section.getByRole("button", { name: "Voir le tableau d'amortissement" }).click();
+  await expect(section.getByRole("table").getByRole("row")).toHaveCount(2);
+  await expect(section.getByRole("table").getByRole("row").last()).toContainText("913");
+});
+
 test("l’historique paginé des analyses retrouve la référence et ouvre une archive après une erreur", async ({ page }) => {
   await authenticateInBrowser(page, makeUser(["credits.view_creditapplication", "credits.view_financialanalysis"]));
   await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: editableCreditFixture }));
@@ -515,6 +600,149 @@ test("l’historique paginé des analyses retrouve la référence et ouvre une a
   await expect(history.getByRole("heading", { name: "Synthèse pour décision" })).toBeVisible();
   await archive.click();
   await expect(history.getByRole("link", { name: "Consulter" })).toHaveCount(0);
+});
+
+for (const [mode, label] of [
+  ["LOCAL", "Enregistrer le décaissement local"],
+  ["CBS", "Transmettre au CBS"],
+] as const) {
+  test(`le dossier exécute le mode de décaissement présenté à l’agent (${mode})`, async ({ page }) => {
+    await authenticateInBrowser(page, makeUser(["credits.view_creditapplication", "credits.disburse_creditapplication"]));
+    await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: {
+      ...editableCreditFixture, status: "DISBURSEMENT_PENDING", status_display: "Mise en place en attente",
+      disbursement_requested_by: "initiateur",
+    } }));
+    await page.route("**/credit-applications/app-e2e/readiness/", route => route.fulfill({ json: {
+      policy: { require_setup_request: true, require_setup_four_eyes: true }, checks: [], show_checklist: false,
+    } }));
+    await page.route("**/credit-applications/app-e2e/setup-review/", route => route.fulfill({ json: {
+      disbursement_mode: mode, can_transmit: true, authorization_valid: true, review_current: true,
+      review: { status: "VALIDATED" }, authorization: { status: "AUTHORIZED" }, failures: [], authorization_failures: [],
+    } }));
+    await page.route("**/credit-applications/app-e2e/disburse/", route => route.fulfill({ json: { id: "pret" } }));
+    await openPage(page, "/dossiers/app-e2e");
+    const submission = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/app-e2e/disburse/"));
+    await page.getByRole("button", { name: label, exact: true }).click();
+    expect((await submission).postDataJSON()).toMatchObject({ expected_mode: mode });
+  });
+}
+
+test("un rejet divergent de l’avis exige une justification distincte", async ({ page }) => {
+  await authenticateInBrowser(page, makeUser(["credits.view_creditapplication", "workflow.view_approvaltask"]));
+  await page.route("**/credit-applications/app-e2e/", route => route.fulfill({ json: {
+    ...editableCreditFixture, status: "IN_APPROVAL", status_display: "En cours d’approbation", created_by: "agent-instruction",
+  } }));
+  await page.route("**/credit-applications/app-e2e/readiness/", route => route.fulfill({ json: {
+    policy: {}, show_checklist: false, checks: [],
+  } }));
+  await page.route("**/approval-tasks/my_pending/**", route => route.fulfill({ json: {
+    results: [{ id: "decision-rejet", step_name: "Décision finale", step_kind: "DECISIONAL",
+      status: "PENDING", application: { id: "app-e2e", amount_requested: "1000000", currency: "XOF" } }],
+  } }));
+  await page.route("**/reject-reasons/**", route => route.fulfill({ json: {
+    results: [{ id: "risque", label: "Plafond de risque" }], next: null,
+  } }));
+  await page.route("**/approval-tasks/decision-rejet/decide/", route => route.fulfill({ json: {} }));
+  await openPage(page, "/dossiers/app-e2e");
+  const panel = page.locator("#sec-decision");
+  await panel.getByRole("radio", { name: "Favorable", exact: true }).check();
+  await panel.getByLabel("Motif de rejet (si rejet)").selectOption("risque");
+  await panel.getByPlaceholder(/motivation de la décision/).fill("Décision du comité.");
+  await panel.getByRole("button", { name: "Rejeter", exact: true }).click();
+  await expect(panel.getByText("Justifiez séparément le rejet malgré votre avis favorable.")).toBeVisible();
+  const reason = "Le plafond d’engagement est atteint.";
+  await panel.getByLabel("Justification du rejet malgré votre avis favorable").fill(reason);
+  const outgoing = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/decision-rejet/decide/"));
+  await panel.getByRole("button", { name: "Rejeter", exact: true }).click();
+  expect((await outgoing).postDataJSON()).toMatchObject({
+    decision: "REJECTED", opinion: "FAVORABLE", reject_reason: "risque", opinion_divergence_reason: reason,
+  });
+});
+
+test("un agent habilité au dépôt enregistre le scan d’un dossier de son périmètre", async ({ page }) => {
+  const user = makeUser(["credits.view_creditapplication", "contracts.view_generatedcontract", "contracts.change_generatedcontract"]);
+  user.capabilities = [];
+  await authenticateInBrowser(page, user);
+  await page.route("**/credit-applications/app-e2e/", (route) => route.fulfill({ json: {
+    ...editableCreditFixture, status: "APPROVED", status_display: "Approuvé", created_by: "autre-agent",
+  } }));
+  await page.route("**/credit-applications/app-e2e/readiness/", (route) => route.fulfill({ json: {
+    policy: {}, show_checklist: false, checks: [],
+  } }));
+  await page.route("**/credit-applications/app-e2e/setup-review/", (route) => route.fulfill({ json: {
+    failures: [], authorization_failures: [], authorization_valid: false, review_current: false,
+    review: { status: "PENDING" }, authorization: { status: "PENDING" },
+  } }));
+  const signUrl = "/media/exemple-signe.pdf";
+  let deposited = false;
+  await page.route("**/generated-contracts/?*", (route) => route.fulfill({ json: paginated([
+    { id: "acte", template_name: "Prêt courant", status: deposited ? "SIGNED" : "GENERATED",
+      signed_file: deposited ? signUrl : null, created_at: "2026-07-20" },
+    { id: "archive", template_name: "Prêt archivé", status: "CANCELLED", signed_file: signUrl, created_at: "2026-07-19" },
+  ]) }));
+  await page.route("**/generated-contracts/acte/upload_signed/", (route) => {
+    deposited = true;
+    return route.fulfill({ json: { id: "acte", status: "SIGNED" } });
+  });
+  await openPage(page, "/dossiers/app-e2e");
+  const section = page.locator("#sec-contracts");
+  await expect(section).toBeVisible();
+  await section.locator('[role="button"][aria-expanded="false"]').click({ timeout: 5000 });
+  const current = section.locator(".generated-contract-row").filter({ hasText: "Prêt courant" });
+  const archived = section.locator(".generated-contract-row").filter({ hasText: "Prêt archivé" });
+  await expect(archived.getByRole("link", { name: "Version signée" })).toHaveAttribute("href", signUrl);
+  await expect(archived.getByLabel("Importer signé")).toHaveCount(0);
+  await current.getByLabel("Importer signé").setInputFiles({
+    name: "acte.pdf", mimeType: "application/pdf", buffer: Buffer.from("scan de recette"),
+  });
+  await expect(current.getByRole("link", { name: "Version signée" })).toBeVisible();
+  await expect(current.getByLabel("Importer signé")).toHaveCount(0);
+});
+
+test("la rectification d’un cautionnement signé reprend le modèle et la version consultés", async ({ page }) => {
+  const user = makeUser(["sureties.view_surety", "credits.view_creditapplication",
+    "contracts.view_generatedcontract", "contracts.add_generatedcontract", "contracts.change_generatedcontract"]);
+  await authenticateInBrowser(page, user);
+  await page.route("**/sureties/caution-recette/", (route) => route.fulfill({ json: {
+    id: "caution-recette", display_name: "Caution recette", surety_type: "PHYSICAL",
+    engagements: [{ id: "engagement", application: "app-e2e", amount: "100000", status: "ACTIVE",
+      contract_id: "version-signee", contract_status: "SIGNED", contract_template_id: "modele-choisi",
+      contract_signed_file_url: "/media/caution-signee.pdf", created_at: "2026-07-20" }],
+  } }));
+  await page.route("**/surety-engagements/engagement/generate_contract/", (route) => route.fulfill({ status: 201, json: {} }));
+  await openPage(page, "/cautions/caution-recette");
+  await expect(page.getByRole("link", { name: "Scan signé" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Déposer le signé" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Créer une nouvelle version" }).click();
+  const generate = page.getByRole("button", { name: "Générer le contrat" });
+  await expect(generate).toBeDisabled();
+  await page.getByLabel("Motif de rectification de l’acte signé").fill("Correction du libellé de la garantie");
+  const request = page.waitForRequest((req) => req.url().endsWith("/engagement/generate_contract/"));
+  await generate.click();
+  expect((await request).postDataJSON()).toEqual({
+    template: "modele-choisi", replaces: "version-signee", revision_reason: "Correction du libellé de la garantie",
+  });
+});
+
+test("le dépôt d’un cautionnement désigne la version affichée à l’agent", async ({ page }) => {
+  const user = makeUser(["sureties.view_surety", "credits.view_creditapplication", "contracts.change_generatedcontract"]);
+  user.capabilities = [];
+  await authenticateInBrowser(page, user);
+  await page.route("**/sureties/caution-recette/", (route) => route.fulfill({ json: {
+    id: "caution-recette", display_name: "Caution recette", surety_type: "PHYSICAL",
+    engagements: [{ id: "engagement", application: "app-e2e", amount: "100000", status: "ACTIVE",
+      contract_id: "version-a-signer", contract_status: "GENERATED", contract_template_id: "modele-choisi",
+      created_at: "2026-07-20" }],
+  } }));
+  await page.route("**/surety-engagements/engagement/upload_signed/", (route) => route.fulfill({ json: {} }));
+  await openPage(page, "/cautions/caution-recette");
+  await page.getByLabel("Scan signé").setInputFiles({
+    name: "caution.pdf", mimeType: "application/pdf", buffer: Buffer.from("scan de recette"),
+  });
+  await expect(page.getByRole("button", { name: "Créer une nouvelle version" })).toHaveCount(0);
+  const uploaded = page.waitForRequest((req) => req.url().endsWith("/engagement/upload_signed/"));
+  await page.getByRole("button", { name: "Déposer le signé" }).click();
+  expect((await uploaded).postDataBuffer()?.toString("utf8")).toContain('name="contract_id"\r\n\r\nversion-a-signer');
 });
 
 test("la connexion ouvre la page autorisée et les filtres clients déclenchent la recherche", async ({ page }) => {
@@ -2403,6 +2631,51 @@ test("la création d'un dossier transmet les paramètres et ouvre son détail", 
   expect(createBody).toContain("1500000");
 });
 
+test("la reprise après un dépôt refusé conserve le dossier et les pièces déjà reçues", async ({ page }) => {
+  await authenticateInBrowser(page, makeUser(modulePermissions));
+  let creations = 0;
+  const deposits: string[] = [];
+  const keys: string[] = [];
+  await page.route(/\/api\/v1\/credit-applications\/$/, async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    creations++;
+    await route.fulfill({ json: { ...editableCreditFixture, id: "app-e2e" } });
+  });
+  await page.route(/\/api\/v1\/credit-documents\/$/, async (route) => {
+    const body = route.request().postDataBuffer()?.toString() ?? "";
+    const label = body.includes("recette-b") ? "recette-b" : "recette-a";
+    expect(body).toContain("app-e2e");
+    deposits.push(label);
+    keys.push(route.request().headers()["idempotency-key"]);
+    if (deposits.length === 2) {
+      await route.fulfill({ status: 400, json: { errors: { file: "Pièce temporairement refusée" } } });
+    } else {
+      await route.fulfill({ json: { id: label, application: "app-e2e", label } });
+    }
+  });
+  await openPage(page, "/dossiers/nouveau");
+  await page.getByPlaceholder("Matricule Core Banking, nom, dénomination ou référence…").fill("E2E");
+  await page.getByRole("button", { name: /Awa Koné E2E/ }).click();
+  await page.getByLabel("Type de crédit").selectOption("product-e2e");
+  await page.getByLabel("Montant demandé").fill("1500000");
+  const section = page.locator("#sec-documents");
+  for (const label of ["recette-a", "recette-b"]) {
+    await section.getByPlaceholder("Ajouter une pièce…").fill(label);
+    await section.getByRole("button", { name: "Ajouter", exact: true }).click();
+    await section.locator(".checklist-row").filter({ hasText: label }).locator('input[type="file"]').setInputFiles({
+      name: label + ".pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4 test"),
+    });
+  }
+  await page.getByRole("button", { name: "Enregistrer le dossier" }).click();
+  await expect(page.getByRole("alert")).toContainText("Pièce temporairement refusée");
+  await page.getByRole("button", { name: "Reprendre le dépôt des pièces" }).click();
+  await expect(page).toHaveURL(/\/dossiers\/app-e2e$/);
+  expect(creations).toBe(1);
+  expect(deposits).toEqual(["recette-a", "recette-b", "recette-b"]);
+  expect(keys[1]).toBeTruthy();
+  expect(keys[2]).toBe(keys[1]);
+});
+
 test("un brouillon de crédit modifiable transmet les changements", async ({ page }) => {
   await authenticateInBrowser(page, makeUser([...modulePermissions, "credits.change_creditapplication"]));
   let updateBody = "";
@@ -3203,6 +3476,46 @@ test("un lecteur des connecteurs ne peut ni modifier ni déclencher une opérati
   expect(requests.some((request) => request.path.startsWith("/cbs-connectors/") && request.method !== "GET")).toBe(false);
 });
 
+test("la filiale sélectionne un seul connecteur CBS actif", async ({ page }) => {
+  await authenticateInBrowser(page, makeUser([
+    "corebanking.view_corebankingconnector", "corebanking.change_corebankingconnector", "corebanking.add_corebankingconnector",
+  ]));
+  const connectors = [
+    { id: "first", name: "CBS initial", is_active: true },
+    { id: "second", name: "CBS historique", is_active: true },
+    { id: "third", name: "CBS de remplacement", is_active: false },
+  ].map(item => ({ ...item, protocol: "REST", base_url: "https://cbs.example.test", mapping_rules: {} }));
+  const changes: string[] = [];
+  await page.route(/\/api\/v1\/cbs-connectors\//, async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: paginated(connectors) });
+    const id = new URL(route.request().url()).pathname.split("/").at(-2);
+    const connector = connectors.find(item => item.id === id);
+    if (!connector || route.request().method() !== "PATCH") return route.fallback();
+    connector.is_active = route.request().postDataJSON().is_active;
+    changes.push(`${id}=${connector.is_active}`);
+    return route.fulfill({ json: connector });
+  });
+  await openPage(page, "/admin/connecteurs");
+  const deactivateButton = (name: string) => page.getByRole("row", { name: new RegExp(name) }).getByRole("button", { name: "Désactiver" });
+  const activate = page.getByRole("row", { name: /CBS de remplacement/ }).getByRole("button", { name: "Activer", exact: true });
+  await expect(page.getByRole("heading", { name: "Connecteurs Core Banking" })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("alert")).toContainText("Plusieurs connecteurs sont actifs");
+  await expect(activate).toBeDisabled();
+  await page.getByRole("button", { name: "Nouveau connecteur Perfect" }).click();
+  const activeField = page.getByRole("combobox", { name: "Actif", exact: true });
+  await expect(activeField).toHaveValue("0");
+  await expect(activeField.getByRole("option", { name: "Oui" })).toHaveJSProperty("disabled", true);
+  await page.getByRole("button", { name: "Fermer", exact: true }).click();
+  await deactivateButton("CBS initial").click();
+  await expect(page.getByText("Plusieurs connecteurs sont actifs.", { exact: false })).toHaveCount(0);
+  await expect(activate).toBeDisabled();
+  await deactivateButton("CBS historique").click();
+  await expect(activate).toBeEnabled();
+  await activate.click();
+  await expect(deactivateButton("CBS de remplacement")).toBeEnabled();
+  expect(changes).toEqual(["first=false", "second=false", "third=true"]);
+});
+
 test("les rôles se créent et enregistrent les permissions et fonctions métier", async ({ page }) => {
   const user = makeUser([
     "accounts.view_tenantrole", "accounts.add_tenantrole", "accounts.change_tenantrole",
@@ -3600,7 +3913,10 @@ test("un modèle de contrat exige un fichier et transmet ses règles et variable
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (path === "/api/v1/contract-templates/variables/") {
-      await route.fulfill({ json: { groups: [], loop_help: "" } });
+      await route.fulfill({ json: { groups: [
+        { group: "Entreprise", items: [["societe_siege", "Siège du KYC"]] },
+        { group: "Caution — particulier", items: [["caution_piece_numero", "Pièce de la caution"]] },
+      ], loop_help: "" } });
     } else if (path === "/api/v1/contract-templates/" && request.method() === "POST") {
       createBody = request.postData() ?? "";
       await route.fulfill({ json: { id: "contract-e2e", name: "Contrat recette" } });
@@ -3611,10 +3927,16 @@ test("un modèle de contrat exige un fichier et transmet ses règles et variable
 
   await openPage(page, "/admin/contrats");
   await expect(page.getByRole("heading", { name: "Modèles de contrats" })).toBeVisible();
+  await page.getByRole("button", { name: "Afficher les variables" }).click();
+  await page.getByLabel("Rôle dans l’acte").selectOption("Caution");
+  await expect(page.getByText("{{ caution_piece_numero }}", { exact: true })).toBeVisible();
+  await expect(page.getByText("{{ societe_siege }}", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Nouveau modèle" }).click();
   await page.getByLabel("Intitulé *").fill("Contrat recette");
-  await page.locator("form.tenant-compose-form").getByRole("combobox").nth(0).selectOption("LOAN");
-  await page.getByLabel("S'applique à").selectOption("CORPORATE");
+  await page.locator("form.tenant-compose-form").getByRole("combobox").nth(0).selectOption("SURETY");
+  await page.getByLabel("Profil de l’emprunteur").selectOption("CORPORATE");
+  await page.getByLabel("Profil de la caution").selectOption("PHYSICAL");
+  await page.getByLabel("Balises obligatoires avant génération").fill("societe_siege\ncaution_piece_numero");
   await page.getByLabel("Montant min").fill("500000");
   await page.getByLabel("Montant max").fill("10000000");
   await page.getByLabel("Obligatoire avant mise en place").check();
@@ -3635,7 +3957,9 @@ test("un modèle de contrat exige un fichier et transmet ses règles et variable
   await page.getByRole("button", { name: "Ajouter le modèle" }).click();
   await createRequest;
   expect(createBody).toContain("name\"\r\n\r\nContrat recette");
-  expect(createBody).toContain("category\"\r\n\r\nLOAN");
+  expect(createBody).toContain("category\"\r\n\r\nSURETY");
+  expect(createBody).toContain("surety_type\"\r\n\r\nPHYSICAL");
+  expect(createBody).toContain('["societe_siege","caution_piece_numero"]');
   expect(createBody).toContain("applies_to\"\r\n\r\nCORPORATE");
   expect(createBody).toContain("amount_min\"\r\n\r\n500000");
   expect(createBody).toContain("amount_max\"\r\n\r\n10000000");

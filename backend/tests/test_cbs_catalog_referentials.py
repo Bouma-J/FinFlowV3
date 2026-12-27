@@ -13,6 +13,16 @@ from apps.common.tenancy import tenant_context
 pytestmark = pytest.mark.django_db
 
 
+@pytest.mark.parametrize("changes", [
+    {"amount_min": 12000000}, {"amount_max": 500}, {"duration_min_months": 61},
+    {"duration_max_months": 0}, {"interest_rate": "-1"}, {"processing_fee_rate": "-0.5"},
+])
+def test_product_rejects_inconsistent_partial_limits(product_a, changes):
+    from apps.catalog.serializers import CreditProductSerializer
+    serializer = CreditProductSerializer(product_a, data=changes, partial=True)
+    assert not serializer.is_valid()
+
+
 def test_ensure_catalog_defaults_idempotent(tenant_a):
     first = ensure_catalog_defaults(tenant_a)
     second = ensure_catalog_defaults(tenant_a)

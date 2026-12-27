@@ -69,12 +69,16 @@ def test_refresh_overdue_queues_by_default(tenant_a):
 
 
 @override_settings(ALLOWED_HOSTS=["*"], CELERY_TASK_ALWAYS_EAGER=True)
-def test_contract_generate_defaults_to_async(tenant_a, product_a, client_a):
+def test_contract_generate_defaults_to_async(tenant_a, product_a, client_a, tmp_path, settings):
     from decimal import Decimal
+    from io import BytesIO
+    from django.core.files.base import ContentFile
+    from docx import Document
 
     from apps.contracts.models import ContractTemplate
     from apps.credits.models import CreditApplication
 
+    settings.MEDIA_ROOT = tmp_path
     user = User.objects.create_superuser(
         username="p2_ctr",
         password="FinFlow2026!",
@@ -92,7 +96,6 @@ def test_contract_generate_defaults_to_async(tenant_a, product_a, client_a):
             status=CreditApplication.Status.APPROVED,
             currency="XOF",
         )
-        # Sans fichier réel le task peut échouer en eager — on vérifie surtout le 202
         tpl = ContractTemplate.objects.create(
             tenant=tenant_a,
             code="P2DOC",
@@ -104,13 +107,18 @@ def test_contract_generate_defaults_to_async(tenant_a, product_a, client_a):
 
     api = APIClient()
     api.force_authenticate(user)
-    res = api.post(
-        "/api/v1/generated-contracts/generate/",
-        {"application": str(app.id), "template": str(tpl.id)},
-        format="json",
-        HTTP_X_TENANT_ID=str(tenant_a.id),
-        HTTP_HOST="localhost",
-    )
-    # Sans fichier template, async queue → 202 ; sync échouerait en 400
+    endpoint = "/api/v1/generated-contracts/generate/"
+    payload = {"application": str(app.id), "template": str(tpl.id)}
+    headers = {"HTTP_X_TENANT_ID": str(tenant_a.id), "HTTP_HOST": "localhost"}
+    missing = api.post(endpoint, payload, format="json", **headers)
+    assert missing.status_code == 400
+    assert "Ajoutez un fichier" in missing.json()["errors"]["detail"]
+
+    template_content = BytesIO()
+    word = Document()
+    word.add_paragraph("Contrat de crédit")
+    word.save(template_content)
+    tpl.file.save("modele.docx", ContentFile(template_content.getvalue()))
+    res = api.post(endpoint, payload, format="json", **headers)
     assert res.status_code == 202, res.content
     assert res.json().get("status") == "queued"

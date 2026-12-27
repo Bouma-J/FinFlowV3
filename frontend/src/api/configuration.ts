@@ -8,7 +8,7 @@ export interface ParameterDefinition {
 }
 
 export type ParameterValues = Record<string, string | number | boolean>;
-export interface CustomFieldDefinition { id: string; label: string; type: "text" | "number" | "boolean" | "date" | "choice"; required: boolean; choices: string[] }
+export interface CustomFieldDefinition { id: string; label: string; type: "text" | "number" | "boolean" | "date" | "choice"; required: boolean; choices: string[]; contract_variable?: boolean }
 export interface FormConfiguration { client_fields: CustomFieldDefinition[]; analysis_fields: CustomFieldDefinition[]; analysis_sections: { id: string; visible: boolean }[] }
 export interface KycConfiguration { required_fields: string[]; required_documents: string[]; check_expiry: boolean; validity_days: number; independent_review?: boolean }
 export interface ClientReferenceEntry { code: string; label: string; active: boolean; cbs_code: string }
@@ -87,6 +87,7 @@ export interface ConfigurationProfile {
   updated_at: string;
   updated_by_display: string;
   published_by_display: string;
+  requires_other_publisher?: boolean;
   published_at: string | null;
   retirement_reason: string;
 }
@@ -148,6 +149,8 @@ export interface RuleEvaluation {
 }
 
 export interface ConfigurationPreview {
+  credit_route?: { circuit: string; issue: string; steps: { order: number; name: string; role: string }[];
+    documents: string[]; execution_mode: string };
   pricing_evaluation?: { before: import("./types").PricingQuote; after: import("./types").PricingQuote };
   matches: boolean;
   before: EffectiveConfiguration;

@@ -433,7 +433,9 @@ def _upsert_loan_from_cbs(tenant, snapshot: dict, status: dict, *, user=None) ->
     return loan, True
 
 
+@transaction.atomic
 def _mark_connector_import(connector: CoreBankingConnector, stats: dict) -> None:
+    connector = CoreBankingConnector.all_tenants.select_for_update().get(pk=connector.pk)
     rules = dict(connector.mapping_rules or {})
     now = timezone.now().isoformat()
     rules.setdefault("portfolio_import_started_at", now)
@@ -465,7 +467,7 @@ def import_cbs_portfolio(
     with tenant_context(tenant_id):
         tenant = Tenant.objects.get(pk=tenant_id)
         try:
-            connector = connector or resolve_active_connector(tenant_id)
+            connector = resolve_active_connector(tenant_id, expected=connector)
             if explicit_refs:
                 credits = _snapshots_from_loan_refs(explicit_refs)
                 overdue_only = False
@@ -556,14 +558,16 @@ def enqueue_initial_portfolio_import(
     connector: CoreBankingConnector, *, force: bool = False
 ):
     """Déclenche l'import une fois, à la première connexion CBS réelle."""
-    if not force and not is_live_cbs_connector(connector):
-        return None
-    rules = dict(connector.mapping_rules or {})
-    if not force and rules.get("portfolio_import_started_at"):
-        return None
-    rules["portfolio_import_started_at"] = timezone.now().isoformat()
-    connector.mapping_rules = rules
-    connector.save(update_fields=["mapping_rules", "updated_at"])
+    with transaction.atomic():
+        connector = CoreBankingConnector.all_tenants.select_for_update().get(pk=connector.pk)
+        if not force and not is_live_cbs_connector(connector):
+            return None
+        rules = dict(connector.mapping_rules or {})
+        if not force and rules.get("portfolio_import_started_at"):
+            return None
+        rules["portfolio_import_started_at"] = timezone.now().isoformat()
+        connector.mapping_rules = rules
+        connector.save(update_fields=["mapping_rules", "updated_at"])
     from .tasks import import_cbs_portfolio_task
 
     tenant_id = str(connector.tenant_id or get_current_tenant_id())

@@ -194,7 +194,7 @@ export function AdminConfigurationPage() {
       <p><strong>Périmètre : {groupMode ? "Groupe — applicable à toutes les filiales" : "Filiale sélectionnée"}.</strong></p>
       {groupMode && <p className="muted">Les références produit/agence restent locales. Sélectionnez une filiale dans la barre supérieure pour simuler le socle Groupe sur ses données. Un verrou Groupe prime sur toute adaptation filiale.</p>}
       <p>{catalogue.data?.precedence.join(" → ")}. Les profils plus spécifiques remplacent les valeurs explicitement définies.</p>
-      <p className="muted">Les exigences métier sont conservées à la soumission. Les dossiers historiques déjà soumis gardent leur fonctionnement antérieur. La transmission au CBS suit l'organisation courante.</p>
+      <p className="muted">Les exigences métier sont conservées à la soumission. Les dossiers historiques déjà soumis gardent leur fonctionnement antérieur. Le décaissement suit l’organisation courante.</p>
       <p className="muted">La publication nécessite un autre utilisateur habilité que l'auteur et le dernier rédacteur.</p>
     </Card>
     {error && <p className="form-error" role="alert">{error}</p>}
@@ -272,7 +272,9 @@ export function AdminConfigurationPage() {
       <div className="page-actions">
         {editable && <button className="btn btn-primary" disabled={busy} type="submit">Enregistrer le brouillon</button>}
         {selected?.status === "DRAFT" && canEdit && <button type="button" className="btn btn-primary" disabled={busy || dirty} onClick={() => transition.mutate("submit")}>Soumettre à validation</button>}
-        {selected?.status === "REVIEW" && canPublish && <button type="button" className="btn btn-primary" disabled={busy} onClick={() => transition.mutate("publish")}>Publier</button>}
+        {selected?.status === "REVIEW" && canPublish && (selected.requires_other_publisher
+          ? <p className="muted">Un autre utilisateur habilité doit publier cette version.</p>
+          : <button type="button" className="btn btn-primary" disabled={busy} onClick={() => transition.mutate("publish")}>Publier</button>)}
         {selected?.status === "REVIEW" && canEdit && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => transition.mutate("reopen")}>Renvoyer en brouillon</button>}
         {selected && ["PUBLISHED", "RETIRED"].includes(selected.status) && canCreate && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => transition.mutate("revise")}>Créer une nouvelle version</button>}
       </div>
@@ -315,6 +317,18 @@ export function AdminConfigurationPage() {
             {preview.after.scoring.grid.criteria.map((row) => <tr key={row.metric}><td>{catalogue.data?.score_metrics.find((field) => field.key === row.metric)?.label || row.metric}</td><td>{row.weight} %</td><td>{row.bad}</td><td>{row.good}</td></tr>)}
           </tbody></table></div>
         </details>
+        {preview.credit_route && <details open><summary>Parcours proposé pour ce dossier</summary>
+          <p>Circuit de crédit · {preview.credit_route.circuit || preview.credit_route.issue}</p>
+          {preview.credit_route.steps.length > 0 && <ul>{preview.credit_route.steps.map((step, i) =>
+            <li key={i}>Étape {step.order} · {step.name} · {step.role}</li>)}</ul>}
+          <p>Pièces obligatoires du produit · {preview.credit_route.documents.join(", ") || "Aucune"}</p>
+          <p>Champs KYC requis · {preview.after.kyc?.required_fields.map(key => catalogue.data?.kyc_fields.find(f => f.key === key)?.label || key).join(", ") || "Aucun"}</p>
+          <p>Justificatifs KYC requis · {preview.after.kyc?.required_documents.map(key => catalogue.data?.kyc_documents.find(f => f.key === key)?.label || key).join(", ") || "Aucun"}</p>
+          <p>Canal de mise en place · {({ CBS: "CBS", LOCAL: "Local", SIMULATED: "Simulation", UNCONFIGURED: "À configurer" } as Record<string, string>)[preview.credit_route.execution_mode]}</p>
+          <p>Service exécutant · {preview.after.policy.setup_execution_role === "CREDIT_ADMIN" ? "Administration crédit" : "Opérations"}</p>
+          <p>Exécutant distinct du demandeur · {preview.after.policy.require_setup_four_eyes ? "Exigé" : "Facultatif"}.
+            {" "}Exécutant distinct de l’auteur de l’autorisation · {preview.after.policy.require_setup_authorizer_separation ? "Exigé" : "Facultatif"}.</p>
+        </details>}
         {preview.evaluation && <details open><summary>Résultat simulé — {preview.evaluation.reference}</summary>
           <p>Score avant : {preview.evaluation.before.score ?? "Non calculable"} ; après : {preview.evaluation.after.score ?? "Non calculable"}.</p>
           <p>Classe issue du score après simulation : {preview.evaluation.after.score_risk_level ?? "Non déterminée"}. Le risque retenu dépend également de la méthode de risque de la politique de crédit.</p>

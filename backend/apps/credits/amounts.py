@@ -18,6 +18,9 @@ _APPROVED_LIKE = frozenset({
     "APPROVED",
     "CONTRACT_GENERATED",
     "DISBURSEMENT_PENDING",
+    "CBS_PENDING",
+    "CBS_REVIEW",
+    "CBS_DECLINED",
     "DISBURSED",
     "CLOSED",
 })

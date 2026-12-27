@@ -37,6 +37,7 @@ export function CreditGovernancePanel({ applicationId, status }: { applicationId
       if (!comment.trim()) throw new Error("Précisez les vérifications, le motif de l'autorisation ou de son retrait.");
       return api.post(`/credit-applications/${applicationId}/${kind}/`, {
         comment, reason: comment, checks,
+        schedule_token: kind === "authorize-setup" ? review.data?.schedule?.token : undefined,
         insurance_policy_number: insurancePolicy || undefined,
         insurance_expiry_date: insuranceExpiry || undefined,
       });
@@ -52,10 +53,28 @@ export function CreditGovernancePanel({ applicationId, status }: { applicationId
   const data = review.data;
   return <section className="card"><div className="card-body stack">
     <h3>Contrôle et autorisation de mise en place</h3>
-    <p className="muted small">L'administration crédit contrôle le dossier approuvé, puis autorise sa mise en place. La transmission au CBS est effectuée par le service choisi dans la configuration.</p>
+    <p className="muted small">L’administration crédit contrôle le dossier approuvé, puis autorise le service chargé du décaissement à intervenir.</p>
+    {data?.schedule && <dl className="def-list two">
+      <div><dt>Date de mise à disposition</dt><dd>{data.schedule.start}</dd></div>
+      <div><dt>Nombre de paiements</dt><dd>{data.schedule.payments}</dd></div>
+      <div><dt>Première échéance</dt><dd>{data.schedule.first}</dd></div>
+      <div><dt>Dernière échéance</dt><dd>{data.schedule.last}</dd></div>
+    </dl>}
+    {data?.authorization.schedule && data.schedule && data.authorization.schedule.token !== data.schedule.token &&
+      <p className="form-error">Le calendrier précédemment autorisé prévoyait une mise à disposition le {data.authorization.schedule.start}
+        {" et "}{data.authorization.schedule.payments} paiement(s) du {data.authorization.schedule.first} au {data.authorization.schedule.last}.
+        Validez le nouveau calendrier avant l’exécution.</p>}
     {review.isLoading && <p className="muted">Chargement du contrôle final…</p>}
     {review.isError && <p className="form-error">Impossible de charger le contrôle. <button type="button" className="btn btn-ghost" onClick={() => review.refetch()}>Réessayer</button></p>}
-    {data && <p><strong>Transmission au CBS :</strong> {data.execution_role_display}</p>}
+    {data && <dl className="def-list two">
+      <div><dt>Service chargé du décaissement</dt><dd>{data.execution_role_display}</dd></div>
+      <div><dt>Mode de décaissement</dt><dd>{({
+        LOCAL: "Enregistrement dans FinFlow uniquement",
+        CBS: "Transmission au CBS",
+        SIMULATED: "Simulation de démonstration",
+        UNCONFIGURED: "À configurer pour cette filiale",
+      })[data.disbursement_mode] ?? "Indisponible"}</dd></div>
+    </dl>}
     {data?.approval?.captured_at && <details>
       <summary>Éléments figés à l'accord — {data.approval.captured_at}</summary>
       <dl className="def-list two">{Object.entries({ amount_approved: "Montant accordé", currency: "Devise", duration_months: "Durée en mois", interest_rate: "Taux", periodicity: "Périodicité", decision_date: "Date de décision" }).map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{String(data.approval.application?.[key] ?? "—")}</dd></div>)}</dl>
@@ -76,12 +95,13 @@ export function CreditGovernancePanel({ applicationId, status }: { applicationId
       <div className="doc-row">
         {canReview && <button type="button" className="btn btn-primary" disabled={action.isPending || !data} onClick={() => action.mutate("setup-review")}>Valider le contrôle final</button>}
         {canReview && <button type="button" className="btn btn-ghost" disabled={action.isPending} onClick={() => action.mutate("request-setup-complements")}>Demander des compléments</button>}
-        {canAuthorize && <button type="button" className="btn btn-primary" disabled={action.isPending || !data?.review_current || !!data?.failures.length} onClick={() => action.mutate("authorize-setup")}>Autoriser la mise en place</button>}
+        {canAuthorize && <button type="button" className="btn btn-primary" disabled={action.isPending || !data?.review_current || !data?.schedule || !!data?.failures.length} onClick={() => action.mutate("authorize-setup")}>Autoriser la mise en place</button>}
         {canAuthorize && data?.authorization.status === "AUTHORIZED" && <button type="button" className="btn btn-ghost" disabled={action.isPending} onClick={() => action.mutate("revoke-setup-authorization")}>Retirer l'autorisation</button>}
         {canReturn && status !== "DISBURSEMENT_PENDING" && <button type="button" className="btn btn-ghost" disabled={action.isPending} onClick={() => { if (window.confirm("Renvoyer l'accord pour un nouveau circuit et annuler ses contrats actifs ?")) action.mutate("reexamine"); }}>Réexaminer l'accord</button>}
       </div>
     </>}
-    <p className="muted small">Le dossier est mis en place après le retour positif du CBS. La mise à disposition effective des fonds est réalisée dans le CBS.</p>
+    {data?.disbursement_mode === "CBS" && <p className="muted small">Le dossier est mis en place après confirmation du CBS. Le versement des fonds est réalisé dans le CBS.</p>}
+    {data?.disbursement_mode === "LOCAL" && <p className="muted small">Le décaissement crée le prêt et son échéancier dans FinFlow. La remise des fonds se traite séparément.</p>}
     {error && <p className="form-error">{error}</p>}
   </div></section>;
 }

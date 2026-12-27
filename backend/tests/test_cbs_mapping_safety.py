@@ -230,7 +230,8 @@ def test_cbs_failure_keeps_attempt_journal(mapped, monkeypatch):
         with pytest.raises(CoreBankingError, match="Refus CBS fictif"):
             submit_credit_to_cbs(app, connector=conn)
         log = IntegrationLog.objects.get(operation="SUBMIT_CREDIT")
-        assert log.status == "RETRY"
+        assert log.status == "PENDING"
+        assert log.response_payload["funding_outcome"] == "UNKNOWN"
         assert log.attempts == 1
         assert log.request_payload["idProduitCrd"] == "101"
         assert "Refus CBS fictif" in log.error_message

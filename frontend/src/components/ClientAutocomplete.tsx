@@ -36,11 +36,13 @@ export function ClientAutocomplete({
   onChange,
   initialLabel,
   required,
+  activeOnly = false,
 }: {
   value: string;
   onChange: (id: string, label: string, client?: Client | null) => void;
   initialLabel?: string;
   required?: boolean;
+  activeOnly?: boolean;
 }) {
   const [query, setQuery] = useState(initialLabel ?? "");
   const [open, setOpen] = useState(false);
@@ -70,11 +72,11 @@ export function ClientAutocomplete({
   }, []);
 
   const { data, isFetching } = useQuery({
-    queryKey: ["clients-search", debounced],
+    queryKey: ["clients-search", debounced, activeOnly],
     queryFn: async () =>
       (
         await api.get<Paginated<Client>>("/clients/", {
-          params: { search: debounced, page_size: 8 },
+          params: { search: debounced, page_size: 8, is_active: activeOnly || undefined },
         })
       ).data,
     enabled: open && debounced.length >= 1 && !selected,

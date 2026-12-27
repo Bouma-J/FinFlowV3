@@ -426,6 +426,30 @@ def test_profile_preview_requires_dossier_permission(dossier, config_admin):
 
 
 @pytest.mark.django_db
+def test_preview_shows_credit_route_for_visible_dossier(dossier, config_admin):
+    from apps.catalog.models import ChecklistItem
+
+    before = deepcopy(dossier.configuration_snapshot)
+    user, api = config_admin
+    user.user_permissions.add(Permission.objects.get(content_type__app_label="credits", codename="view_creditapplication"))
+    with tenant_context(dossier.tenant_id):
+        candidate = profile(dossier.tenant)
+        ChecklistItem.objects.create(tenant=dossier.tenant, product=dossier.product, label="Devis signé")
+        circuit = WorkflowDefinition.objects.create(tenant=dossier.tenant, name="Comité filiale", code="CF", product=dossier.product)
+        group = user.groups.get()
+        ApprovalStep.objects.create(tenant=dossier.tenant, definition=circuit, name="Décision",
+                                    required_group=group, order=1)
+    response = api.post(f"/api/v1/configuration-profiles/{candidate.pk}/preview/", {"application": str(dossier.pk)}, format="json")
+    assert response.status_code == 200, response.content
+    route = response.data["credit_route"]
+    assert route["circuit"] == "Comité filiale · v1"
+    assert route["steps"] == [{"order": 1, "name": "Décision", "role": group.tenant_role.name}]
+    assert route["documents"] == ["Devis signé"] and route["execution_mode"] == "UNCONFIGURED"
+    dossier.refresh_from_db()
+    assert dossier.configuration_snapshot == before and dossier.status == "DRAFT"
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("path,model,values", [
     ("credit-instruction-policy", "CreditInstructionPolicy", {"require_field_visit": True}),
     ("analysis-thresholds", "AnalysisThreshold", {"max_debt_ratio": "25"}),

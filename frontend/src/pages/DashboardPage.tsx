@@ -59,6 +59,7 @@ import {
   Spinner,
   StatCard,
   formatMoney,
+  formatAmountsByCurrency,
 } from "@/components/ui";
 import { useTenantBranding } from "@/hooks/useTenantBranding";
 
@@ -70,7 +71,10 @@ const STATUS_LABELS: Record<string, string> = {
   REJECTED: "Rejeté",
   RETURNED: "Retourné",
   CONTRACT_GENERATED: "Contrat généré",
-  DISBURSEMENT_PENDING: "Transmission au CBS en attente",
+  DISBURSEMENT_PENDING: "Mise en place en attente",
+  CBS_PENDING: "En attente de confirmation CBS",
+  CBS_REVIEW: "Décaissement CBS à rapprocher",
+  CBS_DECLINED: "Décaissement refusé par le CBS",
   DISBURSED: "Mis en place",
   CLOSED: "Clôturé",
   CANCELLED: "Annulé",
@@ -205,7 +209,7 @@ function greeting() {
 }
 
 function TrendChart({ data }: { data: DashboardData["credits"]["monthly"] }) {
-  const max = Math.max(1, ...data.map((d) => num(d.amount)));
+  const max = Math.max(1, ...data.map((d) => d.count));
   const totalCount = data.reduce((s, d) => s + d.count, 0);
   if (totalCount === 0)
     return <EmptyState message="Aucune activité sur la période." />;
@@ -213,7 +217,7 @@ function TrendChart({ data }: { data: DashboardData["credits"]["monthly"] }) {
   return (
     <div className="trend-chart">
       {data.map((d) => {
-        const h = Math.round((num(d.amount) / max) * 100);
+        const h = Math.round((d.count / max) * 100);
         return (
           <div className="trend-col" key={d.month}>
             <span className="trend-count">{d.count}</span>
@@ -221,9 +225,7 @@ function TrendChart({ data }: { data: DashboardData["credits"]["monthly"] }) {
               <div
                 className="trend-bar"
                 style={{ height: `${Math.max(h, 3)}%` }}
-                title={`${monthLabel(d.month)} · ${d.count} dossier(s) · ${formatMoney(
-                  d.amount,
-                )}`}
+                title={`${monthLabel(d.month)} · ${d.count} dossier(s)${d.amount != null && d.count ? " · " + formatMoney(d.amount, d.currency ?? undefined) : ""}`}
               />
             </div>
             <span className="trend-label">{monthLabel(d.month)}</span>
@@ -242,6 +244,7 @@ function DistBars({
     label: string;
     count: number;
     amount?: string | number | null;
+    currency?: string;
     tone?: string;
   }[];
   emptyMessage: string;
@@ -251,12 +254,12 @@ function DistBars({
   return (
     <ul className="dist-bars">
       {rows.map((r) => (
-        <li key={r.label}>
+        <li key={JSON.stringify([r.label, r.currency])}>
           <div className="dist-row">
             <span className="dist-label">{r.label}</span>
             <span className="dist-meta">
               {r.count}
-              {r.amount != null ? ` · ${compactMoney(r.amount)}` : ""}
+              {r.amount != null ? ` · ${formatMoney(r.amount, r.currency)}` : ""}
             </span>
           </div>
           <div className="dist-track">
@@ -725,7 +728,7 @@ export function DashboardPage() {
               label="En approbation"
               value={s?.in_approval_count ?? 0}
               tone="warning"
-              hint={`${formatMoney(s?.amount_requested ?? null)} demandés`}
+              hint={`${formatAmountsByCurrency(data.credits.amounts_by_currency, row => row.requested, s?.amount_requested ?? null)} demandés`}
               action={kpiConsult({ user, anyOf: PERM_CREDITS, to: "/dossiers?status=IN_APPROVAL" })}
             />
             <StatCard
@@ -742,7 +745,7 @@ export function DashboardPage() {
               tone={
                 (s?.disbursement_pending_count ?? 0) > 0 ? "warning" : "default"
               }
-              hint={formatMoney(s?.disbursement_pending_amount ?? null)}
+              hint={formatAmountsByCurrency(data.credits.amounts_by_currency, row => row.pending, s?.disbursement_pending_amount ?? null)}
               action={kpiConsult({ user, anyOf: PERM_CREDITS, to: "/dossiers?status=DISBURSEMENT_PENDING" })}
             />
           </KpiSection>
@@ -752,7 +755,7 @@ export function DashboardPage() {
               icon={Wallet}
               label="Mis en place"
               value={s?.disbursed_count ?? 0}
-              hint={formatMoney(s?.disbursed_amount ?? null)}
+              hint={formatAmountsByCurrency(data.credits.amounts_by_currency, row => row.disbursed, s?.disbursed_amount ?? null)}
               action={kpiConsult({ user, anyOf: PERM_CREDITS, to: "/dossiers?status=DISBURSED" })}
             />
             <StatCard
@@ -837,8 +840,8 @@ export function DashboardPage() {
               <StatCard
                 icon={AlertTriangle}
                 label="Encours à risque"
-                value={compactMoney(data.risk.total_overdue)}
-                tone={num(data.risk.total_overdue) > 0 ? "danger" : "default"}
+                value={formatAmountsByCurrency(data.risk.overdue_by_currency, row => row.amount, data.risk.total_overdue)}
+                tone={data.risk.overdue_by_currency?.some(row => num(row.amount) > 0) || num(data.risk.total_overdue) > 0 ? "danger" : "default"}
                 action={kpiConsult({ user, anyOf: PERM_COLLECTIONS, to: "/recouvrement" })}
               />
             </KpiSection>
@@ -1017,7 +1020,7 @@ export function DashboardPage() {
               label="Approuvés"
               value={s?.approved_count ?? 0}
               tone="success"
-              hint={formatMoney(s?.amount_approved ?? null)}
+              hint={formatAmountsByCurrency(data.credits.amounts_by_currency, row => row.approved, s?.amount_approved ?? null)}
               action={kpiConsult({ user, anyOf: PERM_CREDITS, to: "/dossiers?status=APPROVED" })}
             />
           </KpiSection>
@@ -1036,7 +1039,7 @@ export function DashboardPage() {
                 </section>
               )}
 
-              <section className="card">
+              {hasAnyPerm(user, PERM_CREDITS) && <section className="card">
                 <div className="card-title">
                   <Clock size={18} />
                   Activité récente
@@ -1081,7 +1084,7 @@ export function DashboardPage() {
                               </span>
                             </span>
                             <span className="activity-amount">
-                              {formatMoney(r.amount)}
+                              {formatMoney(r.amount, r.currency)}
                             </span>
                             <span
                               className={`badge badge-${
@@ -1096,7 +1099,7 @@ export function DashboardPage() {
                     </ul>
                   )}
                 </div>
-              </section>
+              </section>}
 
               <section className="card">
                 <div className="card-title">
@@ -1120,6 +1123,7 @@ export function DashboardPage() {
                     emptyMessage="Aucun dossier rattaché à une agence."
                     rows={(data.credits.by_agency ?? []).map((a) => ({
                       label: a.agency,
+                      currency: a.currency,
                       count: a.count,
                       amount: a.amount,
                     }))}
@@ -1137,6 +1141,7 @@ export function DashboardPage() {
                     emptyMessage="Aucun dossier."
                     rows={data.credits.by_status.map((row) => ({
                       label: STATUS_LABELS[row.status] ?? row.status,
+                      currency: row.currency,
                       count: row.count,
                       amount: row.amount,
                       tone: STATUS_TONE[row.status],
@@ -1155,6 +1160,7 @@ export function DashboardPage() {
                     emptyMessage="Aucun dossier par produit."
                     rows={data.credits.by_product.map((row) => ({
                       label: row.product || "—",
+                      currency: row.currency,
                       count: row.count,
                       amount: row.amount,
                     }))}
@@ -1194,6 +1200,7 @@ export function DashboardPage() {
                       count: r.count,
                       amount: r.amount,
                       tone: r.par_class === "PAR0" ? "success" : "danger",
+                      currency: r.currency,
                     }))}
                   />
                 </div>
@@ -1214,6 +1221,7 @@ export function DashboardPage() {
                           count: r.count,
                           amount: r.amount,
                           tone: STAGE_TONE[r.stage],
+                          currency: r.currency,
                         }))}
                       />
                     </div>

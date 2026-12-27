@@ -16,6 +16,9 @@ def configure_local_cbs(application):
     from apps.corebanking.models import CoreBankingConnector
     ensure_catalog_defaults(application.tenant)
     with tenant_context(application.tenant_id):
+        for previous in CoreBankingConnector.objects.filter(is_active=True):
+            previous.is_active = False
+            previous.save(update_fields=["is_active"])
         connector = CoreBankingConnector.objects.create(
             tenant=application.tenant, name="CBS local du test", protocol="REST",
             base_url="https://cbs.invalid", is_active=True,

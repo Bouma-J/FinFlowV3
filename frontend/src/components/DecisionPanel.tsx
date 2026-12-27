@@ -25,7 +25,7 @@ const PROCESS_OPINIONS: { value: Opinion; label: string }[] = [
   { value: "DEFAVORABLE", label: WORKFLOW_LABELS.opinion.DEFAVORABLE },
 ];
 
-const emptyReserve = { description: "", stage: "APPROVAL", due_date: "", expected_evidence: "" };
+const emptyReserve = { description: "", stage: "APPROVAL", due_date: "", expected_evidence: "", evidence_required: true };
 
 /**
  * Panneau de décision : avis structuré, réserves, montant proposé,
@@ -42,16 +42,17 @@ export function DecisionPanel(props: DecisionPanelProps) {
 
 function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
   const qc = useQueryClient();
-  const { user } = useAuth();
+  const { user, activeTenant } = useAuth();
   const [participants, setParticipants] = useState<{ user: string; vote: string; conflict: boolean }[]>([]);
   const colleagues = useQuery({ queryKey: ["committee-participants", task.id], enabled: Boolean(task.is_committee), queryFn: async () => (await api.get<{ id: string; display_name: string }[]>(`/approval-tasks/${task.id}/committee_participants/`)).data });
   const [comment, setComment] = useState("");
   const [amount, setAmount] = useState("");
   const [minutesId, setMinutesId] = useState("");
   const [opinion, setOpinion] = useState<Opinion | "">("");
+  const [divergenceReason, setDivergenceReason] = useState("");
   const nextReserve = useRef(1);
   const [reserves, setReserves] = useState([{ id: 0, ...emptyReserve }]);
-  function editReserve(id: number, field: keyof typeof emptyReserve, value: string) {
+  function editReserve<K extends keyof typeof emptyReserve>(id: number, field: K, value: (typeof emptyReserve)[K]) {
     setReserves((rows) => rows.map((row) => row.id === id ? { ...row, [field]: value } : row));
   }
   const [rejectReasonId, setRejectReasonId] = useState("");
@@ -72,9 +73,15 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
   const selectedMinutes = minutesId || (minutes.data?.length === 1 ? minutes.data[0].id : "");
 
   const { data: rejectReasons } = useQuery({
-    queryKey: ["reject-reasons"],
-    queryFn: async () =>
-      (await api.get<Paginated<RejectReason>>("/reject-reasons/")).data,
+    queryKey: ["reject-reasons", activeTenant || user?.tenant],
+    queryFn: async () => {
+      const reasons: RejectReason[] = [];
+      for (let page = 1; ; page++) {
+        const { data } = await api.get<Paginated<RejectReason>>("/reject-reasons/", { params: { is_active: true, page, page_size: 100 } });
+        reasons.push(...data.results);
+        if (!data.next) return reasons;
+      }
+    },
   });
 
   const appli = isCredit ? task.application : undefined;
@@ -93,6 +100,9 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
       if (needsMinutes && decision === "APPROVED" && selectedMinutes) payload.committee_minutes_id = selectedMinutes;
       if (task.is_committee && participants.length) payload.committee_record = { participants };
       if (opinion) payload.opinion = opinion;
+      if (isCredit && decision === "REJECTED" && opinion && opinion !== "DEFAVORABLE") {
+        payload.opinion_divergence_reason = divergenceReason.trim();
+      }
       if (isCredit && decision === "APPROVED" && amount) {
         payload.proposed_amount = amount;
       }
@@ -103,8 +113,8 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
         payload.return_to_submitter = true;
       }
       if (isCredit && decision === "APPROVED" && opinion === "FAVORABLE_SOUS_RESERVE") {
-        payload.reserves = reserves.map(({ description, stage, due_date, expected_evidence }) => ({
-          description: description.trim(), stage, due_date: due_date || null, expected_evidence,
+        payload.reserves = reserves.map(({ description, stage, due_date, expected_evidence, evidence_required }) => ({
+          description: description.trim(), stage, due_date: due_date || null, expected_evidence, evidence_required: Boolean(expected_evidence.trim()) && evidence_required,
         }));
       }
       return (await api.post(`/approval-tasks/${task.id}/decide/`, payload)).data;
@@ -169,6 +179,10 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
       }
     }
 
+    if (task.authority_exception && !comment.trim()) {
+      setError("Motivez l’intervention exceptionnelle dans le commentaire de décision.");
+      return;
+    }
     if (decision === "REJECTED") {
       if (!comment.trim()) {
         setError("Un commentaire détaillé est requis pour rejeter le dossier.");
@@ -176,6 +190,10 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
       }
       if (!rejectReasonId) {
         setError("Veuillez sélectionner un motif de rejet.");
+        return;
+      }
+      if (isCredit && opinion && opinion !== "DEFAVORABLE" && !divergenceReason.trim()) {
+        setError("Justifiez séparément le rejet malgré votre avis favorable.");
         return;
       }
     }
@@ -272,6 +290,7 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
               <label className="field"><span>Date limite</span><input type="date" value={row.due_date} onChange={(event) => editReserve(row.id, "due_date", event.target.value)} /></label>
             </div>
             <label className="field"><span>Justificatif attendu</span><input maxLength={500} value={row.expected_evidence} onChange={(event) => editReserve(row.id, "expected_evidence", event.target.value)} /></label>
+            {row.expected_evidence.trim() && <label><input type="checkbox" checked={row.evidence_required} onChange={(event) => editReserve(row.id, "evidence_required", event.target.checked)} /> Pièce obligatoire pour lever la réserve</label>}
             {reserves.length > 1 && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReserves(reserves.filter((item) => item.id !== row.id))}>Retirer la réserve</button>}
           </fieldset>)}
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReserves([...reserves, { id: nextReserve.current++, ...emptyReserve }])}>Ajouter une réserve</button>
@@ -304,7 +323,7 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
             onChange={(e) => setRejectReasonId(e.target.value)}
           >
             <option value="">— choisir —</option>
-            {rejectReasons?.results.map((r) => (
+            {rejectReasons?.map((r) => (
               <option key={r.id} value={r.id}>
                 {r.label}
               </option>
@@ -313,6 +332,7 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
         </label>
       </div>
 
+      {task.authority_exception && <p className="muted small">Intervention exceptionnelle ({task.authority_exception}). Le motif sera conservé dans l’historique du dossier.</p>}
       <textarea
         className="task-comment"
         placeholder="Commentaire (motivation de la décision)…"
@@ -322,6 +342,12 @@ function DecisionTaskForm({ task, onDone }: DecisionPanelProps) {
 
       {error && <div className="form-error">{error}</div>}
 
+      {isCredit && rejectReasonId && opinion && opinion !== "DEFAVORABLE" && (
+        <label className="field">
+          <span>Justification du rejet malgré votre avis favorable</span>
+          <textarea value={divergenceReason} maxLength={2000} onChange={(e) => setDivergenceReason(e.target.value)} />
+        </label>
+      )}
       <div className="task-actions">
         <button
           className="btn btn-success btn-sm"

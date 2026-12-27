@@ -12,12 +12,14 @@ uniquement pour les utilisateurs de niveau Groupe habilités).
 """
 from datetime import date, timedelta
 
+from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import (
     Count,
     DecimalField,
     ExpressionWrapper,
     F,
+    Min,
     Q,
     Sum,
 )
@@ -27,7 +29,7 @@ from dateutil.relativedelta import relativedelta
 
 from apps.clients.models import Client
 from apps.collections.models import CollectionCase
-from apps.common.access import apply_data_scope, apply_related_data_scope
+from apps.common.access import apply_data_scope
 from apps.common.list_filters import apply_or_lookups
 from apps.contracts.models import GeneratedContract
 from apps.corebanking.models import IntegrationLog
@@ -56,7 +58,9 @@ APPROVED_STATUSES = [
     CreditApplication.Status.CONTRACT_GENERATED,
     CreditApplication.Status.DISBURSEMENT_PENDING,
     CreditApplication.Status.DISBURSED,
+    CreditApplication.Status.CLOSED,
 ]
+DISBURSED_STATUSES = (CreditApplication.Status.DISBURSED, CreditApplication.Status.CLOSED)
 
 PENDING_STATUSES = [
     CreditApplication.Status.DRAFT,
@@ -116,12 +120,15 @@ def _apply_user_scope(applications, user):
 
 def credit_kpis(application_qs):
     """Indicateurs synthétiques sur un ensemble de dossiers."""
+    requested = Sum("amount_requested")
+    approved = Sum("amount_approved", filter=Q(status__in=APPROVED_STATUSES))
+    disbursed = Sum("amount_approved", filter=Q(status__in=DISBURSED_STATUSES))
+    pending = Sum("amount_approved", filter=Q(status=CreditApplication.Status.DISBURSEMENT_PENDING))
+    amounts = list(application_qs.values("currency").order_by("currency").annotate(
+        requested=requested, approved=approved, disbursed=disbursed, pending=pending,
+    ))
     agg = application_qs.aggregate(
         total=Count("id"),
-        amount_requested=Sum("amount_requested"),
-        approved_amount=Sum(
-            "amount_approved", filter=Q(status__in=APPROVED_STATUSES)
-        ),
         approved_count=Count("id", filter=Q(status__in=APPROVED_STATUSES)),
         rejected_count=Count(
             "id", filter=Q(status=CreditApplication.Status.REJECTED)
@@ -133,11 +140,7 @@ def credit_kpis(application_qs):
             "id", filter=Q(status=CreditApplication.Status.DRAFT)
         ),
         disbursed_count=Count(
-            "id", filter=Q(status=CreditApplication.Status.DISBURSED)
-        ),
-        disbursed_amount=Sum(
-            "amount_approved",
-            filter=Q(status=CreditApplication.Status.DISBURSED),
+            "id", filter=Q(status__in=DISBURSED_STATUSES)
         ),
         pending_count=Count("id", filter=Q(status__in=PENDING_STATUSES)),
         in_approval_count=Count(
@@ -151,26 +154,25 @@ def credit_kpis(application_qs):
             "id",
             filter=Q(status=CreditApplication.Status.DISBURSEMENT_PENDING),
         ),
-        disbursement_pending_amount=Sum(
-            "amount_approved",
-            filter=Q(status=CreditApplication.Status.DISBURSEMENT_PENDING),
-        ),
     )
-    agg["amount_approved"] = agg.pop("approved_amount")
+    single = amounts[0] if len(amounts) == 1 else {}
+    agg.update(amount_requested=single.get("requested"), amount_approved=single.get("approved"),
+               disbursed_amount=single.get("disbursed"), disbursement_pending_amount=single.get("pending"))
     by_status = list(
-        application_qs.values("status")
+        application_qs.values("status", "currency")
         .annotate(count=Count("id"), amount=Sum("amount_requested"))
         .order_by("-count")
     )
     by_product = list(
         application_qs.exclude(product__isnull=True)
-        .values("product__label")
+        .values("product__label", "currency")
         .annotate(count=Count("id"), amount=Sum("amount_requested"))
         .order_by("-count")[:TOP_PRODUCTS]
     )
     by_product = [
         {
             "product": row["product__label"],
+            "currency": row["currency"],
             "count": row["count"],
             "amount": row["amount"],
         }
@@ -178,13 +180,14 @@ def credit_kpis(application_qs):
     ]
     by_agency = list(
         application_qs.exclude(agency__isnull=True)
-        .values("agency_id", "agency__name", "agency__code")
+        .values("agency_id", "agency__name", "agency__code", "currency")
         .annotate(count=Count("id"), amount=Sum("amount_requested"))
         .order_by("-count")[:8]
     )
     by_agency = [
         {
             "agency_id": str(row["agency_id"]),
+            "currency": row["currency"],
             "agency": row["agency__name"] or row["agency__code"] or "—",
             "count": row["count"],
             "amount": row["amount"],
@@ -193,6 +196,7 @@ def credit_kpis(application_qs):
     ]
     return {
         "summary": agg,
+        "amounts_by_currency": amounts,
         "by_status": by_status,
         "by_product": by_product,
         "by_agency": by_agency,
@@ -207,21 +211,23 @@ def monthly_trend(application_qs):
         application_qs.filter(created_at__date__gte=start)
         .annotate(month=TruncMonth("created_at"))
         .values("month")
-        .annotate(count=Count("id"), amount=Sum("amount_requested"))
+        .annotate(count=Count("id"), amount=Sum("amount_requested"), currencies=Count("currency", distinct=True),
+                  currency=Min("currency"))
         .order_by("month")
     )
     indexed = {}
     for row in rows:
         month = row["month"]
         key = f"{month.year:04d}-{month.month:02d}"
-        indexed[key] = {"count": row["count"], "amount": row["amount"] or 0}
+        indexed[key] = {"count": row["count"], "amount": row["amount"] if row["currencies"] == 1 else None,
+                        "currency": row["currency"] if row["currencies"] == 1 else None}
     series = []
     for i in range(TREND_MONTHS):
         m = start + relativedelta(months=i)
         key = f"{m.year:04d}-{m.month:02d}"
         entry = indexed.get(key, {"count": 0, "amount": 0})
         series.append(
-            {"month": key, "count": entry["count"], "amount": entry["amount"]}
+            {"month": key, **entry}
         )
     return series
 
@@ -246,6 +252,7 @@ def recent_applications(application_qs):
             "client": app.client.display_name if app.client_id else "—",
             "product": app.product.label if app.product_id else "—",
             "amount": app.amount_requested,
+            "currency": app.currency,
             "status": app.status,
             "created_at": app.created_at,
             "owner": _user_display(app.created_by),
@@ -334,29 +341,31 @@ def par_kpis(case_qs):
         next_action_date__isnull=False,
         next_action_date__lte=today,
     ).count()
-    broken_promises = PaymentPromise.objects.filter(
+    broken_promises = PaymentPromise.all_tenants.filter(
         case__in=open_cases,
         status=PaymentPromise.Status.BROKEN,
         promised_date__gte=today - timedelta(days=30),
     ).count()
-    pending_promises = PaymentPromise.objects.filter(
+    pending_promises = PaymentPromise.all_tenants.filter(
         case__in=open_cases,
         status=PaymentPromise.Status.PENDING,
     ).count()
+    overdue = list(open_cases.values(currency=F("loan__application__currency")).order_by("currency")
+                   .annotate(amount=Sum("overdue_amount")))
     return {
         "by_par_class": list(
-            case_qs.values("par_class")
+            open_cases.values("par_class", currency=F("loan__application__currency"))
             .annotate(count=Count("id"), amount=Sum("overdue_amount"))
             .order_by("par_class")
         ),
         "by_stage": list(
-            open_cases.values("stage")
+            open_cases.values("stage", currency=F("loan__application__currency"))
             .annotate(count=Count("id"), amount=Sum("overdue_amount"))
             .order_by("stage")
         ),
         "open_cases": open_cases.count(),
-        "total_overdue": case_qs.aggregate(total=Sum("overdue_amount"))["total"]
-        or 0,
+        "overdue_by_currency": overdue,
+        "total_overdue": overdue[0]["amount"] if len(overdue) == 1 else (None if overdue else 0),
         "followups_due": followups_due,
         "pending_promises": pending_promises,
         "broken_promises_30d": broken_promises,
@@ -410,14 +419,17 @@ def workflow_kpis(application_qs, user=None):
     overdue_tasks = pending_tasks.filter(due_at__isnull=False, due_at__lt=now)
     my_pending = 0
     my_overdue = 0
-    if user and user.is_authenticated and not getattr(user, "is_group_level", False):
-        from apps.workflow.services import effective_group_ids
+    if user and user.is_authenticated and user.has_perm("workflow.view_approvaltask"):
+        from apps.workflow.services import actionable_task_candidates, task_is_actionable
+        from apps.common.tenancy import tenant_context
 
-        group_ids = list(effective_group_ids(user))
-        if group_ids:
-            mine = pending_tasks.filter(step__required_group_id__in=group_ids)
-            my_pending = mine.count()
-            my_overdue = mine.filter(due_at__isnull=False, due_at__lt=now).count()
+        with tenant_context(user.tenant_id, group=user.is_group_level):
+            tasks = list(actionable_task_candidates(pending_tasks, user).select_related("instance", "step__required_group"))
+            targets = application_qs.in_bulk(t.instance.object_id for t in tasks)
+            for task in tasks:
+                if task_is_actionable(task, user, target=targets.get(task.instance.object_id)):
+                    my_pending += 1
+                    my_overdue += int(task.due_at is not None and task.due_at < now)
     conditions_pending = ApprovalCondition.all_tenants.filter(
         application_id__in=app_ids,
         status__in=[
@@ -510,7 +522,7 @@ def quality_kpis(application_qs, client_qs):
     }
 
 
-def after_sales_kpis(*, tenant_id=None, user=None, application_qs=None):
+def after_sales_kpis(*, tenant_id=None, user=None, application_qs, params):
     """Compteurs après-vente alignés sur le hub (ouverts / en circuit)."""
     from apps.guarantees.models import (
         DationRequest,
@@ -520,15 +532,21 @@ def after_sales_kpis(*, tenant_id=None, user=None, application_qs=None):
 
     closed = ("COMPLETED", "CANCELLED", "REJECTED")
     access = _after_sales_module_access(user=user)
-    app_ids = None
-    if application_qs is not None:
-        app_ids = application_qs.values_list("id", flat=True)
+    organisation = ("tenant", "country", "zone", "agency")
+    operation_filters = {
+        FILTER_FIELDS[key]: _param(params, key) for key in organisation if _param(params, key)
+    }
+    dossier_filters = (set(FILTER_FIELDS) - set(organisation)) | {"gestionnaire", "date_from", "date_to"}
+    filter_by_dossier = any(_param(params, key) for key in dossier_filters)
 
-    def _scope(qs, app_field="application_id"):
+    def _scope(qs):
         if tenant_id:
             qs = qs.filter(tenant_id=tenant_id)
-        if app_ids is not None and app_field:
-            qs = qs.filter(**{f"{app_field}__in": app_ids})
+        qs = qs.filter(**operation_filters)
+        if filter_by_dossier:
+            qs = qs.filter(application_id__in=application_qs.values("pk"))
+        if user:
+            qs = apply_data_scope(qs, user)
         return qs
 
     out = {"access": access}
@@ -559,11 +577,13 @@ def after_sales_kpis(*, tenant_id=None, user=None, application_qs=None):
     return out
 
 
-def cbs_kpis(tenant_id):
-    if not tenant_id:
-        qs = IntegrationLog.all_tenants.all()
-    else:
-        qs = IntegrationLog.all_tenants.filter(tenant_id=tenant_id)
+def cbs_kpis(tenant_id, params=None):
+    qs = IntegrationLog.all_tenants.all()
+    if tenant_id:
+        qs = qs.filter(tenant_id=tenant_id)
+    for key in ("tenant", "country", "zone"):
+        if value := _param(params, key):
+            qs = qs.filter(**{FILTER_FIELDS[key]: value})
     return {
         "failed": qs.filter(status=IntegrationLog.Status.FAILED).count(),
         "pending": qs.filter(status=IntegrationLog.Status.PENDING).count(),
@@ -576,10 +596,10 @@ def build_dashboard(tenant_id=None, params=None, user=None):
     params = params or {}
     applications = CreditApplication.all_tenants.all()
     guarantees = Guarantee.all_tenants.all()
-    cases = CollectionCase.all_tenants.all()
+    cases = CollectionCase.all_tenants.exclude(loan__status=Loan.Status.CBS_REVIEW)
     clients = Client.all_tenants.all()
-    loans = Loan.all_tenants.all()
-    installments = Installment.all_tenants.all()
+    loans = Loan.all_tenants.exclude(status=Loan.Status.CBS_REVIEW)
+    installments = Installment.all_tenants.exclude(loan__status=Loan.Status.CBS_REVIEW)
     contracts = GeneratedContract.all_tenants.all()
 
     if tenant_id is not None:
@@ -590,6 +610,16 @@ def build_dashboard(tenant_id=None, params=None, user=None):
         loans = loans.filter(tenant_id=tenant_id)
         installments = installments.filter(tenant_id=tenant_id)
         contracts = contracts.filter(tenant_id=tenant_id)
+
+    for key in ("tenant", "country", "zone"):
+        value = _param(params, key)
+        if value:
+            scope = {FILTER_FIELDS[key]: value}
+            guarantees = guarantees.filter(**scope)
+            clients = clients.filter(**scope)
+    if user and not user.is_group_level:
+        guarantees = apply_data_scope(guarantees, user)
+        clients = apply_data_scope(clients, user)
 
     applications = _apply_user_scope(applications, user)
     applications = _apply_filters(applications, params)
@@ -612,30 +642,30 @@ def build_dashboard(tenant_id=None, params=None, user=None):
         guarantees = guarantees.filter(
             Q(application_id__in=app_subq) | Q(application__isnull=True)
         )
-        if user and not getattr(user, "is_group_level", False):
-            guarantees = apply_data_scope(
-                guarantees, user, agency_field="agency", owner_field="created_by"
-            )
-            clients = apply_data_scope(
-                clients, user, agency_field="agency", owner_field="created_by"
-            )
     if client_type:
         clients = clients.filter(client_type=client_type)
         guarantees = guarantees.filter(client__client_type=client_type)
 
-    if user and not getattr(user, "is_group_level", False):
-        cases = apply_related_data_scope(cases, user, "loan__application__agency")
+    if user:
+        from apps.collections.access import scoped_collection_cases
+        cases = scoped_collection_cases(cases, user)
 
     credits = credit_kpis(applications)
+    if tenant_id is None:
+        preferred = settings.GROUP_CONSOLIDATION_CURRENCY
+        credits["amounts_by_currency"].sort(key=lambda row: (row["currency"] != preferred, row["currency"]))
     credits["monthly"] = monthly_trend(applications)
-    credits["recent"] = recent_applications(applications)
+    credits["recent"] = (
+        recent_applications(applications)
+        if user is None or user.has_perm("credits.view_creditapplication")
+        else []
+    )
     credits["funnel"] = funnel_kpis(applications)
 
     include_cbs = bool(
         user
         and (
             getattr(user, "is_superuser", False)
-            or getattr(user, "is_group_level", False)
             or user.has_perm("corebanking.view_integrationlog")
         )
     )
@@ -645,6 +675,9 @@ def build_dashboard(tenant_id=None, params=None, user=None):
         "filters_applied": {
             k: _param(params, k)
             for k in (
+                "tenant",
+                "country",
+                "zone",
                 "date_from",
                 "date_to",
                 "agency",
@@ -653,6 +686,7 @@ def build_dashboard(tenant_id=None, params=None, user=None):
                 "created_by",
                 "status",
                 "product",
+                "product_category",
                 "client_type",
                 "currency",
                 "risk_level",
@@ -668,11 +702,11 @@ def build_dashboard(tenant_id=None, params=None, user=None):
         "risk": par_kpis(cases),
         "quality": quality_kpis(applications, clients),
         "after_sales": after_sales_kpis(
-            tenant_id=tenant_id, user=user, application_qs=applications
+            tenant_id=tenant_id, user=user, application_qs=applications, params=params
         ),
     }
     if include_cbs:
-        payload["cbs"] = cbs_kpis(tenant_id)
+        payload["cbs"] = cbs_kpis(tenant_id, params)
     return payload
 
 
@@ -680,17 +714,14 @@ def build_group_breakdown(params, dimension="tenant"):
     """Décomposition consolidée Groupe selon un axe (drill-down)."""
     field = FILTER_FIELDS.get(dimension, "tenant_id")
     qs = _apply_filters(CreditApplication.all_tenants.all(), params)
-    return list(
-        qs.values(field)
-        .annotate(
+    dimensions = ["currency"] if field == "currency" else [field, "currency"]
+    return list(qs.values(*dimensions).annotate(
             count=Count("id"),
             amount_requested=Sum("amount_requested"),
             amount_approved=Sum(
                 "amount_approved", filter=Q(status__in=APPROVED_STATUSES)
             ),
-        )
-        .order_by("-count")
-    )
+        ).order_by("-count", *dimensions))
 
 
 _CLOSED_PROCESS = ("COMPLETED", "CANCELLED", "REJECTED")
@@ -740,7 +771,9 @@ def build_after_sales_hub(*, tenant_id=None, user=None) -> dict:
 
     def _scope(qs):
         if tenant_id:
-            return qs.filter(tenant_id=tenant_id)
+            qs = qs.filter(tenant_id=tenant_id)
+        if user is not None and getattr(user, "is_authenticated", False) is True and qs.model is not CollectionCase:
+            qs = apply_data_scope(qs, user)
         return qs
 
     modules: dict = {}
@@ -828,7 +861,7 @@ def build_after_sales_hub(*, tenant_id=None, user=None) -> dict:
         )
 
     if access["collection"]:
-        cases = _scope(CollectionCase.all_tenants.all())
+        cases = _scope(CollectionCase.all_tenants.exclude(loan__status=Loan.Status.CBS_REVIEW))
         if user is not None and getattr(user, "is_authenticated", False) is True:
             from apps.collections.access import scoped_collection_cases
 

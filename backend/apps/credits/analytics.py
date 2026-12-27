@@ -492,7 +492,7 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
             "stress_residual": _q(stressed_income - analysis.monthly_household_charges - total_effort),
             "weighted_income": _q(weighted_income),
             "activity_net": _q(analysis.monthly_activity_net)
-            if analysis.has_side_activity else None,
+            if analysis.has_side_activity and analysis.activity_expenses is not None else None,
             "declared_income": _q(income),
             "residual_after_loan": _q(
                 weighted_income - analysis.monthly_household_charges - total_effort
@@ -596,7 +596,7 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
     if analysis.is_individual and analysis.has_side_activity:
         assets = sum((_dec(getattr(analysis, key)) for key in ("activity_stock_value", "activity_receivables", "activity_cash_available", "activity_fixed_assets")), Decimal("0"))
         m.update({"activity_assets": _q(assets), "activity_working_capital_need": _q(_dec(analysis.activity_stock_value) + _dec(analysis.activity_receivables) - _dec(analysis.activity_supplier_debt)),
-                  "activity_net_margin_pct": _q(_pct(analysis.activity_net, analysis.activity_turnover)) if _dec(analysis.activity_turnover) > 0 else None})
+                  "activity_net_margin_pct": _q(_pct(analysis.activity_net, analysis.activity_turnover)) if _dec(analysis.activity_turnover) > 0 and analysis.activity_expenses is not None else None})
     return m
 
 

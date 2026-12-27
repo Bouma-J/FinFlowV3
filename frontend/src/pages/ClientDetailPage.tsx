@@ -928,7 +928,9 @@ export function ClientDetailPage() {
                   }
                 />
                 <Row term="Numéro IFU" value={c.ifu} />
+                <Row term="Numéro NINEA" value={c.ninea} />
                 <Row term="Numéro RCCM" value={c.rccm} />
+                <Row term="Date de constitution" value={c.incorporation_date && formatDate(c.incorporation_date)} />
               </dl>
               {(c.ifu_scan || c.rccm_scan) && (
                 <div className="doc-row">
@@ -959,6 +961,11 @@ export function ClientDetailPage() {
 
             <CbsFieldsBlock client={c} />
 
+            {!!c.signing_mandates?.length && <SubSection icon={Contact} title="Mandats de signature">
+              <ul>{c.signing_mandates.map((row) => <li key={row.id}>
+                {row.name} — {row.position} · {row.reference} · Signature {row.mode === "JOINT" ? "conjointe" : "individuelle"} · Depuis le {formatDate(row.valid_from)}{row.valid_until && ` jusqu’au ${formatDate(row.valid_until)}`}
+              </li>)}</ul>
+            </SubSection>}
             <SubSection icon={Contact} title="Gérant">
               <dl className="def-list two">
                 <Row
@@ -1003,7 +1010,9 @@ export function ClientDetailPage() {
                   <Row term="Prénoms" value={c.first_name} />
                   <Row term="Nom complet" value={fullName} />
                   <Row term="Date de naissance" value={formatDate(c.birth_date)} />
-                  <Row term="Lieu / pays de naissance" value={c.birth_country} />
+                  <Row term="Pays de naissance" value={c.birth_country} />
+                  <Row term="Ville ou commune de naissance" value={c.birth_city} />
+                  {c.cbs_birth_place && <Row term="Lieu de naissance déclaré au CBS" value={c.cbs_birth_place} />}
                   <Row term="Nationalité" value={c.nationality} />
                   <Row
                     term="Situation matrimoniale"

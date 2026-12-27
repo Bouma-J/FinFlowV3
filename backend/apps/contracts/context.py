@@ -6,6 +6,7 @@ catalogue :data:`VARIABLE_CATALOG` documente ces balises pour l'interface.
 """
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from django.utils import timezone
@@ -74,6 +75,24 @@ def _full_name(*parts) -> str:
     return " ".join(p for p in parts if p).strip()
 
 
+def _signatory_context(party, ids, *, prefix="", field="signatory_ids"):
+    from apps.clients.mandates import selected_mandates
+
+    signers = selected_mandates(party, ids, field=field)
+    modes = {"INDIVIDUAL": "Individuelle", "JOINT": "Conjointe"}
+    return {
+        prefix + "signataires": [{
+            "nom_complet": row["name"], "qualite": row["position"],
+            "reference_pouvoir": row["reference"],
+            "debut_pouvoir": fmt_date(date.fromisoformat(row["valid_from"])),
+            "fin_pouvoir": fmt_date(date.fromisoformat(row["valid_until"])) if row["valid_until"] else "",
+            "mode_signature": modes[row["mode"]],
+        } for row in signers],
+        prefix + "mode_signature": modes[signers[0]["mode"]] if signers else "",
+        prefix + "signataires_texte": ", ".join(row["name"] for row in signers),
+    }
+
+
 def _client_type_label(client) -> str:
     ctype = getattr(client, "client_type", "")
     if ctype == "CORPORATE":
@@ -130,6 +149,10 @@ VARIABLE_CATALOG = [
         ("client_cni", "Numéro de pièce d'identité"),
         ("client_cni_delivrance", "Date d'établissement de la pièce d'identité"),
         ("client_cni_expiration", "Date d'expiration de la pièce d'identité"),
+        ("client_piece_type", "Type de pièce d'identité"),
+        ("client_piece_numero", "Numéro de la pièce d'identité"),
+        ("client_piece_delivrance", "Date d'établissement de la pièce d'identité"),
+        ("client_piece_expiration", "Date d'expiration de la pièce d'identité"),
         ("client_adresse", "Adresse du client"),
         ("client_ville", "Ville du client"),
         ("client_pays", "Pays de résidence du client"),
@@ -141,7 +164,8 @@ VARIABLE_CATALOG = [
         ("client_email", "Email du client"),
         ("client_profession", "Profession"),
         ("client_date_naissance", "Date de naissance"),
-        ("client_lieu_naissance", "Pays / lieu de naissance (pays de naissance)"),
+        ("client_lieu_naissance", "Lieu de naissance (ville, à défaut lieu déclaré au CBS ou pays)"),
+        ("client_ville_naissance", "Ville ou commune de naissance"),
         ("client_pays_naissance", "Pays de naissance"),
         ("client_nationalite", "Nationalité"),
         ("client_situation_matrimoniale", "Situation matrimoniale"),
@@ -149,9 +173,10 @@ VARIABLE_CATALOG = [
         ("client_kyc_valide_le", "Date de validation KYC"),
         ("client_agence_nom", "Nom de l'agence du client (fiche client)"),
         ("client_agence_code", "Code de l'agence du client (fiche client)"),
-        ("client_matricule", "Matricule client / ID Core Banking"),
+        ("client_matricule", "Identifiant CBS ou, à défaut, référence interne de la fiche client"),
+        ("client_reference", "Référence interne de la fiche client"),
         ("client_matricule_cbs", "Matricule Core Banking (CBS)"),
-        ("client_compte", "Numéro de compte CBS"),
+        ("client_compte", "Compte du client (CBS ou compte renseigné sur le dossier)"),
         ("client_compte_cbs", "Numéro de compte Core Banking (CBS)"),
         ("compte_cbs", "Alias du numéro de compte CBS"),
     ]},
@@ -172,21 +197,25 @@ VARIABLE_CATALOG = [
         ("societe_nom", "Raison sociale"),
         ("societe_forme", "Forme juridique"),
         ("societe_rccm", "RCCM"),
-        ("societe_ninea", "NINEA / IFU (alias de societe_ifu)"),
+        ("societe_ninea", "NINEA renseigné sur la fiche KYC de l’emprunteur"),
         ("societe_ifu", "IFU"),
         ("societe_siege", "Siège social"),
+        ("societe_sigle", "Sigle renseigné dans le KYC"),
+        ("societe_boite_postale", "Boîte postale renseignée dans le KYC"),
         ("societe_ville", "Ville"),
         ("societe_telephone", "Téléphone"),
         ("societe_email", "Email"),
-        ("societe_activite", "Activité / secteur"),
-        ("societe_date_creation", "Date de création de l'activité"),
-        ("societe_effectif", "Nombre d'employés"),
-        ("societe_matricule", "Matricule / ID Core Banking"),
-        ("societe_compte", "Numéro de compte CBS"),
+        ("societe_activite", "Activité ou secteur de l’analyse financière de référence"),
+        ("societe_date_creation", "Début d’activité déclaré au dossier (alias historique)"),
+        ("societe_date_debut_activite", "Début d’activité déclaré au dossier"),
+        ("societe_date_constitution", "Date de constitution renseignée dans le KYC"),
+        ("societe_effectif", "Effectif déclaré dans l’analyse financière de référence"),
+        ("societe_matricule", "Identifiant CBS ou, à défaut, référence FinFlow (historique)"),
+        ("societe_compte", "Compte de la société (CBS ou compte renseigné sur le dossier)"),
         ("societe_compte_cbs", "Numéro de compte Core Banking (CBS)"),
     ]},
     {"group": "Gérant / représentant légal", "items": [
-        ("representant", "Représentant légal (nom complet)"),
+        ("representant", "Nom du gérant enregistré au KYC (alias historique de gerant_nom)"),
         ("gerant_nom", "Nom complet du gérant"),
         ("gerant_nom_seul", "Nom du gérant"),
         ("gerant_prenom", "Prénom du gérant"),
@@ -201,6 +230,16 @@ VARIABLE_CATALOG = [
         ("gerant_piece_numero", "N° de pièce d'identité du gérant"),
         ("gerant_piece_delivrance", "Date d'établissement de la pièce du gérant"),
         ("gerant_piece_expiration", "Date d'expiration de la pièce du gérant"),
+    ]},
+    {"group": "Signataires de l’emprunteur pour cet acte", "items": [
+        ("signataires", "Mandataires sélectionnés (boucle : nom_complet, qualite, reference_pouvoir, debut_pouvoir, fin_pouvoir, mode_signature)"),
+        ("signataires_texte", "Noms des mandataires sélectionnés pour cet acte"),
+        ("mode_signature", "Individuelle ou conjointe, selon le pouvoir sélectionné"),
+    ]},
+    {"group": "Signataires de la caution morale pour cet engagement", "items": [
+        ("caution_signataires", "Mandataires de la caution sélectionnée (boucle : nom_complet, qualite, reference_pouvoir, debut_pouvoir, fin_pouvoir, mode_signature)"),
+        ("caution_signataires_texte", "Noms des mandataires de la caution sélectionnés pour cet acte"),
+        ("caution_mode_signature", "Mode de signature du pouvoir de la caution sélectionnée"),
     ]},
     {"group": "Crédit", "items": [
         ("produit", "Produit de crédit"),
@@ -240,6 +279,8 @@ VARIABLE_CATALOG = [
     ]},
     {"group": "Caution — commun (1re caution)", "items": [
         ("caution_type", "Type (personne physique / morale)"),
+        ("caution_type_code", "Type de caution (PHYSICAL / MORAL)"),
+        ("caution_piece_rccm", "N° de pièce pour une personne physique, RCCM pour une personne morale"),
         ("caution_type_engagement", "Type d'engagement (simple / solidaire)"),
         ("caution_nom_complet", "Nom complet / raison sociale de la caution"),
         ("caution_adresse", "Adresse de la caution"),
@@ -256,10 +297,17 @@ VARIABLE_CATALOG = [
         ("caution_nom", "Nom de la caution"),
         ("caution_prenom", "Prénom de la caution"),
         ("caution_date_naissance", "Date de naissance"),
-        ("caution_lieu_naissance", "Lieu / pays de naissance"),
+        ("caution_lieu_naissance", "Lieu de naissance (ville si renseignée, sinon pays)"),
+        ("caution_ville_naissance", "Ville ou commune de naissance"),
+        ("caution_pays_naissance", "Pays de naissance"),
         ("caution_cni_type", "Type de pièce d'identité"),
         ("caution_cni", "N° de pièce d'identité"),
-        ("caution_piece_rccm", "Pièce d'identité (alias)"),
+        ("caution_piece_type", "Type de pièce d'identité"),
+        ("caution_piece_numero", "Numéro de la pièce d'identité"),
+        ("caution_piece_delivrance", "Date d'établissement de la pièce d'identité"),
+        ("caution_piece_expiration", "Date d'expiration de la pièce d'identité"),
+        ("caution_situation_matrimoniale", "Situation matrimoniale"),
+        ("caution_regime_matrimonial", "Régime matrimonial"),
         ("caution_revenu", "Estimation de revenu"),
     ]},
     {"group": "Caution — entreprise", "items": [
@@ -267,7 +315,6 @@ VARIABLE_CATALOG = [
         ("caution_forme_juridique", "Forme juridique"),
         ("caution_ifu", "N° IFU"),
         ("caution_rccm", "N° RCCM"),
-        ("caution_piece_rccm", "RCCM (alias)"),
         ("caution_gerant_nom", "Nom complet du gérant"),
         ("caution_gerant_nom_seul", "Nom du gérant"),
         ("caution_gerant_prenom", "Prénom du gérant"),
@@ -374,17 +421,15 @@ VARIABLE_CATALOG = [
 
 # Aide affichée dans l'interface pour l'usage des boucles/tableaux.
 LOOP_HELP = (
-    "Pour un tableau (échéancier, liste de garanties/cautions), utilisez la "
-    "boucle de LIGNE de docxtpl : dans la 1re cellule de la ligne à répéter, "
-    "écrivez {%tr for e in echeancier %} et dans la dernière cellule {%tr endfor %}, "
-    "puis {{ e.numero }}, {{ e.date }}, {{ e.capital }}, {{ e.interet }}, "
-    "{{ e.total }} dans les cellules. Idem pour {%tr for g in garanties %} "
-    "(g.type, g.details, g.valeur) et {%tr for c in cautions %} "
-    "(c.nom_complet, c.cni, c.montant). Pour lister les bijoux d'un gage : "
-    "{%tr for b in garantie_bijoux %} avec {{ b.nature }}, {{ b.poids }}, "
-    "{{ b.description }}. Pour les responsables de filiale : "
-    "{%tr for r in responsables %} avec {{ r.poste }}, {{ r.nom }}, "
-    "{{ r.prenom }}, {{ r.telephone }}, {{ r.nom_complet }}."
+    "Dans un tableau Word, préparez trois lignes. Placez {%tr for c in cautions %} "
+    "seul sur la première ligne. Sur la deuxième, insérez par exemple {{ c.nom_complet }} "
+    "et {{ c.montant }} dans leurs cellules. Placez {%tr endfor %} seul sur la troisième. "
+    "Pour les signataires de l’emprunteur, utilisez {%tr for s in signataires %} avec "
+    "{{ s.nom_complet }}, {{ s.qualite }} et {{ s.reference_pouvoir }}. "
+    "Pour la caution morale de l’engagement, utilisez {%tr for s in caution_signataires %} avec les mêmes colonnes. "
+    "Le même principe s’applique à echeancier, garanties, garantie_bijoux et responsables. "
+    "Dans Excel, utilisez les balises simples, par exemple {{ caution1_nom_complet }} "
+    "ou {{ signataires_texte }}."
 )
 
 
@@ -395,14 +440,14 @@ def build_context(
     application,
     extra_values: dict | None = None,
     *,
+    template=None,
     primary_engagement=None,
+    signatory_ids=None,
+    surety_signatory_ids=None,
 ) -> dict:
     """Assemble le dictionnaire de variables pour un dossier de crédit."""
     from apps.clients.models import (
-        Civility,
         Client,
-        IdDocumentType,
-        LegalForm,
         MaritalStatus,
     )
     from apps.credits.amounts import reference_amount
@@ -422,12 +467,28 @@ def build_context(
     currency = application.currency or "XOF"
     currency_label = "francs CFA" if currency == "XOF" else currency
 
+    from apps.configuration.services import application_configuration, resolve_context
+    from .kyc_variables import custom_kyc_values
+
+    configuration = application_configuration(application)
+    # Une nouvelle génération respecte les autorisations de publication en vigueur.
+    current = configuration
+    if configuration.get("frozen") or configuration.get("legacy"):
+        current = resolve_context(application.tenant_id, configuration["context"], resolve_conventions=False)
+
+    def ref_label(key, code):
+        for source in ((current, configuration) if configuration.get("legacy") else (configuration, current)):
+            for entry in source["references"].get(key, []):
+                if entry["code"] == code:
+                    return entry["label"]
+        return ""
+
     amount = reference_amount(application)
     from apps.credits.pricing import quote_pricing
-    pricing = quote_pricing(application)
+    pricing = quote_pricing(application, configuration=configuration)
     rate = Decimal(pricing["rates"]["interest_rate"])
 
-    ctx: dict = {}
+    ctx = custom_kyc_values(current, client)
 
     # --- Filiale & date -------------------------------------------------- #
     ctx["date_du_jour"] = fmt_date(timezone.now().date())
@@ -499,16 +560,18 @@ def build_context(
 
     # --- Client ---------------------------------------------------------- #
     ctx["client_type"] = _client_type_label(client)
-    ctx["client_civilite"] = _display(client.civility, Civility.choices)
+    ctx["client_civilite"] = ref_label("civility", client.civility)
     ctx["client_nom"] = client.last_name or ""
     ctx["client_prenom"] = client.first_name or ""
-    ctx["client_nom_complet"] = client.display_name
-    ctx["client_cni_type"] = _display(
-        client.id_document_type, IdDocumentType.choices
-    )
+    ctx["client_nom_complet"] = (client.company_name if client.is_legal_entity else _full_name(client.first_name, client.last_name)) or ""
+    ctx["client_cni_type"] = ref_label("id_document_type", client.id_document_type)
     ctx["client_cni"] = client.national_id or ""
     ctx["client_cni_delivrance"] = fmt_date(client.id_document_issue_date)
     ctx["client_cni_expiration"] = fmt_date(client.id_document_expiry_date)
+    ctx["client_piece_type"] = ctx["client_cni_type"]
+    ctx["client_piece_numero"] = ctx["client_cni"]
+    ctx["client_piece_delivrance"] = ctx["client_cni_delivrance"]
+    ctx["client_piece_expiration"] = ctx["client_cni_expiration"]
     ctx["client_adresse"] = client.address or ""
     ctx["client_ville"] = client.city or ""
     ctx["client_pays"] = client.country or ""
@@ -526,25 +589,25 @@ def build_context(
     ctx["client_email"] = client.email or ""
     ctx["client_profession"] = client.profession or ""
     ctx["client_date_naissance"] = fmt_date(client.birth_date)
-    ctx["client_lieu_naissance"] = client.birth_country or ""
+    ctx["client_ville_naissance"] = client.birth_city or ""
+    ctx["client_lieu_naissance"] = client.birth_city or client.cbs_birth_place or client.birth_country or ""
     ctx["client_pays_naissance"] = client.birth_country or ""
     ctx["client_nationalite"] = client.nationality or ""
-    ctx["client_situation_matrimoniale"] = _display(
-        client.marital_status, MaritalStatus.choices
-    )
+    ctx["client_situation_matrimoniale"] = ref_label("marital_status", client.marital_status)
     ctx["client_kyc"] = _display(client.kyc_status, Client.KycStatus.choices)
     ctx["client_kyc_valide_le"] = fmt_date(client.kyc_validated_at)
     client_agency = getattr(client, "agency", None)
     ctx["client_agence_nom"] = getattr(client_agency, "name", "") if client_agency else ""
     ctx["client_agence_code"] = getattr(client_agency, "code", "") if client_agency else ""
     ctx["client_matricule"] = client.cbs_client_id or client.reference or ""
+    ctx["client_reference"] = client.reference or ""
     ctx["client_matricule_cbs"] = client.cbs_client_id or ""
     compte_cbs = (
         client.cbs_account_number or application.client_account_number or ""
     )
     ctx["client_compte"] = compte_cbs
-    ctx["client_compte_cbs"] = compte_cbs
-    ctx["compte_cbs"] = compte_cbs
+    ctx["client_compte_cbs"] = client.cbs_account_number or ""
+    ctx["compte_cbs"] = ctx["client_compte_cbs"]
 
     ctx["client_conjoint_nom"] = client.spouse_last_name or ""
     ctx["client_conjoint_prenom"] = client.spouse_first_name or ""
@@ -564,13 +627,28 @@ def build_context(
         client.mother_first_name, client.mother_last_name
     )
 
+    if client.is_legal_entity:
+        individual_identity = {
+            "client_civilite", "client_nom", "client_prenom", "client_profession",
+            "client_nationalite", "client_situation_matrimoniale",
+        }
+        personal_prefixes = ("client_cni", "client_piece_", "client_conjoint_", "client_pere_", "client_mere_")
+        for key in ctx:
+            if key in individual_identity or key.startswith(personal_prefixes) or (
+                key.startswith("client_") and key.endswith("_naissance")
+            ):
+                ctx[key] = ""
+
     # --- Entreprise ------------------------------------------------------ #
     ctx["societe_nom"] = client.company_name or ""
-    ctx["societe_forme"] = _display(client.legal_form, LegalForm.choices)
+    ctx["societe_forme"] = ref_label("legal_form", client.legal_form)
     ctx["societe_rccm"] = client.rccm or ""
-    ctx["societe_ninea"] = client.ifu or ""
+    ctx["societe_ninea"] = client.ninea or ""
     ctx["societe_ifu"] = client.ifu or ""
-    ctx["societe_siege"] = client.address or ""
+    ctx["societe_siege"] = client.head_office or ""
+    ctx["societe_sigle"] = client.sigle or ""
+    ctx["societe_boite_postale"] = client.postal_box or ""
+    ctx["societe_date_constitution"] = fmt_date(client.incorporation_date)
     ctx["societe_ville"] = client.city or ""
     ctx["societe_telephone"] = client.phone or ""
     ctx["societe_email"] = client.email or ""
@@ -589,9 +667,10 @@ def build_context(
             effectif = analysis.workforce_count
     ctx["societe_activite"] = activite
     ctx["societe_date_creation"] = fmt_date(application.activity_start_date)
+    ctx["societe_date_debut_activite"] = ctx["societe_date_creation"]
     ctx["societe_matricule"] = client.cbs_client_id or client.reference or ""
     ctx["societe_compte"] = compte_cbs
-    ctx["societe_compte_cbs"] = compte_cbs
+    ctx["societe_compte_cbs"] = ctx["client_compte_cbs"]
     ctx["societe_effectif"] = effectif
 
     # --- Gérant / représentant légal ------------------------------------ #
@@ -602,9 +681,7 @@ def build_context(
     ctx["gerant_telephone"] = client.manager_phone or ""
     ctx["gerant_email"] = client.manager_email or ""
     ctx["gerant_adresse"] = client.manager_address or ""
-    ctx["gerant_piece_type"] = _display(
-        client.manager_id_document_type, IdDocumentType.choices
-    )
+    ctx["gerant_piece_type"] = ref_label("id_document_type", client.manager_id_document_type)
     ctx["gerant_piece_numero"] = client.manager_id_document_number or ""
     ctx["gerant_piece_delivrance"] = fmt_date(
         client.manager_id_document_issue_date
@@ -617,6 +694,19 @@ def build_context(
     ctx["gerant_ville_naissance"] = client.manager_birth_city or ""
     ctx["gerant_poste"] = client.manager_position or ""
     ctx["representant"] = gerant_nom
+
+    if not client.is_legal_entity:
+        # Une fiche peut avoir changé de type. Les données KYC de l'ancien
+        # profil ne doivent pas identifier une autre partie dans l'acte.
+        company_identity = {
+            "societe_nom", "societe_forme", "societe_rccm", "societe_ninea", "societe_ifu",
+            "societe_siege", "societe_sigle", "societe_boite_postale", "societe_date_constitution", "representant",
+        }
+        for key in ctx:
+            if key.startswith("gerant_") or key in company_identity:
+                ctx[key] = ""
+
+    ctx.update(_signatory_context(client, signatory_ids))
 
     # --- Crédit ---------------------------------------------------------- #
     ctx["produit"] = getattr(product, "label", "") if product else ""
@@ -868,65 +958,50 @@ def build_context(
 
     # --- Cautions -------------------------------------------------------- #
     def build_caution(engagement) -> dict:
-        from apps.clients.models import LegalForm
-
         s = engagement.surety
-        if not s:
-            return {
-                "nom": "", "prenom": "", "nom_complet": "", "type": "",
-                "cni_type": "", "cni": "", "piece_rccm": "", "adresse": "",
-                "ville": "", "telephone": "", "email": "", "activite": "",
-                "date_naissance": "", "lieu_naissance": "", "revenu": "",
-                "montant": fmt_money(engagement.amount),
-                "montant_lettres": fmt_amount_words(engagement.amount, currency_label),
-                "date_signature": fmt_date(engagement.signed_date),
-                "type_engagement": getattr(
-                    engagement, "get_engagement_type_display", lambda: ""
-                )(),
-                "type_engagement_code": getattr(engagement, "engagement_type", "") or "",
-                "raison_sociale": "", "forme_juridique": "", "ifu": "", "rccm": "",
-                "gerant_nom": "", "gerant_nom_seul": "", "gerant_prenom": "",
-                "gerant_poste": "", "gerant_telephone": "", "gerant_email": "",
-                "gerant_adresse": "", "gerant_date_naissance": "",
-                "gerant_pays_naissance": "", "gerant_ville_naissance": "",
-                "gerant_piece_type": "", "gerant_piece_numero": "",
-                "gerant_piece_delivrance": "", "gerant_piece_expiration": "",
-            }
         is_moral = s.surety_type == s.SuretyType.MORAL
-        gerant_nom = f"{s.manager_first_name} {s.manager_last_name}".strip()
         rccm = s.rccm or s.identifier or ""
-        type_engagement = ""
-        type_engagement_code = getattr(engagement, "engagement_type", "") or ""
-        if hasattr(engagement, "get_engagement_type_display"):
-            type_engagement = engagement.get_engagement_type_display()
-        d = {
-            "nom": (s.company_name if is_moral else (s.last_name or s.name or "")),
+        # Avant la séparation pièce / RCCM, identifier portait la pièce de la caution physique.
+        person_id = s.national_id or (s.identifier if not s.rccm else "") or ""
+        common = {
+            "type": s.get_surety_type_display(),
+            "type_code": s.surety_type,
+            "nom": (s.company_name or s.name) if is_moral else (s.last_name or s.name or ""),
             "prenom": "" if is_moral else (s.first_name or ""),
             "nom_complet": s.display_name,
-            "type": s.get_surety_type_display(),
-            "type_engagement": type_engagement,
-            "type_engagement_code": type_engagement_code,
-            "cni_type": _display(s.id_document_type, IdDocumentType.choices),
-            "cni": s.national_id or "",
-            "piece_rccm": rccm,
+            "piece_rccm": rccm if is_moral else person_id,
             "adresse": s.address or "",
             "ville": s.city or "",
             "telephone": s.phone or "",
             "email": s.email or "",
             "activite": s.activity or "",
-            "date_naissance": fmt_date(s.birth_date),
-            "lieu_naissance": s.birth_country or "",
-            "revenu": fmt_money(s.estimated_income),
+            "type_engagement": engagement.get_engagement_type_display(),
+            "type_engagement_code": engagement.engagement_type,
             "montant": fmt_money(engagement.amount),
             "montant_lettres": fmt_amount_words(engagement.amount, currency_label),
             "date_signature": fmt_date(engagement.signed_date),
-            # Entreprise
-            "raison_sociale": s.company_name or (s.name if is_moral else ""),
-            "forme_juridique": _display(s.legal_form, LegalForm.choices),
+        }
+        individual = {
+            "date_naissance": fmt_date(s.birth_date),
+            "lieu_naissance": s.birth_city or s.birth_country or "",
+            "ville_naissance": s.birth_city or "",
+            "pays_naissance": s.birth_country or "",
+            "cni_type": s.get_id_document_type_display(),
+            "cni": person_id,
+            "piece_type": s.get_id_document_type_display(),
+            "piece_numero": person_id,
+            "piece_delivrance": fmt_date(s.id_document_issue_date),
+            "piece_expiration": fmt_date(s.id_document_expiry_date),
+            "situation_matrimoniale": s.get_marital_status_display(),
+            "regime_matrimonial": s.get_matrimonial_regime_display() if s.marital_status == MaritalStatus.MARRIED else "",
+            "revenu": fmt_money(s.estimated_income),
+        }
+        company = {
+            "raison_sociale": s.company_name or s.name or "",
+            "forme_juridique": s.get_legal_form_display(),
             "ifu": s.ifu or "",
             "rccm": rccm,
-            # Gérant
-            "gerant_nom": gerant_nom,
+            "gerant_nom": _full_name(s.manager_first_name, s.manager_last_name),
             "gerant_nom_seul": s.manager_last_name or "",
             "gerant_prenom": s.manager_first_name or "",
             "gerant_poste": s.manager_position or "",
@@ -936,14 +1011,17 @@ def build_context(
             "gerant_date_naissance": fmt_date(s.manager_birth_date),
             "gerant_pays_naissance": s.manager_birth_country or "",
             "gerant_ville_naissance": s.manager_birth_city or "",
-            "gerant_piece_type": _display(
-                s.manager_id_document_type, IdDocumentType.choices
-            ),
+            "gerant_piece_type": s.get_manager_id_document_type_display(),
             "gerant_piece_numero": s.manager_id_document_number or "",
             "gerant_piece_delivrance": fmt_date(s.manager_id_document_issue_date),
             "gerant_piece_expiration": fmt_date(s.manager_id_document_expiry_date),
         }
-        return d
+        # Une ancienne fiche peut conserver des données du profil précédent.
+        return {
+            **common,
+            **(dict.fromkeys(individual, "") if is_moral else individual),
+            **(company if is_moral else dict.fromkeys(company, "")),
+        }
 
     engagements = list(
         application.surety_engagements.select_related("surety").all()
@@ -977,19 +1055,16 @@ def build_context(
             if idx == 1:
                 ctx[f"garantie_{key}"] = value
 
-    # --- Variables manuelles (priorité aux valeurs saisies) -------------- #
     if primary_engagement is not None:
         if not engagements or engagements[0].pk != primary_engagement.pk:
             from rest_framework.exceptions import ValidationError
             raise ValidationError("Cet engagement ne correspond plus au dossier.")
         ctx["surety_terms"] = surety_terms(engagements[0])
-    if extra_values:
-        for key, value in extra_values.items():
-            if primary_engagement is not None and key in ctx and (
-                key.startswith("caution") or key in {"surety_terms", "total_cautions", "nombre_cautions"}
-            ):
-                continue
-            if value not in (None, ""):
-                ctx[str(key)] = value
+    surety = engagements[0].surety if primary_engagement is not None else None
+    ctx.update(_signatory_context(surety, surety_signatory_ids, prefix="caution_", field="surety_signatory_ids"))
+    if template is not None or extra_values:
+        from .variable_validation import apply_manual_values
+
+        apply_manual_values(ctx, template, {} if extra_values is None else extra_values)
 
     return ctx

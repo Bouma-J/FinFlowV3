@@ -1,6 +1,7 @@
 import json
 
 from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
 from rest_framework import serializers
 
 from apps.common.storage_urls import file_download_url, presign_file_fields
@@ -165,18 +166,50 @@ class GuaranteeMovementSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "movement_type_display"]
 
-    def validate_movement_type(self, value):
-        locked = {
-            GuaranteeMovement.MovementType.RELEASE,
-            GuaranteeMovement.MovementType.REALIZATION,
-            GuaranteeMovement.MovementType.TRANSFER,
-        }
-        if value in locked:
-            raise serializers.ValidationError(
-                "Utilisez le processus métier (main levée, dation) "
-                "plutôt qu'un mouvement direct."
-            )
-        return value
+    def validate(self, attrs):
+        from apps.common.access import apply_data_scope
+        from apps.common.tenancy import get_current_tenant_id
+
+        if attrs["movement_type"] != GuaranteeMovement.MovementType.REVALUATION:
+            raise serializers.ValidationError({"movement_type": "Utilisez le processus de main levée, dation, reconduction ou formalisation correspondant."})
+        if attrs.get("value") is None or attrs["value"] < 0:
+            raise serializers.ValidationError({"value": "Indiquez une valeur de réévaluation positive ou nulle."})
+        if attrs.get("target_application"):
+            raise serializers.ValidationError({"target_application": "Une réévaluation conserve le dossier de la garantie."})
+        request = self.context["request"]
+        guarantees = Guarantee.objects.filter(pk=attrs["guarantee"].pk, tenant_id=get_current_tenant_id())
+        if not apply_data_scope(guarantees, request.user).exists():
+            raise serializers.ValidationError({"guarantee": "Garantie introuvable dans votre périmètre."})
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        from .busy import guarantee_busy
+        from .models import PledgeCategory
+
+        guarantee = Guarantee.objects.select_for_update().get(pk=validated_data["guarantee"].pk)
+        if guarantee.status not in (Guarantee.Status.ACTIVE, Guarantee.Status.PENDING):
+            raise serializers.ValidationError("La garantie ne peut plus être réévaluée.")
+        busy = guarantee_busy(guarantee)
+        if busy:
+            raise serializers.ValidationError(busy["message"])
+        effective = validated_data["movement_date"]
+        value = validated_data["value"]
+        if not guarantee.last_valuation_date or effective >= guarantee.last_valuation_date:
+            guarantee.current_value = value
+            if guarantee.guarantee_type == Guarantee.GuaranteeType.MORTGAGE:
+                guarantee.value_to_consider = value
+            elif guarantee.guarantee_type == Guarantee.GuaranteeType.PLEDGE:
+                if guarantee.pledge_category == PledgeCategory.VEHICLE:
+                    guarantee.resale_value = value
+                elif guarantee.pledge_category == PledgeCategory.VALUABLE:
+                    guarantee.expertise_value = value
+            guarantee.last_valuation_date = effective
+            guarantee.save()
+            if guarantee.current_value != value:
+                raise serializers.ValidationError({"value": "La valorisation est calculée. Mettez à jour ses données de base sur la garantie."})
+        validated_data["guarantee"] = guarantee
+        return super().create(validated_data)
 
 
 class GuaranteePhotoSerializer(serializers.ModelSerializer):
@@ -568,6 +601,17 @@ class GuaranteeSerializer(serializers.ModelSerializer):
             "application",
             getattr(self.instance, "application", None) if self.instance else None,
         )
+        if self.context.get("request"):
+            from apps.common.access import apply_data_scope
+            from apps.common.tenancy import get_current_tenant_id
+
+            for key in ("client", "application", "surety"):
+                record = attrs.get(key)
+                if record is None:
+                    continue
+                qs = type(record).objects.filter(pk=record.pk, tenant_id=get_current_tenant_id())
+                if not apply_data_scope(qs, self.context["request"].user).exists():
+                    raise serializers.ValidationError({key: "Introuvable dans votre périmètre."})
         if client and application and application.client_id != client.pk:
             raise serializers.ValidationError({
                 "application": "Ce dossier n'appartient pas au client indiqué.",

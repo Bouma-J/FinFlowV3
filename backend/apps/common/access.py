@@ -96,7 +96,7 @@ def apply_data_scope(qs, user, agency_field="agency", owner_field="created_by"):
             return qs.filter(**{owner_field: user})
         return qs.none()
 
-    return qs
+    return qs.none()
 
 
 def apply_related_data_scope(qs, user, agency_lookup):
@@ -123,21 +123,24 @@ def apply_related_data_scope(qs, user, agency_lookup):
         base = agency_lookup.rsplit("__", 1)[0]
         return qs.filter(Q(**{f"{base}__created_by": user}))
 
-    return qs
+    return qs.none()
 
 
 def apply_workflow_credit_scope(qs, user, *, prefix=""):
-    """Applique aussi le périmètre crédit aux liens génériques des circuits."""
+    """Restreint les circuits au périmètre de lecture de leurs dossiers sources."""
     from django.contrib.contenttypes.models import ContentType
     from apps.credits.models import CreditApplication
+    from apps.guarantees.models import DationRequest, GuaranteeFormalizationRequest, GuaranteeReleaseRequest
 
     if not user or not user.is_authenticated:
         return qs.none()
     if user.is_group_level or effective_data_scope(user) == DataScope.TENANT:
         return qs
-    credit_type = ContentType.objects.get_for_model(CreditApplication)
-    visible = apply_data_scope(CreditApplication.objects.all(), user).values("pk")
-    return qs.filter(
-        ~Q(**{f"{prefix}content_type": credit_type})
-        | Q(**{f"{prefix}content_type": credit_type, f"{prefix}object_id__in": visible})
+    visible_targets = Q()
+    target_types = ContentType.objects.get_for_models(
+        CreditApplication, DationRequest, GuaranteeFormalizationRequest, GuaranteeReleaseRequest,
     )
+    for model, content_type in target_types.items():
+        visible = apply_data_scope(model.objects.all(), user).values("pk")
+        visible_targets |= Q(**{f"{prefix}content_type": content_type, f"{prefix}object_id__in": visible})
+    return qs.filter(visible_targets)

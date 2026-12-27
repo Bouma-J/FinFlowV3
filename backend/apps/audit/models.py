@@ -51,3 +51,11 @@ class AuditLog(models.Model):
 
     def __str__(self):
         return f"{self.timestamp:%Y-%m-%d %H:%M} {self.action} {self.model_label}"
+
+    @property
+    def visible_changes(self):
+        if self.model_label.lower() == "corebanking.corebankingconnector":
+            # Les anciennes lignes peuvent contenir des paramètres sérialisés en texte.
+            return {key: value for key, value in (self.changes or {}).items()
+                    if key not in {"auth_config", "mapping_rules"}}
+        return self.changes

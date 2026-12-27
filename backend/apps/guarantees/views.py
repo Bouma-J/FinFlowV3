@@ -1,9 +1,11 @@
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from rest_framework.decorators import action
+from rest_framework.fields import BooleanField
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
+from apps.common.access import apply_data_scope, apply_related_data_scope, effective_data_scope, DataScope
 from apps.common.list_filters import query_param
 from apps.common.scoped import get_for_tenant
 from apps.common.tenancy import get_current_tenant_id
@@ -80,14 +82,6 @@ from .serializers import (
     ReleaseFeeSerializer,
 )
 
-# Correspondance entre le type de mouvement et le nouveau statut de la garantie
-_MOVEMENT_STATUS = {
-    GuaranteeMovement.MovementType.RELEASE: Guarantee.Status.RELEASED,
-    GuaranteeMovement.MovementType.REALIZATION: Guarantee.Status.REALIZED,
-    GuaranteeMovement.MovementType.TRANSFER: Guarantee.Status.TRANSFERRED,
-}
-
-
 class GuaranteeViewSet(AgencyScopedViewSet):
     queryset = Guarantee.objects.select_related(
         "client",
@@ -160,6 +154,8 @@ class GuaranteeViewSet(AgencyScopedViewSet):
         application = serializer.validated_data.get(
             "application", serializer.instance.application
         )
+        if serializer.instance.application != application:
+            self._assert_application_allows_collateral(serializer.instance.application, self.request.user)
         self._assert_application_allows_collateral(
             application, self.request.user
         )
@@ -174,32 +170,19 @@ class GuaranteeViewSet(AgencyScopedViewSet):
         busy = guarantee_busy(instance)
         if busy:
             raise ValidationError({"detail": busy["message"]})
+        self._assert_application_allows_collateral(instance.application, self.request.user)
         super().perform_destroy(instance)
 
     @action(detail=True, methods=["post"])
     def add_movement(self, request, pk=None):
         """Enregistre un mouvement et met à jour l'état de la garantie."""
-        from .busy import guarantee_busy
-
         guarantee = self.get_object()
-        serializer = GuaranteeMovementSerializer(data=request.data)
+        payload = request.data.copy()
+        payload["guarantee"] = str(guarantee.pk)
+        serializer = GuaranteeMovementSerializer(data=payload, context=self.get_serializer_context())
         serializer.is_valid(raise_exception=True)
-        movement_type = serializer.validated_data.get("movement_type")
-        if movement_type in _MOVEMENT_STATUS:
-            busy = guarantee_busy(guarantee)
-            if busy:
-                raise ValidationError({"detail": busy["message"]})
-        with transaction.atomic():
-            movement = serializer.save(guarantee=guarantee)
-            if movement.movement_type == GuaranteeMovement.MovementType.REVALUATION:
-                if movement.value is not None:
-                    guarantee.current_value = movement.value
-                    guarantee.last_valuation_date = movement.movement_date
-            new_status = _MOVEMENT_STATUS.get(movement.movement_type)
-            if new_status:
-                guarantee.status = new_status
-            guarantee.save()
-        return Response(GuaranteeSerializer(guarantee).data)
+        movement = serializer.save()
+        return Response(GuaranteeSerializer(movement.guarantee, context=self.get_serializer_context()).data)
 
     @action(detail=True, methods=["post"], url_path="initiate-release")
     def initiate_release(self, request, pk=None):
@@ -261,7 +244,30 @@ class GuaranteeMovementViewSet(TenantScopedViewSet):
     filterset_fields = ["guarantee", "movement_type"]
 
 
-class GuaranteeReleaseRequestViewSet(TenantScopedViewSet):
+    http_method_names = ["get", "post", "head", "options"]
+    action_perms = {"create": ["guarantees.add_guaranteemovement", "guarantees.change_guarantee"]}
+
+    def get_queryset(self):
+        return apply_related_data_scope(super().get_queryset(), self.request.user, "guarantee__agency")
+
+
+class CollateralProcessViewSet(TenantScopedViewSet):
+    def get_queryset(self):
+        return apply_data_scope(super().get_queryset(), self.request.user)
+
+    def source(self, model, pk, *, error_field):
+        record = get_for_tenant(model, pk, error_field=error_field)
+        qs = model.objects.filter(pk=record.pk, tenant_id=record.tenant_id)
+        if model._meta.label_lower == "credits.loan":
+            visible = apply_related_data_scope(qs, self.request.user, "application__agency")
+        else:
+            visible = apply_data_scope(qs, self.request.user)
+        if not visible.exists():
+            raise ValidationError({error_field: "Introuvable dans votre périmètre."})
+        return record
+
+
+class GuaranteeReleaseRequestViewSet(CollateralProcessViewSet):
     queryset = GuaranteeReleaseRequest.objects.select_related(
         "guarantee", "guarantee__client", "application", "loan", "agency"
     ).prefetch_related("fees").all()
@@ -343,10 +349,11 @@ class GuaranteeReleaseRequestViewSet(TenantScopedViewSet):
         client_id = request.query_params.get("client")
         if not client_id:
             raise ValidationError({"client": "Obligatoire."})
-        client = get_for_tenant(Client, client_id, error_field="client")
+        client = self.source(Client, client_id, error_field="client")
         try:
             data = release_client_context(
                 client=client,
+                user=request.user,
                 tenant_id=get_current_tenant_id()
                 or getattr(request.user, "tenant_id", None)
                 or client.tenant_id,
@@ -363,14 +370,14 @@ class GuaranteeReleaseRequestViewSet(TenantScopedViewSet):
         guarantee_id = request.data.get("guarantee")
         if not guarantee_id:
             raise ValidationError({"guarantee": "Obligatoire."})
-        guarantee = get_for_tenant(Guarantee, guarantee_id, error_field="guarantee")
+        guarantee = self.source(Guarantee, guarantee_id, error_field="guarantee")
 
         loan = None
         loan_id = request.data.get("loan")
         if loan_id:
             from apps.credits.models import Loan
 
-            loan = get_for_tenant(Loan, loan_id, error_field="loan")
+            loan = self.source(Loan, loan_id, error_field="loan")
 
         fees = request.data.get("fees") or []
         if fees and not isinstance(fees, list):
@@ -416,7 +423,7 @@ class GuaranteeReleaseRequestViewSet(TenantScopedViewSet):
             if loan_id:
                 from apps.credits.models import Loan
 
-                loan = get_for_tenant(Loan, loan_id, error_field="loan")
+                loan = self.source(Loan, loan_id, error_field="loan")
             kwargs["loan"] = loan
         try:
             updated = update_release_request(req, **kwargs)
@@ -587,12 +594,9 @@ class GuaranteeReleaseRequestViewSet(TenantScopedViewSet):
             uploaded_by=request.user,
         )
         doc.mime_type = getattr(upload, "content_type", "") or ""
-        doc.save()
-        doc.compute_hash()
-        doc.save(update_fields=["mime_type", "sha256", "size_bytes"])
-        from apps.documents.quotas import bump_ged_usage
+        from apps.documents.quotas import save_document_file
 
-        bump_ged_usage(doc.tenant_id, doc.size_bytes)
+        save_document_file(doc)
         return Response(DocumentSerializer(doc).data, status=201)
 
     @action(detail=True, methods=["post"])
@@ -628,7 +632,7 @@ class GuaranteeReleaseRequestViewSet(TenantScopedViewSet):
         return Response({"instance": WorkflowInstanceSerializer(inst).data})
 
 
-class DationRequestViewSet(TenantScopedViewSet):
+class DationRequestViewSet(CollateralProcessViewSet):
     queryset = DationRequest.objects.select_related(
         "client",
         "application",
@@ -704,6 +708,11 @@ class DationRequestViewSet(TenantScopedViewSet):
             raise ValidationError("Contexte filiale manquant.")
         from apps.tenants.currency import tenant_currency
 
+        if not request.user.is_group_level and effective_data_scope(request.user) != DataScope.TENANT:
+            customers = apply_data_scope(Client.objects.filter(tenant_id=tenant_id), request.user)
+            if not cbs_id or not customers.filter(cbs_client_id=cbs_id).exists():
+                raise ValidationError({"cbs_client_id": "Client introuvable dans votre périmètre."})
+
         currency = (
             request.query_params.get("currency") or ""
         ).strip().upper() or tenant_currency(tenant_id)
@@ -733,14 +742,14 @@ class DationRequestViewSet(TenantScopedViewSet):
         client_id = request.data.get("client")
         if not client_id:
             raise ValidationError({"client": "Obligatoire."})
-        client = get_for_tenant(Client, client_id, error_field="client")
+        client = self.source(Client, client_id, error_field="client")
 
         application = None
         app_id = request.data.get("application")
         if app_id:
             from apps.credits.models import CreditApplication
 
-            application = get_for_tenant(CreditApplication, app_id, error_field="application")
+            application = self.source(CreditApplication, app_id, error_field="application")
             if application.client_id != client.pk:
                 raise ValidationError(
                     {"application": "Ce dossier n'appartient pas au client indiqué."}
@@ -751,6 +760,8 @@ class DationRequestViewSet(TenantScopedViewSet):
             guarantee_ids = [guarantee_ids]
         if not isinstance(guarantee_ids, list):
             raise ValidationError({"guarantee_ids": "Liste attendue."})
+        for guarantee_id in guarantee_ids:
+            self.source(Guarantee, guarantee_id, error_field="guarantee_ids")
 
         additional_assets = request.data.get("additional_assets") or []
         if not isinstance(additional_assets, list):
@@ -781,7 +792,7 @@ class DationRequestViewSet(TenantScopedViewSet):
                 additional_assets=additional_assets,
                 fees=fees,
                 as_draft=as_draft,
-                require_full_coverage=bool(
+                require_full_coverage=BooleanField().run_validation(
                     request.data.get("require_full_coverage", False)
                 ),
                 settlement_notes=request.data.get("settlement_notes", "") or "",
@@ -801,13 +812,14 @@ class DationRequestViewSet(TenantScopedViewSet):
             if app_id:
                 from apps.credits.models import CreditApplication
 
-                application = get_for_tenant(CreditApplication, app_id, error_field="application")
+                application = self.source(CreditApplication, app_id, error_field="application")
         kwargs = {
             "user": request.user,
             "comment": request.data.get("comment"),
             "settlement_notes": request.data.get("settlement_notes"),
-            "require_full_coverage": request.data.get("require_full_coverage"),
         }
+        if "require_full_coverage" in request.data:
+            kwargs["require_full_coverage"] = BooleanField().run_validation(request.data["require_full_coverage"])
         if "application" in request.data:
             kwargs["application"] = application
         try:
@@ -821,11 +833,13 @@ class DationRequestViewSet(TenantScopedViewSet):
         if not self._can_initiate(request.user):
             raise PermissionDenied("Droit initiate_dationrequest requis.")
         req = self.get_object()
+        guarantee_id = request.data.get("guarantee") or request.data.get("guarantee_id")
+        if guarantee_id:
+            self.source(Guarantee, guarantee_id, error_field="guarantee")
         try:
             asset = add_dation_asset(
                 req,
-                guarantee_id=request.data.get("guarantee")
-                or request.data.get("guarantee_id"),
+                guarantee_id=guarantee_id,
                 description=request.data.get("description", ""),
                 value=request.data.get("value"),
                 asset_type=request.data.get("asset_type"),
@@ -1000,12 +1014,9 @@ class DationRequestViewSet(TenantScopedViewSet):
             uploaded_by=request.user,
         )
         doc.mime_type = getattr(upload, "content_type", "") or ""
-        doc.save()
-        doc.compute_hash()
-        doc.save(update_fields=["mime_type", "sha256", "size_bytes"])
-        from apps.documents.quotas import bump_ged_usage
+        from apps.documents.quotas import save_document_file
 
-        bump_ged_usage(doc.tenant_id, doc.size_bytes)
+        save_document_file(doc)
         return Response(DocumentSerializer(doc).data, status=201)
 
     @action(detail=True, methods=["post"], url_path="ensure-categories")
@@ -1047,7 +1058,7 @@ class DationRequestViewSet(TenantScopedViewSet):
         return Response({"instance": WorkflowInstanceSerializer(inst).data})
 
 
-class GuaranteeFormalizationRequestViewSet(TenantScopedViewSet):
+class GuaranteeFormalizationRequestViewSet(CollateralProcessViewSet):
     queryset = GuaranteeFormalizationRequest.objects.select_related(
         "guarantee", "guarantee__client", "application", "agency"
     ).prefetch_related("fees").all()
@@ -1146,14 +1157,14 @@ class GuaranteeFormalizationRequestViewSet(TenantScopedViewSet):
         application = None
         client = None
         if app_id:
-            application = get_for_tenant(
+            application = self.source(
                 CreditApplication, app_id, error_field="application"
             )
         else:
-            client = get_for_tenant(Client, client_id, error_field="client")
+            client = self.source(Client, client_id, error_field="client")
         try:
             payload = formalization_compose_context(
-                client=client, application=application
+                client=client, application=application, user=request.user
             )
         except ProcessError as exc:
             raise ValidationError(str(exc)) from exc
@@ -1167,7 +1178,7 @@ class GuaranteeFormalizationRequestViewSet(TenantScopedViewSet):
         guarantee_id = request.data.get("guarantee")
         if not guarantee_id:
             raise ValidationError({"guarantee": "Obligatoire."})
-        guarantee = get_for_tenant(Guarantee, guarantee_id, error_field="guarantee")
+        guarantee = self.source(Guarantee, guarantee_id, error_field="guarantee")
 
         fees = request.data.get("fees") or []
         if fees and not isinstance(fees, list):
@@ -1428,12 +1439,9 @@ class GuaranteeFormalizationRequestViewSet(TenantScopedViewSet):
             uploaded_by=request.user,
         )
         doc.mime_type = getattr(upload, "content_type", "") or ""
-        doc.save()
-        doc.compute_hash()
-        doc.save(update_fields=["mime_type", "sha256", "size_bytes"])
-        from apps.documents.quotas import bump_ged_usage
+        from apps.documents.quotas import save_document_file
 
-        bump_ged_usage(doc.tenant_id, doc.size_bytes)
+        save_document_file(doc)
         return Response(DocumentSerializer(doc).data, status=201)
 
     @action(detail=True, methods=["post"], url_path="ensure-categories")

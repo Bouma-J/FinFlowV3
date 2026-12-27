@@ -18,6 +18,71 @@ def rules(**changes):
     return deepcopy(DEFAULT_CONVENTIONS) | {"engine": "CONFIGURED"} | changes
 
 
+@pytest.mark.parametrize("frequency,count", [("BIMONTHLY", 4), ("DAILY", 60)])
+@pytest.mark.parametrize("conventions", [None, rules()])
+def test_two_months_have_exact_period_count(frequency, count, conventions):
+    from apps.credits.models import compute_last_due_date
+    first = date(2027, 2, 1)
+    rows = compute_amortization_schedule(100000, 6, 2, periodicity=frequency,
+        start_date=date(2027, 1, 31), first_due_date=first, conventions=conventions)
+    assert len(rows) == count
+    assert rows[-1]["due_date"] == compute_last_due_date(first, frequency, 2)
+
+
+@pytest.mark.django_db
+def test_bullet_loan_first_due_is_the_single_installment(tenant_a, client_a, product_a):
+    from apps.credits.models import CreditApplication
+    from apps.credits.simulation import prepare_setup_schedule
+    app = CreditApplication(tenant=tenant_a, client=client_a, product=product_a, amount_requested=100000,
+                            duration_months=3, periodicity="MONTHLY", repayment_mechanism="BULLET")
+    terms = prepare_setup_schedule(app, date(2027, 1, 1))
+    assert len(terms["schedule"]) == 1
+    assert terms["first_due"] == terms["schedule"][0]["due_date"] == date(2027, 4, 1)
+
+
+@pytest.mark.django_db
+def test_dossier_schedule_returns_saved_rows_or_financial_projection(tenant_a, client_a, product_a, django_user_model):
+    from django.contrib.auth.models import Permission
+    from rest_framework.test import APIClient
+    from apps.common.tenancy import tenant_context
+    from apps.credits.dossier_pdf import _schedule
+    from apps.credits.models import CreditApplication, FinancialAnalysis, Installment, Loan
+    from apps.configuration.services import context_for, resolve_context
+    actor = django_user_model.objects.create(username="lecture_echeances", tenant=tenant_a, data_scope="TENANT")
+    api = APIClient()
+    api.force_authenticate(actor)
+    with tenant_context(tenant_a.pk):
+        app = CreditApplication.objects.create(tenant=tenant_a, client=client_a, product=product_a,
+            amount_requested=100000, amount_approved=90000, duration_months=2, interest_rate=12,
+            status="APPROVED", first_due_date=date(2027, 2, 1))
+        config = resolve_context(tenant_a.pk, context_for(app))
+        config["captured_at"] = "2027-01-01T00:00:00+00:00"
+        config["simulation"] = {"conventions": rules(day_count="ACT360")}
+        app.configuration_snapshot = config
+        app.save(update_fields=["configuration_snapshot"])
+        url = f"/api/v1/credit-applications/{app.pk}/schedule/"
+        assert api.get(url).status_code == 403
+        actor.user_permissions.add(Permission.objects.get(codename="view_creditapplication"))
+        api.force_authenticate(django_user_model.objects.get(pk=actor.pk))
+        result = api.get(url)
+        assert result.status_code == 200, result.data
+        projected = FinancialAnalysis(application=app)._compute_loan_schedule()
+        assert not result.data["recorded"] and len(result.data["rows"]) == 2
+        assert Decimal(result.data["rows"][0]["interest"]) == projected[0]["interest"]
+        loan = Loan.objects.create(tenant=tenant_a, application=app, principal=90000, duration_months=2,
+            interest_rate=12, disbursed_at=date(2027, 1, 1), first_due_date=date(2027, 3, 1))
+        assert api.get(url).data["rows"] == []
+        Installment.objects.create(tenant=tenant_a, loan=loan, number=1, due_date=date(2027, 3, 1),
+            principal_due=90000, interest_due=1250, savings_due=50, total_due=91300)
+        recorded = api.get(url).data
+        assert recorded["recorded"] and len(recorded["rows"]) == 1
+        assert recorded["rows"][0]["due_date"] == "2027-03-01"
+        assert Decimal(recorded["total_repayment"]) == 91300
+        assert Decimal(recorded["total_savings"]) == 50
+        pdf = _schedule(CreditApplication.objects.get(pk=app.pk), "XOF")
+        assert pdf["title"] == "Échéancier du prêt" and pdf["rows"][0][1] == "01/03/2027"
+
+
 def schedule(**changes):
     kwargs = {"principal": "100000", "annual_rate": "12", "duration_months": 12,
               "start_date": date(2026, 1, 1), "conventions": rules()}
@@ -218,11 +283,13 @@ def test_setup_preflight_prevents_bad_dates_before_cbs_and_reuses_schedule(tenan
     from apps.credits.simulation import prepare_setup_schedule
     from apps.corebanking import disbursement as cbs_module
     from apps.credits import setup_authorization
+    from tests.setup_helpers import configure_local_cbs
 
     actor = User.objects.create_user(username="setup_unit", tenant=tenant_a, data_scope="TENANT")
     with tenant_context(tenant_a.pk):
         CreditInstructionPolicy.objects.create(tenant=tenant_a, require_setup_request=False, require_setup_four_eyes=False)
         app = CreditApplication.objects.create(tenant=tenant_a, client=client_a, product=product_a, amount_requested=Decimal("100000"), interest_rate=Decimal("12"), duration_months=3, first_due_date=date(2026, 1, 16), status="APPROVED", setup_authorization={"authorized_at": "unit"})
+        configure_local_cbs(app)
         config = resolve_context(tenant_a.pk, {"product": str(product_a.pk), "client_type": "INDIVIDUAL", "agency": "", "individual_profile": ""})
         config["captured_at"] = "2026-01-01T00:00:00+00:00"
         config["simulation"] = {"conventions": rules(day_count="ACT360")}
@@ -234,7 +301,7 @@ def test_setup_preflight_prevents_bad_dates_before_cbs_and_reuses_schedule(tenan
         monkeypatch.setattr(setup_authorization, "assert_setup_authorization", lambda *args, **kwargs: None)
         cbs = Mock(return_value={"num_contrat": "TEST-ONLY", "raw": {}})
         monkeypatch.setattr(cbs_module, "submit_credit_to_cbs", cbs)
-        with pytest.raises(WorkflowError, match="avant transmission"):
+        with pytest.raises(WorkflowError, match="L'échéancier doit être corrigé"):
             services.disburse_application(app, disburse_date=date(2026, 2, 1), user=actor)
         cbs.assert_not_called()
         prepared = prepare_setup_schedule(app, date(2026, 1, 1))

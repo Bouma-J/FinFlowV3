@@ -24,12 +24,47 @@ from apps.workflow.services import WorkflowError, user_can_act
 pytestmark = pytest.mark.django_db
 
 
+def test_approval_retains_effective_final_analysis_without_reference_flag(app):
+    from apps.credits.governance import fingerprint, snapshot
+    with tenant_context(app.tenant_id):
+        final = FinancialAnalysis.objects.create(tenant=app.tenant, application=app, salary_income=100000)
+        FinancialAnalysis.objects.filter(pk=final.pk).update(is_reference=False)
+        FinancialAnalysis.objects.create(tenant=app.tenant, application=app, is_draft=True)
+        assert snapshot(app)["analysis"]["id"] == str(final.pk)
+        before = fingerprint(app)
+        FinancialAnalysis.objects.filter(pk=final.pk).update(salary_income=75000)
+        assert fingerprint(app) != before
+
+
 @pytest.fixture
 def app(tenant_a, client_a, product_a):
     with tenant_context(tenant_a.pk):
         return CreditApplication.objects.create(tenant=tenant_a, client=client_a, product=product_a,
             reference="GOV", status="APPROVED", amount_requested=100000, amount_approved=100000,
             duration_months=12, interest_rate=10, decision_date=timezone.now().date())
+
+
+def test_inactive_client_blocks_new_engagement_but_keeps_the_dossier(tenant_a, app):
+    from apps.credits.serializers import CreditApplicationSerializer
+    from apps.credits.services import submit_application
+    from apps.credits.instruction_policy import assert_coverage_for_approval
+    from apps.credits.governance import setup_checks
+    from apps.workflow.services import WorkflowError
+    with tenant_context(tenant_a.pk):
+        app.client.is_active = False
+        app.client.save(update_fields=["is_active"])
+        serializer = CreditApplicationSerializer(data={"client": str(app.client_id), "product": str(app.product_id),
+                                                       "amount_requested": "100000", "duration_months": 12})
+        assert not serializer.is_valid() and "inactif" in str(serializer.errors)
+        assert any("inactif" in failure for failure in setup_checks(app))
+        with pytest.raises(WorkflowError, match="inactif"):
+            assert_coverage_for_approval(app)
+        app.status = "DRAFT"
+        app.save(update_fields=["status"])
+        with pytest.raises(WorkflowError, match="inactif"):
+            submit_application(app, None)
+        app.refresh_from_db()
+        assert app.status == "DRAFT"
 
 
 def test_pending_mortgage_must_remain_attached_after_approval(tenant_a, app):
@@ -65,7 +100,7 @@ def test_contract_requirement_and_signature_switches(tenant_a, app):
 
 def test_setup_request_and_four_eyes_switches(tenant_a, app, monkeypatch):
     from tests.setup_helpers import configure_local_cbs
-    configure_local_cbs(app)
+    selected_connector = configure_local_cbs(app)
     with tenant_context(tenant_a.pk):
         actor = User.objects.create(username="operator", tenant=tenant_a, data_scope="TENANT")
         policy = CreditInstructionPolicy.objects.create(tenant=tenant_a, require_setup_request=True)
@@ -82,7 +117,12 @@ def test_setup_request_and_four_eyes_switches(tenant_a, app, monkeypatch):
         policy.save()
         from tests.setup_helpers import prepare_setup
         prepare_setup(app, executor=actor)
-        monkeypatch.setattr("apps.corebanking.disbursement.submit_credit_to_cbs", lambda application: {"num_contrat": "GOV-TEST"})
+        def submit(application, *, connector):
+            assert application.pk == app.pk
+            assert connector.pk == selected_connector.pk
+            return {"num_contrat": "GOV-TEST"}
+
+        monkeypatch.setattr("apps.corebanking.disbursement.submit_credit_to_cbs", submit)
         assert disburse_application(app, user=actor).application_id == app.pk
 
 

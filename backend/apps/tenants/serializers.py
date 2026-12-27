@@ -1,4 +1,7 @@
 import json
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from django.db import transaction
 
 from rest_framework import serializers
 
@@ -38,7 +41,7 @@ class OfficersField(serializers.Field):
         items = []
         for idx, raw in enumerate(data):
             if not isinstance(raw, dict):
-                continue
+                raise serializers.ValidationError(f"Le responsable de la ligne {idx + 1} doit être un objet.")
             title = str(raw.get("title") or "").strip()
             last_name = str(raw.get("last_name") or "").strip()
             first_name = str(raw.get("first_name") or "").strip()
@@ -53,15 +56,12 @@ class OfficersField(serializers.Field):
                 raise serializers.ValidationError(
                     f"Le nom est obligatoire pour « {title} »."
                 )
-            items.append(
-                {
-                    "title": title,
-                    "last_name": last_name,
-                    "first_name": first_name,
-                    "phone": phone,
-                    "ordering": idx,
-                }
-            )
+            officer = TenantOfficerSerializer(data={
+                "title": title, "last_name": last_name, "first_name": first_name,
+                "phone": phone, "ordering": idx,
+            })
+            officer.is_valid(raise_exception=True)
+            items.append(officer.validated_data)
         return items
 
 
@@ -107,6 +107,18 @@ class TenantSerializer(serializers.ModelSerializer):
             value, tenant=self.instance, check_quota=False
         )
 
+    def validate_timezone(self, value):
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise serializers.ValidationError("Indiquez un fuseau horaire valide, par exemple Africa/Dakar.") from exc
+        return value
+
+    def validate_currency(self, value):
+        if len(value) != 3 or not value.isascii() or not value.isalpha():
+            raise serializers.ValidationError("Le code devise doit contenir trois lettres, par exemple XOF.")
+        return value.upper()
+
     def to_representation(self, instance):
         data = super().to_representation(instance)
         # Évite l'URL MinIO brute (AccessDenied) : même proxy que logo_url.
@@ -126,7 +138,9 @@ class TenantSerializer(serializers.ModelSerializer):
         self._save_officers(tenant, officers)
         return tenant
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        instance = Tenant.objects.select_for_update().get(pk=instance.pk)
         officers = validated_data.pop("officers", None)
         tenant = super().update(instance, validated_data)
         self._save_officers(tenant, officers)

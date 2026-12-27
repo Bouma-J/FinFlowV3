@@ -468,6 +468,8 @@ def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
     dossier de recouvrement (tranches, PAR). L'échéancier FinFlow n'est
     pas utilisé pour les jours / le montant d'impayé.
     """
+    if loan.status == Loan.Status.CBS_REVIEW:
+        return CollectionCase.objects.filter(loan=loan).first()
     as_of = as_of or date.today()
     from apps.corebanking.services import CoreBankingError
     try:
@@ -607,6 +609,8 @@ def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
 @transaction.atomic
 def apply_repayment_to_schedule(repayment: Repayment, *, as_of=None, cbs_status=None):
     """Alloue un encaissement sur les échéances (FIFO) puis relit le retard CBS."""
+    if repayment.loan.status == Loan.Status.CBS_REVIEW:
+        raise ValueError("Le décaissement doit être rapproché avant tout encaissement.")
     as_of = as_of or repayment.payment_date or date.today()
     remaining = Decimal(repayment.amount)
     if remaining <= 0:
@@ -700,6 +704,7 @@ def refresh_broken_promises(as_of=None) -> int:
             status=PaymentPromise.Status.PENDING,
             promised_date__lt=as_of,
         )
+        .exclude(case__loan__status=Loan.Status.CBS_REVIEW)
         .select_related("case")
         .order_by("promised_date")
     )
@@ -787,6 +792,7 @@ def agent_dashboard(*, user, tenant_id=None, scope: str = "mine") -> dict:
     if scope not in {"mine", "team"}:
         scope = "mine"
 
+    qs = qs.exclude(loan__status=Loan.Status.CBS_REVIEW)
     if scope == "team":
         portfolio_qs = qs
     elif user:
@@ -988,6 +994,8 @@ def build_restructure_preview(
 
 
 def _assert_no_pending_financial(loan: Loan) -> None:
+    if loan.status == Loan.Status.CBS_REVIEW:
+        raise ValueError("Le décaissement doit être rapproché avant une opération financière.")
     if LoanRestructure.objects.filter(
         loan=loan, status=LoanRestructure.Status.PENDING
     ).exists():
@@ -1107,6 +1115,8 @@ def approve_restructure(record: LoanRestructure, *, user=None, comment: str = ""
     )
     if record.status != LoanRestructure.Status.PENDING:
         raise ValueError("Cette demande n'est plus en attente.")
+    if record.loan.status == Loan.Status.CBS_REVIEW:
+        raise ValueError("Le prêt est en attente de rapprochement bancaire.")
     _require_other_decider(record, user)
     record.status = LoanRestructure.Status.APPROVED
     record.applied_by = user if user and getattr(user, "is_authenticated", False) else None
@@ -1270,6 +1280,8 @@ def approve_write_off(record: WriteOff, *, user=None, comment: str = "") -> Writ
     )
     if record.status != WriteOff.Status.PENDING:
         raise ValueError("Cette demande n'est plus en attente.")
+    if record.loan.status == Loan.Status.CBS_REVIEW:
+        raise ValueError("Le prêt est en attente de rapprochement bancaire.")
     _require_other_decider(record, user)
     record.status = WriteOff.Status.APPLIED
     record.approved_by = user if user and getattr(user, "is_authenticated", False) else None
@@ -1833,6 +1845,8 @@ def send_collection_reminder(
     from apps.notifications.models import NotificationLog, TenantNotificationSettings
 
     channel = (channel or "EMAIL").upper()
+    if case.loan.status == Loan.Status.CBS_REVIEW:
+        return {"status": "SKIPPED", "reason": "Décaissement en attente de rapprochement"}
     if case.stage == CollectionCase.Stage.CLOSED:
         return {"status": "SKIPPED", "reason": "Dossier clôturé"}
 
@@ -1934,6 +1948,7 @@ def send_due_collection_reminders(*, as_of=None) -> dict:
     # all_tenants : tâche Celery hors ContextVar tenant.
     qs = (
         CollectionCase.all_tenants.exclude(stage=CollectionCase.Stage.CLOSED)
+        .exclude(loan__status=Loan.Status.CBS_REVIEW)
         .filter(
             next_action_date__isnull=False,
             next_action_date__lte=as_of,

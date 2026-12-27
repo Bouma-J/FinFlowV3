@@ -35,10 +35,26 @@ def prepare_setup_schedule(application, start_date):
         mechanism=application.repayment_mechanism or "DEGRESSIVE",
         tenant_id=application.tenant_id, conventions=conventions,
     )
+    if not rows or any(row["due_date"] <= start_date for row in rows):
+        raise ValueError("Les échéances doivent suivre la date de mise à disposition.")
     return {"principal": principal, "rate": Decimal(quote["rates"]["interest_rate"]),
             "savings_rate": Decimal(quote["rates"]["mandatory_savings_rate"]),
-            "first_due": rows[0]["due_date"] if conventions["engine"] == "CONFIGURED" else first,
+            "first_due": rows[0]["due_date"],
             "schedule": rows}
+
+
+def setup_terms(prepared, start_date):
+    """Identifie les dates et les montants effectivement présentés et autorisés."""
+    from hashlib import sha256
+    import json
+    from django.core.serializers.json import DjangoJSONEncoder
+
+    rows = prepared["schedule"]
+    data = {"date": start_date.isoformat(), "rows": rows}
+    encoded = json.dumps(data, cls=DjangoJSONEncoder, sort_keys=True).encode()
+    return {"start": start_date.isoformat(), "first": rows[0]["due_date"].isoformat(),
+            "last": rows[-1]["due_date"].isoformat(), "payments": len(rows),
+            "token": sha256(encoded).hexdigest()}
 
 
 def year_fraction(start, end, convention):
@@ -50,6 +66,37 @@ def year_fraction(start, end, convention):
     if convention not in {"ACT365_FIXED", "ACT360"}:
         raise ValueError("Convention de décompte des jours inconnue.")
     return Decimal((end - start).days) / Decimal(365 if convention == "ACT365_FIXED" else 360)
+
+
+def dossier_schedule(application):
+    """Échéancier consultable du dossier, commun à l'écran et à son édition PDF."""
+    from .models import FinancialAnalysis
+
+    loan = getattr(application, "loan", None)
+    recorded = loan is not None or application.status in {"DISBURSED", "CLOSED"}
+    rows = []
+    if recorded:
+        origin = loan.disbursed_at if loan else None
+        installments = list(loan.installments.filter(tenant_id=application.tenant_id).order_by("number")) if loan else []
+        balance = sum((item.principal_due for item in installments), Decimal("0"))
+        for item in installments:
+            balance -= item.principal_due
+            rows.append({"number": item.number, "due_date": item.due_date, "principal": item.principal_due,
+                         "interest": item.interest_due, "savings": item.savings_due, "total": item.total_due,
+                         "balance": balance, "status": item.get_status_display()})
+        note = "" if rows else "Aucune échéance enregistrée pour ce prêt."
+    else:
+        analysis = FinancialAnalysis.reference_for(application) or FinancialAnalysis(application=application)
+        rows = analysis._compute_loan_schedule() or []
+        origin = getattr(analysis, "_financial_schedule_origin", None)
+        note = "" if rows else "Les conditions du dossier ne permettent pas de calculer l’échéancier prévisionnel."
+    return {
+        "recorded": recorded, "origin": origin, "note": note, "rows": rows,
+        "total_interest": sum((row["interest"] for row in rows), Decimal("0")),
+        "total_savings": sum((row["savings"] for row in rows), Decimal("0")),
+        "total_repayment": sum((row["total"] for row in rows), Decimal("0")),
+        "first_installment": rows[0]["principal"] + rows[0]["interest"] if rows else None,
+    }
 
 
 def adjust_due_date(day, conventions):

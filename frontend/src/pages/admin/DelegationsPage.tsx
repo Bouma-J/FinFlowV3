@@ -150,7 +150,7 @@ export function AdminDelegationsPage() {
         <Card title="Nouvelle délégation">
           <form className="stack" onSubmit={onCreate}>
             <div className="form-grid two-col">
-              <label className="field"><span>Plafond délégué (vide : sans plafond supplémentaire)</span><input type="number" min={0} value={maxAmount} onChange={(event) => setMaxAmount(event.target.value)} /></label>
+              <label className="field"><span>Plafond délégué dans la devise du produit ou, sans produit, de la filiale (facultatif)</span><input type="number" min={0} value={maxAmount} onChange={(event) => setMaxAmount(event.target.value)} /></label>
               <label className="field"><span>Produit</span><select value={product} onChange={(event) => setProduct(event.target.value)}><option value="">Tous</option>{products.data?.results.map((row) => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
               <label className="field"><span>Agence</span><select value={agency} onChange={(event) => setAgency(event.target.value)}><option value="">Toutes les agences autorisées</option>{agencies.data?.results.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
               <label className="field"><span>Nature d'acte</span><select value={stepKind} onChange={(event) => setStepKind(event.target.value)}><option value="">Toutes</option><option value="CONSULTATIVE">Avis consultatif</option><option value="DECISIONAL">Décision</option></select></label>
@@ -268,16 +268,12 @@ export function AdminDelegationsPage() {
                             : "info"
                       }
                       label={
-                        d.approval_required && !d.approved_by ? "Approbation requise" : d.is_currently_valid
-                          ? "En cours"
-                          : d.is_active
-                            ? "Planifiée / expirée"
-                            : "Révoquée"
+                        d.status_display || (d.is_currently_valid ? "En cours" : "Inactive")
                       }
                     />
                   </td>
                   <td>
-                    {canChange && d.approval_required && !d.approved_by && user?.id !== d.delegator && user?.id !== d.delegate && <button className="btn btn-ghost btn-sm" type="button" disabled={approve.isPending} onClick={() => approve.mutate(d.id)}>Approuver</button>}
+                    {canChange && d.status === "PENDING" && user?.id !== d.delegator && user?.id !== d.delegate && <button className="btn btn-ghost btn-sm" type="button" disabled={approve.isPending} onClick={() => approve.mutate(d.id)}>Approuver</button>}
                     {canChange && d.is_active && (
                       <button
                         type="button"

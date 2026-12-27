@@ -157,6 +157,27 @@ def test_select_by_product_and_specificity(tenant_a, product_a, client_a):
         assert chosen is not None
         assert chosen.id == both.id
 
+        both.is_active = False
+        both.save(update_fields=["is_active"])
+        by_amount.version = 9
+        by_amount.save(update_fields=["version"])
+        assert select_definition(tenant_a.pk, "CREDIT", Decimal("500000"), product=product_a) == by_product
+        by_family = WorkflowDefinition.objects.create(tenant=tenant_a, code="CIBLE-FAMILLE", product_category=product_a.category)
+        _decisional_step(tenant_a, by_family, role)
+        by_product.is_active = False
+        by_product.save(update_fields=["is_active"])
+        assert select_definition(tenant_a.pk, "CREDIT", Decimal("500000"), product=product_a) == by_family
+        by_product.is_active = True
+        by_product.save(update_fields=["is_active"])
+        from apps.workflow.services import assert_distinct_routing, WorkflowError
+        competing = WorkflowDefinition.objects.create(tenant=tenant_a, code="CIBLE-BIS", product=product_a)
+        _decisional_step(tenant_a, competing, role)
+        with pytest.raises(WorkflowError, match="même priorité"):
+            assert_distinct_routing(competing)
+        with pytest.raises(WorkflowError, match="même priorité"):
+            select_definition(tenant_a.pk, "CREDIT", Decimal("500000"), product=product_a)
+        assert select_definition(tenant_a.pk, "CREDIT", Decimal("500000"), product=product_a, currency="USD") is None
+
         # Produit hors cible : tombe sur montant ou générique (montant plus spécifique).
         chosen = select_definition(
             tenant_a.id,

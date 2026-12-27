@@ -70,6 +70,9 @@ const STATUS_TONES: Record<string, string> = {
   REJECTED: "danger",
   RETURNED: "warning",
   DISBURSEMENT_PENDING: "warning",
+  CBS_PENDING: "warning",
+  CBS_REVIEW: "warning",
+  CBS_DECLINED: "danger",
   IN_APPROVAL: "info",
   SUBMITTED: "info",
   PENDING: "warning",
@@ -240,6 +243,14 @@ export function formatMoney(value: string | number | null, currency = "XOF") {
   if (value === null || value === undefined) return "—";
   const num = typeof value === "string" ? Number(value) : value;
   return `${num.toLocaleString("fr-FR")} ${currency}`;
+}
+
+export function formatAmountsByCurrency<T extends { currency: string }>(
+  rows: T[] | undefined, amount: (row: T) => string | number | null, fallback: string | number | null,
+) {
+  if (!rows?.length) return formatMoney(fallback);
+  return rows.filter(row => amount(row) != null)
+    .map(row => formatMoney(amount(row), row.currency)).join(" · ") || "—";
 }
 
 export function formatDate(value: string | null) {

@@ -80,6 +80,11 @@ class ClientSerializer(serializers.ModelSerializer):
         reviewer = client.kyc_reviewed_by
         return (reviewer.get_full_name() or reviewer.username) if reviewer else None
 
+    def validate_signing_mandates(self, value):
+        from .mandates import validate_mandates
+
+        return validate_mandates(value, self.instance.signing_mandates if self.instance else [])
+
     def get_fields(self):
         fields = super().get_fields()
         for key in ("civility", "marital_status", "id_document_type", "manager_id_document_type", "legal_form"):
@@ -92,7 +97,7 @@ class ClientSerializer(serializers.ModelSerializer):
             "id", "reference", "client_type", "display_name", "agency",
             # Personne physique
             "civility", "first_name", "last_name", "birth_date",
-            "birth_country", "country", "marital_status", "nationality",
+            "birth_country", "birth_city", "cbs_birth_place", "country", "marital_status", "nationality",
             "profession",
             "id_document_type", "national_id", "id_document_issue_date",
             "id_document_expiry_date", "id_document_scan", "photo",
@@ -103,7 +108,8 @@ class ClientSerializer(serializers.ModelSerializer):
             "father_last_name", "father_first_name",
             "mother_last_name", "mother_first_name",
             # Personne morale
-            "company_name", "sigle", "legal_form", "ifu", "rccm",
+            "company_name", "sigle", "legal_form", "ifu", "ninea", "rccm",
+            "incorporation_date", "signing_mandates",
             "ifu_scan", "rccm_scan",
             "manager_last_name", "manager_first_name", "manager_phone",
             "manager_email", "manager_address", "manager_id_document_type",
@@ -136,7 +142,7 @@ class ClientSerializer(serializers.ModelSerializer):
             "cbs_credit_limit", "cbs_est_valide",
             "cbs_point_of_service_id", "cbs_point_of_service_name",
             "cbs_external_id", "cbs_context", "cbs_message",
-            "cbs_synced_at", "cbs_situation",
+            "cbs_synced_at", "cbs_situation", "cbs_birth_place",
         ]
 
     def to_representation(self, instance):
@@ -160,10 +166,7 @@ class ClientSerializer(serializers.ModelSerializer):
             Client.ClientType.CORPORATE,
             Client.ClientType.PROFESSIONAL,
         ):
-            if not (
-                attrs.get("company_name")
-                or getattr(self.instance, "company_name", "")
-            ):
+            if not attrs.get("company_name", getattr(self.instance, "company_name", "")):
                 raise serializers.ValidationError(
                     {
                         "company_name": (
@@ -172,9 +175,9 @@ class ClientSerializer(serializers.ModelSerializer):
                     }
                 )
         else:
-            has_name = attrs.get("last_name") or getattr(
-                self.instance, "last_name", ""
-            )
+            if attrs.get("signing_mandates") or (self.instance and self.instance.signing_mandates and "signing_mandates" not in attrs):
+                raise serializers.ValidationError({"signing_mandates": "Les mandats d’entreprise ou de groupement doivent être retirés pour une personne physique."})
+            has_name = attrs.get("last_name", getattr(self.instance, "last_name", ""))
             if not has_name:
                 raise serializers.ValidationError(
                     {"last_name": "Obligatoire pour une personne physique."}

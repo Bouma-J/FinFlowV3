@@ -76,6 +76,7 @@ class CreditInstructionPolicySerializer(serializers.ModelSerializer):
             "require_surety_contracts", "require_setup_request", "require_setup_four_eyes",
             "risk_mode", "approval_validity_days", "max_analysis_age_days",
             "require_final_review", "recheck_kyc_on_setup", "require_verified_documents",
+            "require_independent_document_verifier",
             "setup_execution_role", "require_setup_authorizer_separation",
             "created_at",
             "updated_at",
@@ -404,11 +405,22 @@ class FinancialAnalysisSerializer(serializers.ModelSerializer):
         def current(name):
             return attrs.get(name, getattr(self.instance, name, None))
         group_details = current("analysis_details") or {}
+        application = current("application")
+        client_type = getattr(getattr(application, "client", None), "client_type", None) or current("client_type")
+        if not current("is_draft") and client_type == "INDIVIDUAL":
+            from .analysis_details import incomplete_activity
+            issue = incomplete_activity(group_details)
+            if issue:
+                errors["analysis_details"] = issue
+            if (profile in {"INDEPENDANT", "MIXTE"} or side) and (current("activity_turnover") or 0) > 0:
+                if current("activity_expenses") is None and not (
+                    group_details.get("activity_creation") == "yes" or group_details.get("campaign_open") == "yes"
+                ):
+                    errors["activity_expenses"] = "Renseignez les charges de l’activité, y compris zéro."
         largest = group_details.get("largest_contribution")
         if largest not in (None, "") and current("collective_contributions") is not None:
             if Decimal(str(largest)) > current("collective_contributions"):
                 errors["analysis_details"] = "La cotisation du principal membre dépasse le total des cotisations de la période."
-        application = attrs.get("application", getattr(self.instance, "application", None))
         if application and "custom_fields" in attrs:
             from apps.configuration.forms_catalog import validate_custom_values
             from apps.configuration.services import application_configuration
@@ -946,6 +958,7 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
     agency_display = serializers.SerializerMethodField()
     can_add_financial_analysis = serializers.SerializerMethodField()
     can_add_field_visit = serializers.SerializerMethodField()
+    settlement_detail = serializers.CharField(source="cbs_settlement.reason", read_only=True, default="")
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     stock_photos = StockPhotoSerializer(many=True, read_only=True)
     external_accounts = ExternalBankAccountSerializer(many=True, read_only=True)
@@ -962,6 +975,7 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
     collection_stage = serializers.SerializerMethodField()
     collection_stage_display = serializers.SerializerMethodField()
     loan_id = serializers.SerializerMethodField()
+    loan_disbursement_status = serializers.CharField(source="loan.cbs_disbursement_status", read_only=True, default=None)
 
     def get_submitted_by_display(self, obj):
         return str(obj.submitted_by) if obj.submitted_by_id else ""
@@ -1057,8 +1071,14 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
         return str(loan.id) if loan is not None else None
 
     def to_representation(self, instance):
+        from apps.contracts.access import credit_evidence_for_reader
+
+        data = super().to_representation(instance)
+        data["approval_snapshot"], data["setup_review"] = credit_evidence_for_reader(
+            instance, self._request_user()
+        )
         return presign_file_fields(
-            super().to_representation(instance), instance,
+            data, instance,
             "request_letter_scan", "activity_ifu_scan", "activity_rccm_scan", "activity_ninea_scan",
         )
 
@@ -1116,7 +1136,7 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
             # Complétude documentaire
             "document_checklist",
             # Suivi
-            "status", "status_display", "risk_level",
+            "status", "status_display", "risk_level", "settlement_detail",
             "amount_approved", "decision_date", "submitted_at", "disbursed_at",
             "approval_snapshot", "approval_fingerprint", "setup_review", "setup_authorization", "configuration_snapshot",
             "disbursement_requested_at", "disbursement_requested_by",
@@ -1125,7 +1145,7 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
             "submitted_by", "submitted_by_display",
             "created_by", "created_by_display",
             "collection_case_id", "collection_stage", "collection_stage_display",
-            "loan_id",
+            "loan_id", "loan_disbursement_status",
             "created_at", "updated_at",
         ]
         read_only_fields = [
@@ -1163,6 +1183,10 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
             "activity_authorization",
             getattr(instance, "activity_authorization", ""),
         )
+        if "client" in attrs and not attrs["client"].is_active and (
+            instance is None or instance.client_id != attrs["client"].pk
+        ):
+            raise serializers.ValidationError({"client": "Un client inactif ne peut pas recevoir un nouveau crédit."})
         if authorization in ("", "NONE"):
             attrs["activity_authorization_ref"] = ""
         regime = attrs.get("tax_regime", getattr(instance, "tax_regime", ""))
@@ -1578,7 +1602,7 @@ class LoanSerializer(serializers.ModelSerializer):
     def get_outstanding_principal(self, obj):
         from apps.collections.services import outstanding_principal
 
-        return str(outstanding_principal(obj))
+        return None if obj.status == Loan.Status.CBS_REVIEW else str(outstanding_principal(obj))
 
     def get_restructures(self, obj):
         from apps.collections.serializers import LoanRestructureSerializer

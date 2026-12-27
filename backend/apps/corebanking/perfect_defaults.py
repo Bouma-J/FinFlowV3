@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from django.db import transaction
+
 # ---------------------------------------------------------------------------
 # Endpoints Perfect (relatifs à base_url)
 # ---------------------------------------------------------------------------
@@ -125,7 +127,7 @@ def _deep_merge_missing(target: dict, defaults: dict) -> bool:
     """Complète ``target`` avec les clés absentes de ``defaults`` (récursif)."""
     changed = False
     for key, value in defaults.items():
-        if key not in target or target[key] in (None, "", {}, []):
+        if key not in target:
             target[key] = deepcopy(value)
             changed = True
         elif isinstance(value, dict) and isinstance(target.get(key), dict):
@@ -134,24 +136,39 @@ def _deep_merge_missing(target: dict, defaults: dict) -> bool:
     return changed
 
 
-def ensure_perfect_connector(tenant, *, demo: bool = False, name: str | None = None):
+@transaction.atomic
+def ensure_perfect_connector(tenant, *, demo: bool = False, name: str | None = None, base_url: str = ""):
     """
-    Garantit un connecteur REST Perfect pour la filiale (idempotent).
-
-    - Crée ``CBS Perfect`` s'il n'existe aucun connecteur actif REST.
-    - Sinon complète le connecteur actif (endpoints auth, maps, scope).
+    Initialise une filiale vide, ou un connecteur nommé explicitement pour la démo.
+    Seuls les profils Perfect identifiés peuvent recevoir des références manquantes.
     """
     from apps.common.tenancy import tenant_context
+    from apps.tenants.models import Tenant
 
     from .models import CoreBankingConnector
 
     connector_name = name or DEFAULT_CONNECTOR_NAME
-    defaults = perfect_connector_defaults(demo=demo)
-
     with tenant_context(tenant.id):
-        candidates = CoreBankingConnector.objects.filter(protocol=CoreBankingConnector.Protocol.REST)
-        candidates = candidates.filter(name=name) if name else candidates.filter(is_active=True)
-        existing = candidates.order_by("created_at").first()
+        defaults = perfect_connector_defaults(demo=demo, base_url=base_url)
+        Tenant.objects.select_for_update().get(pk=tenant.pk)
+        candidates = CoreBankingConnector.objects.select_for_update().filter(tenant=tenant)
+        existing = candidates.order_by("-is_active", "-updated_at", "-pk").first()
+        if name and existing:
+            named = candidates.filter(name=name).first()
+            if named:
+                existing = named
+            elif demo and existing.name == DEFAULT_CONNECTOR_NAME and candidates.count() == 1 and candidates.filter(
+                pk=existing.pk, client_import_mode=CoreBankingConnector.ClientImportMode.INHERIT,
+                **perfect_connector_defaults(),
+            ).exists():
+                # Seul le provisionnement neuf, encore intact, peut céder la place à la démo.
+                existing.is_active = False
+                existing.save(update_fields=["is_active", "updated_at"])
+                existing = None
+            else:
+                # Le profil demandé peut être préparé sans modifier le routage de la filiale.
+                defaults["is_active"] = False
+                existing = None
         if existing is None:
             return CoreBankingConnector.objects.create(
                 tenant=tenant,
@@ -159,22 +176,34 @@ def ensure_perfect_connector(tenant, *, demo: bool = False, name: str | None = N
                 **defaults,
             ), True
 
-        changed_fields: list[str] = []
+        if not existing.is_active or existing.protocol != CoreBankingConnector.Protocol.REST:
+            return existing, False
         rules = deepcopy(existing.mapping_rules or {})
-        if _deep_merge_missing(rules, perfect_mapping_rules(demo=demo)):
-            # Ne pas forcer force_simulate / mode si déjà définis explicitement.
-            # _deep_merge_missing ne remplace que les absents.
+        if not isinstance(rules, dict):
+            return existing, False
+        provider = str(rules.get("provider") or "").strip().lower()
+        endpoints = rules.get("endpoints") or {}
+        legacy_perfect = isinstance(endpoints, dict) and any(
+            endpoints.get(key) == path for key, path in PERFECT_ENDPOINTS.items()
+        )
+        uses_perfect = provider == "perfect" if provider else legacy_perfect
+        if not uses_perfect:
+            return existing, False
+
+        changed_fields: list[str] = []
+        references = {
+            "provider": "perfect",
+            "endpoints": PERFECT_ENDPOINTS,
+            "disbursement": {"periodicity_map": PERIODICITY_CBS, "purpose_map": PURPOSE_CBS},
+        }
+        if _deep_merge_missing(rules, references):
             existing.mapping_rules = rules
             changed_fields.append("mapping_rules")
 
         auth = deepcopy(existing.auth_config or {})
-        if _deep_merge_missing(auth, perfect_auth_config()):
+        if isinstance(auth, dict) and _deep_merge_missing(auth, perfect_auth_config()):
             existing.auth_config = auth
             changed_fields.append("auth_config")
-
-        if not (existing.base_url or "").strip() and defaults.get("base_url"):
-            existing.base_url = defaults["base_url"]
-            changed_fields.append("base_url")
 
         if changed_fields:
             existing.save(update_fields=[*changed_fields, "updated_at"])

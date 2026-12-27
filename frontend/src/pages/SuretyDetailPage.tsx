@@ -84,7 +84,6 @@ export function SuretyDetailPage({
   const canEdit = manageable && hasPerm(user, "sureties.change_surety");
   const canDelete = manageable && hasPerm(user, "sureties.delete_surety");
   const canManageEng = hasPerm(user, "sureties.change_suretyengagement");
-  const canContracts = hasPerm(user, "contracts.add_generatedcontract");
 
   const { data: s, isLoading, isError, refetch } = useQuery({
     queryKey: ["surety", id],
@@ -170,9 +169,9 @@ export function SuretyDetailPage({
                   {s.is_active ? "Active" : "Inactive"}
                 </span>
                 <span className="muted">
-                  Plafond {formatMoney(s.commitment_ceiling)} · Engagé{" "}
+                  Plafond {Number(s.commitment_ceiling) === 0 ? "Non fixé" : formatMoney(s.commitment_ceiling)} · Engagé{" "}
                   {formatMoney(s.total_committed)} · Dispo{" "}
-                  {formatMoney(s.available_ceiling)}
+                  {s.available_ceiling == null ? "Sans plafond" : formatMoney(s.available_ceiling)}
                 </span>
               </div>
             </div>
@@ -234,7 +233,7 @@ export function SuretyDetailPage({
             <dl className="def-list two">
               <div>
                 <dt>Plafond</dt>
-                <dd>{formatMoney(s.commitment_ceiling)}</dd>
+                <dd>{Number(s.commitment_ceiling) === 0 ? "Non fixé" : formatMoney(s.commitment_ceiling)}</dd>
               </div>
               <div>
                 <dt>Engagé (actif + appelé)</dt>
@@ -242,7 +241,7 @@ export function SuretyDetailPage({
               </div>
               <div>
                 <dt>Disponible</dt>
-                <dd>{formatMoney(s.available_ceiling)}</dd>
+                <dd>{s.available_ceiling == null ? "Sans plafond" : formatMoney(s.available_ceiling)}</dd>
               </div>
               <div>
                 <dt>Engagements</dt>
@@ -289,9 +288,9 @@ export function SuretyDetailPage({
                     </div>
                     <div onClick={(ev) => ev.stopPropagation()}>
                       <SuretyEngagementActions
+                        key={e.contract_id || e.id}
                         engagement={e}
                         canManage={canManageEng}
-                        canContracts={canContracts}
                         invalidateKeys={[["surety", id]]}
                       />
                     </div>
@@ -335,6 +334,11 @@ export function SuretyDetailPage({
                 )}
               </SubSection>
 
+              {!!s.signing_mandates?.length && <SubSection icon={Contact} title="Mandats de signature de la caution">
+                <ul>{s.signing_mandates.map((row) => <li key={row.id}>
+                  {row.name} — {row.position} · {row.reference} · Signature {row.mode === "JOINT" ? "conjointe" : "individuelle"} · Depuis le {formatDate(row.valid_from)}{row.valid_until && ` jusqu’au ${formatDate(row.valid_until)}`}
+                </li>)}</ul>
+              </SubSection>}
               <SubSection icon={Contact} title="Gérant">
                 <dl className="def-list two">
                   <Row term="Nom" value={s.manager_last_name} />
@@ -390,6 +394,7 @@ export function SuretyDetailPage({
                   <Row term="Prénom" value={s.first_name} />
                   <Row term="Date de naissance" value={formatDate(s.birth_date)} />
                   <Row term="Pays de naissance" value={s.birth_country} />
+                  <Row term="Ville ou commune de naissance" value={s.birth_city} />
                   <Row term="Activité" value={s.activity} />
                   <Row
                     term="Situation matrimoniale"

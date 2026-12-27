@@ -8,6 +8,7 @@ import { WORKFLOW_LABELS } from "@/api/types";
 import { Badge } from "@/components/ui";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
+import { apiErrorMessage } from "@/utils/apiError";
 
 export function ApprovalConditionsCard({
   conditions,
@@ -24,11 +25,11 @@ export function ApprovalConditionsCard({
     queryKey: ["condition-evidence", appId],
     enabled: canViewDocuments && conditions.some((condition) => condition.can_lift),
     queryFn: async () => {
-      type Evidence = { id: string; name: string; version: number; verification_status: string; file: string };
+      type Evidence = { id: string; name: string; version: number; verification_status: string; file: string; expiry_date: string | null };
       const found: Evidence[] = [];
       for (let page = 1; ; page++) {
         const { data } = await api.get<Paginated<Evidence>>("/documents/", { params: { object_id: appId, page, page_size: 100 } });
-        found.push(...data.results.filter((doc) => doc.file && doc.verification_status !== "REJECTED"));
+        found.push(...data.results.filter((doc) => doc.file && doc.verification_status !== "REJECTED" && (!doc.expiry_date || doc.expiry_date >= new Date().toISOString().slice(0, 10))));
         if (!data.next) return found;
       }
     },
@@ -46,7 +47,7 @@ export function ApprovalConditionsCard({
       qc.invalidateQueries({ queryKey: ["workflow-instances"] });
       setError(null);
     },
-    onError: () => setError("Impossible de marquer la réserve comme levée."),
+    onError: (error) => setError(apiErrorMessage(error, "Impossible de marquer la réserve comme levée.")),
   });
 
   const validate = useMutation({
@@ -58,7 +59,7 @@ export function ApprovalConditionsCard({
       qc.invalidateQueries({ queryKey: ["workflow-instances"] });
       setError(null);
     },
-    onError: () => setError("Impossible de valider la levée de la réserve."),
+    onError: (error) => setError(apiErrorMessage(error, "Impossible de valider la levée de la réserve.")),
   });
 
   const returnLift = useMutation({
@@ -110,8 +111,8 @@ export function ApprovalConditionsCard({
               {c.responsible_display && ` · Responsable : ${c.responsible_display}`}
               {c.due_date && ` · Date limite : ${c.due_date.split("-").reverse().join("/")}`}
             </p>
-            {c.expected_evidence && <p>Justificatif attendu · {c.expected_evidence}</p>}
-            {c.evidence_document_display && <p>Pièce présentée · {c.evidence_document_display}</p>}
+            {(c.evidence_required || c.expected_evidence) && <p>{c.evidence_required ? "Pièce obligatoire" : "Justificatif indicatif"}{c.expected_evidence && ` · ${c.expected_evidence}`}</p>}
+            {c.evidence_document_display && <p>Pièce présentée · {c.evidence_document_display}{c.evidence_version && ` · v${c.evidence_version}`}</p>}
             {c.lifted_by_display && (
               <p className="muted small">
                 Levée par {c.lifted_by_display}
@@ -134,8 +135,8 @@ export function ApprovalConditionsCard({
               <div className="condition-action">
                 {canViewDocuments && <label className="field"><span>Pièce du dossier présentée à la levée</span>
                   <select value={evidence[c.id] || ""} onChange={(event) => setEvidence({ ...evidence, [c.id]: event.target.value })}>
-                    <option value="">Choisir une pièce (facultatif)</option>
-                    {documents.data?.map((doc) => <option key={doc.id} value={doc.id}>{doc.name} · v{doc.version}</option>)}
+                    <option value="">{c.evidence_required ? "Choisir une pièce obligatoire" : "Choisir une pièce (facultatif)"}</option>
+                    {documents.data?.map((doc) => <option key={doc.id} value={doc.id}>{doc.name} · v{doc.version} · {doc.verification_status === "VERIFIED" ? "Vérifiée" : "À vérifier"}</option>)}
                   </select>
                 </label>}
                 {documents.isError && <button className="btn btn-ghost btn-sm" type="button" onClick={() => documents.refetch()}>Recharger les pièces</button>}
@@ -148,7 +149,7 @@ export function ApprovalConditionsCard({
                 />
                 <button
                   className="btn btn-primary btn-sm"
-                  disabled={lift.isPending}
+                  disabled={lift.isPending || (c.evidence_required && !evidence[c.id])}
                   onClick={() =>
                     lift.mutate({ id: c.id, comment: liftComment[c.id] ?? "" })
                   }

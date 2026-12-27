@@ -228,7 +228,7 @@ def initiate_formalization_request(
     return start_formalization_progress(req, user=user)
 
 
-def formalization_compose_context(*, client=None, application=None) -> dict:
+def formalization_compose_context(*, client=None, application=None, user=None) -> dict:
     """
     Contexte pour composer une formalisation :
     recherche par client ou par dossier de crédit → garanties attachées.
@@ -252,6 +252,11 @@ def formalization_compose_context(*, client=None, application=None) -> dict:
             application_id__isnull=False,
         ).filter(_awaiting_formalization())
 
+    if user is not None:
+        from apps.common.access import apply_data_scope
+        apps_qs = apply_data_scope(apps_qs, user)
+        guarantees_qs = apply_data_scope(guarantees_qs, user).filter(application__in=apps_qs)
+
     from .busy import busy_map
 
     guarantees_qs = guarantees_qs.select_related(
@@ -261,15 +266,7 @@ def formalization_compose_context(*, client=None, application=None) -> dict:
 
     # Dossiers ayant au moins une garantie attachée (ou le dossier ciblé).
     if application is None:
-        app_ids_with_gar = set(
-            Guarantee.objects.filter(
-                client_id=client.pk,
-                application_id__isnull=False,
-            )
-            .filter(_awaiting_formalization())
-            .values_list("application_id", flat=True)
-        )
-        apps_qs = apps_qs.filter(pk__in=app_ids_with_gar)
+        apps_qs = apps_qs.filter(pk__in=guarantees_qs.order_by().values("application_id"))
 
     apps = apps_qs.select_related("product").order_by("-created_at")
     gar_count_by_app: dict = {}

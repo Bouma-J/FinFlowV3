@@ -284,13 +284,7 @@ export function ProfilePage() {
                 </span>
                 <Badge
                   value={d.is_currently_valid ? "success" : "info"}
-                  label={
-                    d.is_currently_valid
-                      ? "En cours"
-                      : d.is_active
-                        ? "Inactive"
-                        : "Révoquée"
-                  }
+                  label={d.status_display || (d.is_currently_valid ? "En cours" : "Inactive")}
                 />
                 {d.is_active && (
                   <button
@@ -319,7 +313,7 @@ export function ProfilePage() {
                 </span>
                 <Badge
                   value={d.is_currently_valid ? "success" : "info"}
-                  label={d.is_currently_valid ? "En cours" : "Inactive"}
+                  label={d.status_display || (d.is_currently_valid ? "En cours" : "Inactive")}
                 />
               </li>
             ))}

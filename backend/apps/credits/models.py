@@ -21,6 +21,17 @@ def credit_file_path(instance, filename):
     return f"credits/{instance.tenant_id}/{app_id}/{safe_filename(filename)}"
 
 
+class CreditWriteReceipt(models.Model):
+    tenant = models.ForeignKey("tenants.Tenant", on_delete=models.CASCADE)
+    actor = models.ForeignKey("accounts.User", on_delete=models.CASCADE)
+    key = models.UUIDField()
+    digest = models.CharField(max_length=64)
+    object_id = models.UUIDField(null=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["tenant", "actor", "key"], name="unique_credit_write_receipt")]
+
+
 class Periodicity(models.TextChoices):
     DAILY = "DAILY", "Journalier"
     WEEKLY = "WEEKLY", "Hebdomadaire"
@@ -194,6 +205,11 @@ _PERIODS_PER_YEAR = {
 }
 
 
+def period_count_for_frequency(duration_months, periods_per_year):
+    """Arrondit une seule fois, après multiplication, même pour deux mois bimensuels."""
+    return max(1, math.ceil(Decimal(duration_months) * Decimal(periods_per_year) / 12))
+
+
 def compute_last_due_date(first_due_date, periodicity, duration_months, tenant_id=None):
     """Calcule la date de dernière échéance selon la périodicité et la durée."""
     if not (first_due_date and periodicity and duration_months):
@@ -207,7 +223,7 @@ def compute_last_due_date(first_due_date, periodicity, duration_months, tenant_i
         )
     if not per_year:
         return None
-    count = max(1, math.ceil(duration_months / 12 * per_year))
+    count = period_count_for_frequency(duration_months, per_year)
     steps = count - 1
     if periodicity == Periodicity.DAILY:
         return first_due_date + timedelta(days=steps)
@@ -241,8 +257,11 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
         CONTRACT_GENERATED = "CONTRACT_GENERATED", "Contrat généré"
         DISBURSEMENT_PENDING = (
             "DISBURSEMENT_PENDING",
-            "Transmission au CBS en attente",
+            "Mise en place en attente",
         )
+        CBS_PENDING = "CBS_PENDING", "En attente de confirmation CBS"
+        CBS_REVIEW = "CBS_REVIEW", "Décaissement CBS à rapprocher"
+        CBS_DECLINED = "CBS_DECLINED", "Décaissement refusé par le CBS"
         DISBURSED = "DISBURSED", "Mis en place"
         CLOSED = "CLOSED", "Clôturé"
         CANCELLED = "CANCELLED", "Annulé"
@@ -569,6 +588,7 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
     approval_fingerprint = models.CharField(max_length=64, blank=True)
     setup_review = models.JSONField(default=dict, blank=True)
     setup_authorization = models.JSONField(default=dict, blank=True)
+    cbs_settlement = models.JSONField(default=dict, blank=True, editable=False)
     configuration_snapshot = models.JSONField("configuration métier à la soumission", default=dict, blank=True)
     # Références CBS après mise en place réussi (crd/simple)
     cbs_demande_number = models.CharField(
@@ -643,13 +663,18 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
                 self.tenant_id = current
         if not self.reference:
             self.reference = self._generate_reference()
-        # La dernière échéance est toujours dérivée des conditions.
+        # La fréquence d'un échéancier configuré est conservée à la soumission.
+        conventions = (self.configuration_snapshot or {}).get("simulation", {}).get("conventions", {})
+        configured = conventions.get("engine") == "CONFIGURED"
         self.last_due_date = compute_last_due_date(
             self.first_due_date,
             self.periodicity,
             self.duration_months,
-            tenant_id=self.tenant_id,
+            tenant_id=None if configured else self.tenant_id,
         )
+        if self.last_due_date and configured and conventions.get("due_adjustment", "NONE") != "NONE":
+            from .simulation import adjust_due_date
+            self.last_due_date = adjust_due_date(self.last_due_date, conventions)
         # Quotité financée = montant de référence / coût total du projet.
         from .amounts import reference_amount
 
@@ -663,7 +688,7 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
             updates = set(kwargs["update_fields"])
             if updates.intersection({"amount_requested", "amount_proposed", "amount_approved", "status", "project_total_cost"}):
                 updates.add("financed_quota")
-            if updates.intersection({"first_due_date", "periodicity", "duration_months"}):
+            if updates.intersection({"first_due_date", "periodicity", "duration_months", "configuration_snapshot"}):
                 updates.add("last_due_date")
             kwargs["update_fields"] = updates
         if self.tax_regime == "INFORMAL":
@@ -963,6 +988,10 @@ class CreditInstructionPolicy(TenantScopedModel):
     require_setup_authorizer_separation = models.BooleanField(default=False)
     recheck_kyc_on_setup = models.BooleanField(default=True)
     require_verified_documents = models.BooleanField(default=False)
+    require_independent_document_verifier = models.BooleanField(
+        "visa des pièces du dossier par une personne distincte du déposant et du dernier remplaçant",
+        default=False,
+    )
 
     class AmountApprovedMode(models.TextChoices):
         ALLOW = "ALLOW", "Saisissable dès l'instruction"
@@ -1671,7 +1700,7 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
         default=0,
     )
     activity_expenses = models.DecimalField(
-        "charges activité", max_digits=18, decimal_places=2, default=0,
+        "charges activité", max_digits=18, decimal_places=2, null=True, blank=True,
     )
     activity_comment = models.TextField("commentaire activité", blank=True)
     activity_name = models.CharField(
@@ -1799,7 +1828,7 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
         base += extra_line_total(self.analysis_details, "extra_income")
         base += extra_activity_net(self.analysis_details)
         if self.has_side_activity:
-            base += _dec(self.activity_turnover) - _dec(self.activity_expenses)
+            base += self.activity_net
         return base
 
     @property
@@ -1824,6 +1853,8 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
 
     @property
     def activity_net(self):
+        if self.activity_expenses is None:
+            return Decimal("0")
         return _dec(self.activity_turnover) - _dec(self.activity_expenses)
 
     @property
@@ -2456,6 +2487,7 @@ class Loan(TenantScopedModel):
 
     class Status(models.TextChoices):
         ACTIVE = "ACTIVE", "En cours"
+        CBS_REVIEW = "CBS_REVIEW", "Décaissement à rapprocher"
         CLOSED = "CLOSED", "Soldé"
         DEFAULTED = "DEFAULTED", "Passé en perte / défaut"
 

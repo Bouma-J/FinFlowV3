@@ -2,6 +2,7 @@ from django.contrib.auth.models import Permission
 from django.core.exceptions import ValidationError as ModelValidationError
 from django.db import transaction
 from django.db.models import Count
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -398,9 +399,10 @@ class GroupViewSet(TenantContextMixin, viewsets.ModelViewSet):
         serializer.save()
 
     def perform_destroy(self, instance):
-        group = instance.group
-        instance.delete()
-        group.delete()
+        try:
+            instance.group.delete()
+        except ProtectedError as exc:
+            raise ValidationError("Ce rôle est utilisé par un circuit ou une tâche. Il doit être conservé.") from exc
 
 
 class PermissionViewSet(viewsets.ReadOnlyModelViewSet):
@@ -445,16 +447,23 @@ class DelegationViewSet(TenantContextMixin, viewsets.ModelViewSet):
         serializer.save(approval_required=True, approved_by=None, approved_at=None)
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def approve(self, request, pk=None):
         grant = self.get_object()
         if request.user.pk in (grant.delegator_id, grant.delegate_id):
             raise PermissionDenied("L'approbateur doit être distinct des deux acteurs de la délégation.")
         if not request.user.has_perm("accounts.change_delegation") and not request.user.is_superuser:
             raise PermissionDenied("Le droit de gestion des délégations est requis.")
+        if grant.status in {Delegation.Status.REVOKED, Delegation.Status.EXPIRED}:
+            raise ValidationError("Une délégation révoquée ou expirée ne peut plus être approuvée.")
+        if grant.status == Delegation.Status.INACTIVE_ACCOUNT:
+            raise ValidationError("Les deux acteurs de la délégation doivent être actifs.")
+        if grant.approved_by_id:
+            return Response(self.get_serializer(grant).data)
         grant.approved_by = request.user
         grant.approved_at = timezone.now()
         grant.approval_required = True
-        grant.save()
+        grant.save(update_fields=["approved_by", "approved_at", "approval_required"])
         return Response(self.get_serializer(grant).data)
     # Self-service : tout utilisateur authentifié peut gérer SES délégations.
     action_perms = {
@@ -467,6 +476,8 @@ class DelegationViewSet(TenantContextMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = Delegation.objects.select_related("delegator", "delegate")
+        if self.action in {"approve", "update", "partial_update", "revoke"}:
+            qs = qs.select_for_update(of=("self",))
         tenant_id = get_current_tenant_id()
         if tenant_id:
             return qs.filter(delegator__tenant_id=tenant_id)
@@ -475,6 +486,10 @@ class DelegationViewSet(TenantContextMixin, viewsets.ModelViewSet):
                 return qs.filter(delegator__is_group_level=True, delegate__is_group_level=True,
                                  delegator__tenant__isnull=True, delegate__tenant__isnull=True)
         return qs.none()
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
 
     @action(detail=False, methods=["get"])
     def colleagues(self, request):
@@ -544,6 +559,7 @@ class DelegationViewSet(TenantContextMixin, viewsets.ModelViewSet):
         )
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def revoke(self, request, pk=None):
         """Désactive une délégation (délégant ou admin)."""
         # get_object() respecte get_queryset() (filtre tenant) — anti-IDOR.

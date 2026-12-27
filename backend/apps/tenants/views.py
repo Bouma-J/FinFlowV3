@@ -1,4 +1,6 @@
 from django.http import FileResponse, Http404
+from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -64,10 +66,12 @@ class TenantViewSet(TenantContextMixin, viewsets.ModelViewSet):
             )
         serializer.save()
 
+    @transaction.atomic
     def perform_create(self, serializer):
         tenant = serializer.save()
         bootstrap_tenant(tenant)
 
+    @transaction.atomic
     def perform_destroy(self, instance):
         """Supprime une filiale, sauf si elle porte déjà des données métier.
 
@@ -77,6 +81,9 @@ class TenantViewSet(TenantContextMixin, viewsets.ModelViewSet):
         en préservant l'historique. Une filiale créée par erreur (vide) reste
         supprimable.
         """
+        from django.contrib.auth.models import Group
+
+        instance = Tenant.objects.select_for_update().get(pk=instance.pk)
         existing = tenant_business_data(instance)
         if existing:
             detail = ", ".join(f"{wording} : {count}" for wording, count in existing)
@@ -86,7 +93,12 @@ class TenantViewSet(TenantContextMixin, viewsets.ModelViewSet):
                 "en couper l'accès tout en conservant l'historique et la piste "
                 "d'audit."
             )
-        instance.delete()
+        group_ids = list(instance.roles.values_list("group_id", flat=True))
+        try:
+            instance.delete()
+            Group.objects.filter(pk__in=group_ids).delete()
+        except ProtectedError as exc:
+            raise ValidationError("Des éléments liés à cette filiale doivent être conservés. Vous pouvez la désactiver.") from exc
 
     def get_queryset(self):
         user = self.request.user
@@ -149,7 +161,7 @@ class TenantViewSet(TenantContextMixin, viewsets.ModelViewSet):
     def bootstrap_defaults(self, request, pk=None):
         """Crée les rôles par défaut pour une filiale existante."""
         tenant = self.get_object()
-        bootstrap_tenant(tenant)
+        bootstrap_tenant(tenant, provision_connector=False)
         return Response({
             "detail": "Rôles par défaut créés pour la filiale.",
         })

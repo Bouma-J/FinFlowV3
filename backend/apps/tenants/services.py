@@ -12,8 +12,8 @@ DEFAULT_TENANT_ROLES = (
 )
 
 
-def bootstrap_tenant(tenant):
-    """Crée les rôles métier, référentiels catalogue, packs RBAC et connecteur Perfect."""
+def bootstrap_tenant(tenant, *, provision_connector=True):
+    """Initialise les référentiels, et le connecteur CBS lors du provisionnement."""
     from apps.catalog.defaults import ensure_catalog_defaults
     from apps.corebanking.perfect_defaults import ensure_perfect_connector
     from apps.documents.category_seed import ensure_all_process_document_categories
@@ -21,7 +21,8 @@ def bootstrap_tenant(tenant):
 
     ensure_default_role_packs(tenant)
     ensure_catalog_defaults(tenant)
-    ensure_perfect_connector(tenant, demo=False)
+    if provision_connector:
+        ensure_perfect_connector(tenant)
     ensure_process_workflows(tenant)
     ensure_all_process_document_categories(tenant)
 

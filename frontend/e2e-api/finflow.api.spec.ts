@@ -1,4 +1,5 @@
 import { expect, test, type Browser, type Page, type Response } from "@playwright/test";
+import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
@@ -225,7 +226,170 @@ test("l’inactivité verrouille un dossier en saisie puis rend les champs et la
   })).status()).toBe(200);
 });
 
+test("création client avec recherche CBS ou saisie manuelle selon le paramétrage", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Ce test configure un connecteur dans la filiale de recette temporaire.");
+  const code = "E2E-ADH-17";
+  let connectorId = "";
+  let previousConnectorId = "";
+  const calls: string[] = [];
+  const cbs = createServer(async (req, res) => {
+    const body: Buffer[] = [];
+    for await (const chunk of req) body.push(Buffer.from(chunk));
+    const input = Buffer.concat(body).toString("utf8");
+    calls.push(req.url ?? "");
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/auth-test" && req.method === "POST" && new URLSearchParams(input).get("username") === "agent-recette") {
+      res.end(JSON.stringify({ accessToken: "jeton-recette" }));
+    } else if (req.url === "/adherent-test" && req.method === "POST"
+        && req.headers.authorization === "Bearer jeton-recette" && JSON.parse(input).codeAdherent === code) {
+      res.end(JSON.stringify({
+        responseCode: 200, codeAdherent: code, nomAdherent: "Diop Astou", nom: "Diop", prenoms: "Astou",
+        dateNaissance: "1990-08-10", numPieceIdentite: "TEST-PIECE-17", dateEtablissementPiece: "2022-05-01",
+        dateExpirationPiece: "2099-05-01", telephone: "770000017", ville: "Dakar", adresse: "Adresse CBS", estValide: false,
+      }));
+    } else {
+      res.writeHead(404);
+      res.end(JSON.stringify({ responseCode: 404, message: "Adhérent ou opération inconnus" }));
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    cbs.once("error", reject);
+    cbs.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = cbs.address();
+    if (!address || typeof address === "string") throw new Error("Port du CBS de recette introuvable.");
+    await loginDemoAdmin(page);
+    const active = await browserApiGet<{ results: Array<{ id: string; name: string }> }>(page, "/cbs-connectors/?is_active=true");
+    expect(active.results, "la filiale de recette dispose d’un seul connecteur actif").toHaveLength(1);
+    const previous = active.results[0];
+    await openPage(page, "/admin/connecteurs");
+    await page.getByRole("button", { name: "Nouveau connecteur Perfect" }).click();
+    await page.getByLabel(/^Nom \*/).fill("Connecteur création clients");
+    await page.getByLabel("URL de base Perfect").fill(`http://127.0.0.1:${address.port}`);
+    await page.getByLabel("Création des clients").selectOption("CBS");
+    await page.getByLabel("Mode de décaissement", { exact: true }).selectOption("LOCAL");
+    await page.getByLabel("Utilisateur API").fill("agent-recette");
+    await page.getByLabel("Mot de passe API").fill("mot-de-passe-de-recette");
+    await page.getByLabel("Authentification", { exact: true }).fill("auth-test");
+    await page.getByLabel("Situation adhérent", { exact: true }).fill("adherent-test");
+    const saved = page.waitForResponse(r => isApiResponse(r, "/cbs-connectors/", "POST"));
+    await page.getByRole("button", { name: "Créer le connecteur Perfect" }).click();
+    const connectorResponse = await saved;
+    expect(connectorResponse.status()).toBe(201);
+    const connector = await connectorResponse.json();
+    connectorId = connector.id;
+    expect(connector.mapping_rules.disbursement.mode).toBe("LOCAL");
+    expect(connector.mapping_rules.disbursement.execution_mode).toBe("LOCAL");
+    expect(connector.client_import_mode).toBe("CBS");
+    expect(connector.is_active).toBe(false);
+    const activate = page.getByRole("row").filter({ hasText: connector.name }).getByRole("button", { name: "Activer", exact: true });
+    await expect(activate).toBeDisabled();
+    previousConnectorId = previous.id;
+    const disabled = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${previous.id}/`, "PATCH"));
+    await page.getByRole("row").filter({ hasText: previous.name }).getByRole("button", { name: "Désactiver", exact: true }).click();
+    expect((await disabled).status()).toBe(200);
+    const enabled = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${connector.id}/`, "PATCH"));
+    await activate.click();
+    const activated = await enabled;
+    expect(activated.status()).toBe(200);
+    expect(await activated.json()).toMatchObject({ id: connector.id, is_active: true });
+
+    async function newClient(expectedMode: "CBS" | null) {
+      await openPage(page, "/clients");
+      const options = page.waitForResponse(r => isApiResponse(r, "/clients/creation-options/"));
+      await page.getByRole("button", { name: "Nouveau client" }).click();
+      const response = await options;
+      expect(response.status()).toBe(200);
+      expect(await response.json()).toMatchObject({ cbs_import_enabled: expectedMode !== null, cbs_mode: expectedMode });
+    }
+    async function saveClient(path: string) {
+      const response = page.waitForResponse(r => isApiResponse(r, path, "POST"));
+      await page.getByRole("button", { name: "Enregistrer le client", exact: true }).click();
+      const result = await response;
+      expect(result.status()).toBe(201);
+      return result.json();
+    }
+
+    await newClient("CBS");
+    await page.getByRole("button", { name: "Saisir manuellement" }).click();
+    await page.getByLabel(/^Nom \*/).fill("Manuel connecté");
+    const first = await saveClient("/clients/");
+    expect(first.last_name).toBe("Manuel connecté");
+    expect(first.cbs_client_id).toBe("");
+    expect(calls).toEqual([]);
+
+    await newClient("CBS");
+    await page.getByRole("button", { name: "Rechercher dans le CBS" }).click();
+    await page.getByPlaceholder("A0012345").fill(code);
+    await page.getByRole("button", { name: "Rechercher", exact: true }).click();
+    await page.getByRole("button", { name: "Compléter la fiche KYC" }).click();
+    await expect(page.getByLabel(/^Nom \*/)).toHaveValue("Diop");
+    await expect(page.getByLabel("Adresse", { exact: true })).toHaveValue("Adresse CBS");
+    await page.getByLabel("Adresse", { exact: true }).fill("Adresse vérifiée");
+    const imported = await saveClient("/clients/cbs-import/");
+    expect(imported.cbs_client_id).toBe(code);
+    expect(imported.address).toBe("Adresse vérifiée");
+    expect(imported.kyc_status).toBe("PENDING");
+    expect(calls).toContain("/auth-test");
+    expect(calls).toContain("/adherent-test");
+    const afterImport = calls.length;
+
+    await openPage(page, "/admin/connecteurs");
+    await page.getByRole("row").filter({ hasText: "Connecteur création clients" }).getByRole("button", { name: "Modifier", exact: true }).click();
+    await page.getByLabel("Création des clients").selectOption("DISABLED");
+    const changed = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${connector.id}/`, "PATCH"));
+    await page.getByRole("button", { name: "Enregistrer", exact: true }).click();
+    const update = await changed;
+    expect(update.status()).toBe(200);
+    expect(update.request().postDataJSON()).toEqual({ client_import_mode: "DISABLED" });
+    await newClient(null);
+    await page.getByRole("button", { name: "Personne morale", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Rechercher dans le CBS" })).toHaveCount(0);
+    await page.getByLabel(/^Raison sociale/).fill("Société manuelle");
+    const company = await saveClient("/clients/");
+    expect(company.company_name).toBe("Société manuelle");
+    expect(company.cbs_client_id).toBe("");
+    expect(calls).toHaveLength(afterImport);
+
+    await openPage(page, "/admin/connecteurs");
+    await page.getByRole("row").filter({ hasText: "Connecteur création clients" }).getByRole("button", { name: "Modifier", exact: true }).click();
+    const disbursementMode = page.getByLabel("Mode de décaissement", { exact: true });
+    await expect(disbursementMode).toHaveValue("LOCAL");
+    await disbursementMode.selectOption("CBS");
+    const savedMode = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${connector.id}/`, "PATCH"));
+    await page.getByRole("button", { name: "Enregistrer", exact: true }).click();
+    const modeResponse = await savedMode;
+    expect(modeResponse.status()).toBe(200);
+    expect(modeResponse.request().postDataJSON()).toEqual({ mapping_rules: { disbursement: { execution_mode: "CBS" } } });
+    const persisted = await browserApiGet(page, `/cbs-connectors/${connector.id}/`);
+    expect(persisted).toMatchObject({
+      client_import_mode: "DISABLED", mapping_rules: { disbursement: { mode: "LOCAL", execution_mode: "CBS" } },
+    });
+    expect(calls).toHaveLength(afterImport);
+  } finally {
+    try {
+      for (const [id, isActive] of [[connectorId, false], [previousConnectorId, true]] as const) {
+        if (!id) continue;
+        const restored = await page.evaluate(async ({ id, isActive }) => {
+          const response = await fetch(`/api/v1/cbs-connectors/${id}/`, {
+            method: "PATCH",
+            headers: { Authorization: `Bearer ${localStorage.getItem("finflow_access")}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ is_active: isActive }),
+          });
+          return response.status;
+        }, { id, isActive });
+        expect(restored).toBe(200);
+      }
+    } finally {
+      await new Promise<void>(resolve => cbs.close(() => resolve()));
+    }
+  }
+});
+
 test("parcours métier sur l'API de recette isolée", async ({ page }) => {
+  // Ce parcours enchaîne le KYC, l'analyse, les décisions de plusieurs agents puis la formalisation.
+  test.setTimeout(300_000);
   const password = process.env.FINFLOW_SMOKE_PASSWORD;
   test.skip(!password, "Définir FINFLOW_SMOKE_PASSWORD pour lancer le smoke test API.");
 
@@ -1000,6 +1164,7 @@ test("GED : filtrer les pièces et enregistrer leur vérification documentaire",
   const loginResponse = page.waitForResponse((response) => isApiResponse(response, "/auth/token/", "POST"));
   await page.getByRole("button", { name: "Se connecter" }).click();
   expect((await loginResponse).status()).toBe(200);
+  await expect(page).not.toHaveURL(/\/login/);
 
   const documentsResponse = page.waitForResponse((response) => isApiResponse(response, "/documents/"));
   await openPage(page, "/documents");
@@ -1061,6 +1226,7 @@ test("RBAC : un profil lecteur consulte la GED sans pouvoir vérifier une pièce
   const authenticated = await loginResponse;
   expect(authenticated.status(), "le profil lecteur doit pouvoir se connecter").toBe(200);
   const authBody = await authenticated.json() as { access: string };
+  await expect(page).not.toHaveURL(/\/login/);
 
   const documentsResponse = page.waitForResponse((response) => isApiResponse(response, "/documents/"));
   await openPage(page, "/documents");

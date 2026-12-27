@@ -3,14 +3,17 @@ from __future__ import annotations
 
 from django.db import transaction
 from django.db.models import F, Sum
+from django.db.models.functions import Greatest
 
 
+@transaction.atomic
 def recalculate_tenant_ged_usage(tenant_id) -> int:
     from apps.documents.models import Document
     from apps.tenants.models import Tenant
 
+    Tenant.objects.select_for_update().get(pk=tenant_id)
     total = (
-        Document.all_tenants.filter(tenant_id=tenant_id).aggregate(
+        Document.including_deleted.filter(tenant_id=tenant_id).aggregate(
             total=Sum("size_bytes")
         )["total"]
         or 0
@@ -34,12 +37,12 @@ def assert_ged_quota(tenant, additional_bytes: int) -> None:
         return
     used = int(locked.ged_used_bytes or 0)
     quota = int(locked.ged_quota_bytes or 0)
-    if quota <= 0:
+    if quota <= 0 or additional_bytes <= 0:
         return
     if used + int(additional_bytes) > quota:
         raise serializers.ValidationError(
             f"Quota GED dépassé pour la filiale ({used} / {quota} octets). "
-            "Augmentez le quota ou archivez des documents."
+            "Augmentez le quota ou attendez la purge des pièces arrivées en fin de rétention."
         )
 
 
@@ -50,7 +53,33 @@ def bump_ged_usage(tenant_id, delta: int) -> None:
     from apps.tenants.models import Tenant
 
     Tenant.objects.filter(pk=tenant_id).update(
-        ged_used_bytes=F("ged_used_bytes") + int(delta)
+        ged_used_bytes=Greatest(F("ged_used_bytes") + int(delta), 0)
     )
-    # Évite les valeurs négatives en cas de course.
-    Tenant.objects.filter(pk=tenant_id, ged_used_bytes__lt=0).update(ged_used_bytes=0)
+
+
+@transaction.atomic
+def save_document_file(document, *, previous_size=0):
+    """Indexe les octets reçus et comptabilise leur variation sous le même verrou."""
+    document.compute_hash()
+    delta = document.size_bytes - previous_size
+    assert_ged_quota(document.tenant, delta)
+    document.file.seek(0)
+    document.save()
+    bump_ged_usage(document.tenant_id, delta)
+    return document
+
+
+def delete_unused_file_after_commit(file):
+    """Libère un fichier GED uniquement après la dernière désindexation validée."""
+    from apps.documents.models import Document
+
+    if not file:
+        return
+    storage, name = file.storage, file.name
+
+    def remove_unused_file():
+        from apps.credits.models import CreditDocument
+        if not Document.including_deleted.filter(file=name).exists() and not CreditDocument.all_tenants.filter(file=name).exists():
+            storage.delete(name)
+
+    transaction.on_commit(remove_unused_file, robust=True)

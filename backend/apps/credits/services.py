@@ -1,5 +1,4 @@
 """Services métier des dossiers de crédit (simulation, soumission, mise en place)."""
-import math
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -12,7 +11,7 @@ from django.contrib.contenttypes.models import ContentType
 from apps.workflow.models import ApprovalTask, WorkflowInstance
 from apps.workflow.services import WorkflowError, start_workflow
 
-from .models import CreditApplication, Installment, Loan, _PERIODS_PER_YEAR
+from .models import CreditApplication, Installment, Loan, _PERIODS_PER_YEAR, period_count_for_frequency
 
 CENTS = Decimal("0.01")
 
@@ -119,8 +118,7 @@ def period_count(duration_months, periodicity, tenant_id=None):
         )
     elif per_year is None:
         per_year = 12
-    raw = Decimal(duration_months) / Decimal(12) * Decimal(per_year)
-    return max(1, math.ceil(raw))
+    return period_count_for_frequency(duration_months, per_year)
 
 
 def compute_amortization_schedule(
@@ -188,6 +186,8 @@ def compute_amortization_schedule(
 
     if first_due_date:
         first = first_due_date
+        if first <= origin:
+            raise ValueError("La première échéance doit suivre la date de mise à disposition.")
     else:
         first = _add_periods(origin, periodicity, 1)
 
@@ -299,9 +299,12 @@ def submit_application(application, user):
     from .models import FinancialAnalysis
     from .risk import risk_level_from_analysis
 
-    client = application.client
-    if client is None:
+    if application.client_id is None:
         raise WorkflowError("Un client est obligatoire avant soumission.")
+    client = Client.all_tenants.select_for_update().get(pk=application.client_id, tenant_id=application.tenant_id)
+    application.client = client
+    if not client.is_active:
+        raise WorkflowError("Le client est inactif. La soumission d’un nouveau crédit est suspendue.")
 
     # KYC : toujours exigé à la soumission (même si aussi contrôlé à la création).
     if client.kyc_status != Client.KycStatus.VALIDATED:
@@ -477,6 +480,9 @@ def cancel_application(application, user=None):
         )
 
     if application.status in (
+        CreditApplication.Status.CBS_PENDING,
+        CreditApplication.Status.CBS_REVIEW,
+        CreditApplication.Status.CBS_DECLINED,
         CreditApplication.Status.DISBURSED,
         CreditApplication.Status.CLOSED,
         CreditApplication.Status.CANCELLED,
@@ -642,14 +648,17 @@ def cancel_disbursement_request(application, user=None):
     return application
 
 
-def disburse_application(application, disburse_date=None, *, skip_cbs=False, user=None):
-    """Crée le prêt et l'échéancier après approbation, avec push CBS Perfect.
+def disburse_application(application, disburse_date=None, *, skip_cbs=False, user=None, expected_mode=None, reference_override=""):
+    """Crée le prêt et l'échéancier selon le canal de décaissement de la filiale.
 
     Saga courte :
     1. Verrou + prérequis (transaction courte)
     2. Soumission CBS hors transaction (HTTP)
     3. Création Loan + échéancier sous verrou (idempotent si déjà mis en place)
     """
+    from apps.corebanking.disbursement import execution_mode, submission_attempts, submit_credit_to_cbs
+    from apps.corebanking.services import CoreBankingError, resolve_active_connector
+
     app_id = application.pk
 
     with transaction.atomic():
@@ -658,9 +667,17 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
             .select_related("client", "product")
             .get(pk=app_id)
         )
+        if application.status in {"CBS_PENDING", "CBS_REVIEW", "CBS_DECLINED"}:
+            return application
         if application.status == CreditApplication.Status.DISBURSED:
             existing = Loan.objects.filter(application_id=app_id).first()
             if existing:
+                authorized_mapping = (application.setup_authorization or {}).get("cbs_mapping") or {}
+                if reference_override and (existing.cbs_disbursement_status == "LOCAL"
+                                           or application.cbs_settlement
+                                           or authorized_mapping.get("target_fingerprint")
+                                           or existing.core_banking_reference != reference_override):
+                    raise WorkflowError("Le canal de ce prêt ne permet pas de saisir une référence CBS.")
                 return existing
         from .instruction_policy import get_instruction_policy
 
@@ -686,30 +703,44 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
 
         assert_setup_authorization(application, user=user)
         authorization_at = application.setup_authorization.get("authorized_at")
+        try:
+            connector = resolve_active_connector(application.tenant_id)
+        except CoreBankingError as exc:
+            raise WorkflowError(str(exc)) from exc
+        mode = execution_mode(connector)
+        if expected_mode is not None and expected_mode != mode:
+            raise WorkflowError("Le canal de décaissement a changé. Actualisez le dossier avant de confirmer.")
+        if reference_override and mode != "SIMULATED":
+            raise WorkflowError("Le canal de ce prêt ne permet pas de saisir une référence CBS.")
+        if skip_cbs:
+            raise WorkflowError("Le canal est fixé par la filiale ; le contournement est interdit.")
 
     # Éliminer les erreurs de conventions ou de dates avant tout effet dans
     # le CBS. Le même résultat est réutilisé après confirmation de celui-ci.
-    disburse_date = disburse_date or date.today()
-    from .simulation import prepare_setup_schedule
+    disburse_date = disburse_date or timezone.localdate()
+    from .simulation import prepare_setup_schedule, setup_terms
     from django.core.exceptions import ValidationError as DjangoValidationError
     try:
         prepared_schedule = prepare_setup_schedule(application, disburse_date)
     except (ValueError, ArithmeticError, DjangoValidationError) as exc:
-        raise WorkflowError(f"L'échéancier doit être corrigé avant transmission au CBS : {exc}") from exc
+        raise WorkflowError(f"L'échéancier doit être corrigé avant le décaissement : {exc}") from exc
+
+    authorized_schedule = application.setup_authorization.get("schedule")
+    if authorized_schedule and setup_terms(prepared_schedule, disburse_date) != authorized_schedule:
+        raise WorkflowError("La date de mise à disposition ou l'échéancier a changé. Une nouvelle autorisation est nécessaire.")
+
+    if mode == "CBS":
+        from apps.corebanking.settlement import execute_real
+        return execute_real(application, connector, prepared_schedule, disburse_date, user)
 
     cbs_result = None
-    if skip_cbs:
-        raise WorkflowError("La mise en place exige un retour positif du CBS ; le contournement est interdit.")
-    if not skip_cbs:
+    if mode != "LOCAL":
         try:
-            from apps.corebanking.disbursement import submit_credit_to_cbs
-            from apps.corebanking.services import CoreBankingError
-
-            cbs_result = submit_credit_to_cbs(application)
+            cbs_result = submit_credit_to_cbs(application, connector=connector)
         except CoreBankingError as exc:
             raise WorkflowError(str(exc)) from exc
-    if not isinstance(cbs_result, dict) or not cbs_result:
-        raise WorkflowError("Le CBS n'a pas confirmé la mise en place du dossier.")
+        if not isinstance(cbs_result, dict) or not cbs_result:
+            raise WorkflowError("Le CBS n'a pas confirmé la mise en place du dossier.")
 
     with transaction.atomic():
         application = (
@@ -717,6 +748,8 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
             .select_related("client", "product")
             .get(pk=app_id)
         )
+        if application.status in {"CBS_PENDING", "CBS_REVIEW", "CBS_DECLINED"}:
+            return application
         existing = Loan.objects.filter(application_id=app_id).first()
         if existing is not None:
             return existing
@@ -733,7 +766,7 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
             CreditApplication.Status.DISBURSEMENT_PENDING,
         ):
             raise WorkflowError(
-                "Le statut du dossier a changé pendant l'appel CBS. "
+                "Le statut du dossier a changé pendant le décaissement. "
                 "Réessayez la mise en place."
             )
 
@@ -741,84 +774,109 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
         # confirmation locale avec une autorisation devenue obsolète.
         _assert_disbursement_prerequisites(application)
         assert_setup_authorization(application, user=user)
-        if application.setup_authorization.get("authorized_at") != authorization_at:
-            raise WorkflowError("L'autorisation a changé pendant l'échange CBS. Le retour est conservé dans le journal d'intégration ; réexaminez la mise en place.")
-        principal = prepared_schedule["principal"]
-        rate = prepared_schedule["rate"]
-        savings_rate = prepared_schedule["savings_rate"]
-        first_due = prepared_schedule["first_due"]
-
-        loan_kwargs = {
-            "tenant_id": application.tenant_id,
-            "application": application,
-            "principal": principal,
-            "interest_rate": rate,
-            "mandatory_savings_rate": savings_rate,
-            "duration_months": application.duration_months,
-            "disbursed_at": disburse_date,
-            "first_due_date": first_due,
-        }
-        if cbs_result:
-            loan_kwargs.update(
-                {
-                    "core_banking_reference": (
-                        cbs_result.get("num_contrat")
-                        or cbs_result.get("ref_demande")
-                        or ""
-                    )[:100],
-                    "cbs_external_id": str(cbs_result.get("external_id") or "")[:100],
-                    "cbs_demande_number": str(
-                        cbs_result.get("num_demande") or ""
-                    )[:100],
-                    "cbs_demande_ref": str(cbs_result.get("ref_demande") or "")[:100],
-                    "cbs_contract_number": str(
-                        cbs_result.get("num_contrat") or ""
-                    )[:100],
-                    "cbs_disbursement_status": "SUBMITTED",
-                    "cbs_disbursement_payload": cbs_result.get("raw") or {},
-                }
-            )
-
-        loan = Loan.objects.create(**loan_kwargs)
-
-        schedule = prepared_schedule["schedule"]
-        Installment.objects.bulk_create([
-            Installment(
-                loan=loan,
-                tenant_id=loan.tenant_id,
-                number=row["number"],
-                due_date=row["due_date"],
-                principal_due=row["principal"],
-                interest_due=row["interest"],
-                savings_due=row["savings"],
-                total_due=row["total"],
-            )
-            for row in schedule
-        ])
-
-        application.status = CreditApplication.Status.DISBURSED
-        application.disbursed_at = timezone.now()
-        application.disbursement_previous_status = ""
-        application.setup_authorization = {
-            **application.setup_authorization,
-            "executed_by": str(user.pk),
-            "executed_by_display": str(user),
-            "executed_at": timezone.now().isoformat(),
-            "local_override": skip_cbs,
-        }
-        app_update_fields = [
-            "status",
-            "disbursed_at",
-            "disbursement_previous_status",
-            "setup_authorization",
-            "updated_at",
-        ]
-        app_update_fields.extend(
-            apply_cbs_disbursement_refs_to_application(application, cbs_result)
-        )
-        application.save(update_fields=list(dict.fromkeys(app_update_fields)))
-        from apps.audit.events import log_workflow_event
-
-        log_workflow_event(application, "SETUP_TRANSMITTED", user=user,
-            detail="Mise en place locale sans appel CBS." if skip_cbs else "Mise en place confirmée ; retour disponible dans le journal d'intégration CBS.")
+        try:
+            current_connector = resolve_active_connector(application.tenant_id, expected=connector)
+        except CoreBankingError as exc:
+            raise WorkflowError(str(exc)) from exc
+        if (application.setup_authorization.get("authorized_at") != authorization_at
+                or connector.pk != current_connector.pk or mode != execution_mode(current_connector)):
+            raise WorkflowError("L'autorisation ou le canal de décaissement a changé. Réexaminez la mise en place et le journal d'intégration.")
+        if mode == "LOCAL" and submission_attempts(application).exists():
+            raise WorkflowError("Une transmission CBS existe déjà pour ce dossier. Rapprochez cette opération avant tout décaissement local.")
+        loan = book_confirmed_loan(application, prepared_schedule, disburse_date, cbs_result, mode, user)
+        if reference_override:
+            loan.core_banking_reference = reference_override
+            loan.save(update_fields=["core_banking_reference", "updated_at"])
         return loan
+
+
+def book_confirmed_loan(application, prepared_schedule, disburse_date, cbs_result, mode, user):
+    """Le dossier est verrouillé et la confirmation contrôlée par l'appelant."""
+    principal = prepared_schedule["principal"]
+    rate = prepared_schedule["rate"]
+    savings_rate = prepared_schedule["savings_rate"]
+    first_due = prepared_schedule["first_due"]
+
+    loan_kwargs = {
+        "tenant_id": application.tenant_id,
+        "application": application,
+        "principal": principal,
+        "interest_rate": rate,
+        "mandatory_savings_rate": savings_rate,
+        "duration_months": application.duration_months,
+        "disbursed_at": disburse_date,
+        "first_due_date": first_due,
+    }
+    if mode == "LOCAL":
+        loan_kwargs["cbs_disbursement_status"] = "LOCAL"
+    if cbs_result:
+        loan_kwargs.update(
+            {
+                "core_banking_reference": (
+                    cbs_result.get("num_contrat")
+                    or cbs_result.get("ref_demande")
+                    or cbs_result.get("num_demande")
+                    or ""
+                )[:100],
+                "cbs_external_id": str(cbs_result.get("external_id") or "")[:100],
+                "cbs_demande_number": str(
+                    cbs_result.get("num_demande") or ""
+                )[:100],
+                "cbs_demande_ref": str(cbs_result.get("ref_demande") or "")[:100],
+                "cbs_contract_number": str(
+                    cbs_result.get("num_contrat") or ""
+                )[:100],
+                "cbs_disbursement_status": "CONFIRMED" if mode == "CBS" else "SUBMITTED",
+                "cbs_disbursement_payload": cbs_result.get("raw") or {},
+            }
+        )
+
+    loan = Loan.objects.create(**loan_kwargs)
+
+    schedule = prepared_schedule["schedule"]
+    Installment.objects.bulk_create([
+        Installment(
+            loan=loan,
+            tenant_id=loan.tenant_id,
+            number=row["number"],
+            due_date=row["due_date"],
+            principal_due=row["principal"],
+            interest_due=row["interest"],
+            savings_due=row["savings"],
+            total_due=row["total"],
+        )
+        for row in schedule
+    ])
+
+    application.status = CreditApplication.Status.DISBURSED
+    application.disbursed_at = timezone.now()
+    if disburse_date != timezone.localdate(application.disbursed_at):
+        application.disbursed_at = timezone.make_aware(datetime.combine(disburse_date, datetime.min.time()))
+    application.disbursement_previous_status = ""
+    application.setup_authorization = {
+        **application.setup_authorization,
+        "executed_by": str(user.pk),
+        "executed_by_display": str(user),
+        "executed_at": timezone.now().isoformat(),
+        "executed_mode": mode,
+        "local_override": False,
+    }
+    app_update_fields = [
+        "status",
+        "disbursed_at",
+        "disbursement_previous_status",
+        "setup_authorization",
+        "updated_at",
+    ]
+    app_update_fields.extend(
+        apply_cbs_disbursement_refs_to_application(application, cbs_result)
+    )
+    application.save(update_fields=list(dict.fromkeys(app_update_fields)))
+    from apps.audit.events import log_workflow_event
+
+    if mode == "LOCAL":
+        log_workflow_event(application, "SETUP_LOCAL", user=user, detail="Décaissement enregistré dans FinFlow sans transmission au CBS.")
+    else:
+        log_workflow_event(application, "SETUP_TRANSMITTED", user=user,
+            detail="Simulation de mise en place." if mode == "SIMULATED" else "Mise en place confirmée par le CBS.")
+    return loan

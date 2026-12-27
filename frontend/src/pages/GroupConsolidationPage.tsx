@@ -16,6 +16,7 @@ import {
   Spinner,
   StatCard,
   formatMoney,
+  formatAmountsByCurrency,
 } from "@/components/ui";
 
 type BreakdownRow = Record<string, string | number | null>;
@@ -96,15 +97,15 @@ export function GroupConsolidationPage() {
         <StatCard label="Dossiers" value={String(s.total)} />
         <StatCard
           label="Montant demandé"
-          value={formatMoney(s.amount_requested)}
+          value={formatAmountsByCurrency(dash.data.credits.amounts_by_currency, row => row.requested, s.amount_requested)}
         />
         <StatCard
           label="Approuvé"
-          value={formatMoney(s.amount_approved)}
+          value={formatAmountsByCurrency(dash.data.credits.amounts_by_currency, row => row.approved, s.amount_approved)}
         />
         <StatCard
           label="Mis en place"
-          value={formatMoney(s.disbursed_amount)}
+          value={formatAmountsByCurrency(dash.data.credits.amounts_by_currency, row => row.disbursed, s.disbursed_amount)}
         />
         <StatCard
           label="Prêts actifs"
@@ -149,7 +150,7 @@ export function GroupConsolidationPage() {
             {(breakdown.data?.rows ?? []).map((row, idx) => {
               const keyVal = row[dimMeta.field] ?? row.tenant_id ?? idx;
               return (
-                <tr key={String(keyVal)}>
+                <tr key={JSON.stringify([keyVal, row.currency])}>
                   <td>
                     <strong>{String(keyVal ?? "—")}</strong>
                   </td>
@@ -159,6 +160,7 @@ export function GroupConsolidationPage() {
                       row.amount_requested != null
                         ? String(row.amount_requested)
                         : null,
+                      String(row.currency ?? "XOF"),
                     )}
                   </td>
                   <td className="num">
@@ -166,6 +168,7 @@ export function GroupConsolidationPage() {
                       row.amount_approved != null
                         ? String(row.amount_approved)
                         : null,
+                      String(row.currency ?? "XOF"),
                     )}
                   </td>
                 </tr>

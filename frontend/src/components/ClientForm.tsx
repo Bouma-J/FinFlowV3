@@ -5,7 +5,6 @@ import {
   ExternalLink,
   FileText,
   Heart,
-  Landmark,
   Phone,
   Plus,
   Trash2,
@@ -17,8 +16,9 @@ import {
 import { createContext, useContext, useState, type FormEvent } from "react";
 
 import { api } from "@/api/client";
-import type { Client, CreditApplication, Paginated } from "@/api/types";
+import type { Client, CreditApplication, Paginated, SigningMandate } from "@/api/types";
 import { Card } from "@/components/ui";
+import { MandatesEditor } from "@/components/MandatesEditor";
 import { CustomFields } from "@/components/CustomFields";
 import { useAuth } from "@/auth/AuthContext";
 import type { ClientReferences, EffectiveConfiguration } from "@/api/configuration";
@@ -57,14 +57,15 @@ const LEGAL_FORMS = [
 ];
 
 const TEXT_KEYS = [
-  "civility", "first_name", "last_name", "birth_date", "birth_country",
+  "civility", "first_name", "last_name", "birth_date", "birth_country", "birth_city",
   "country", "city", "address", "email", "phone", "marital_status",
   "nationality", "profession", "id_document_type", "national_id",
   "id_document_issue_date", "id_document_expiry_date",
   "spouse_last_name", "spouse_first_name", "spouse_phone", "spouse_profession",
   "father_last_name", "father_first_name", "mother_last_name",
   "mother_first_name",
-  "company_name", "legal_form", "ifu", "rccm",
+  "company_name", "sigle", "legal_form", "ifu", "ninea", "rccm",
+  "incorporation_date", "head_office", "postal_box",
   "manager_last_name", "manager_first_name", "manager_phone",
   "manager_email", "manager_address", "manager_id_document_type",
   "manager_id_document_number", "manager_id_document_issue_date",
@@ -83,6 +84,7 @@ const DATE_KEYS = new Set<TextKey>([
   "manager_id_document_issue_date",
   "manager_id_document_expiry_date",
   "manager_birth_date",
+  "incorporation_date",
 ]);
 
 const FILE_KEYS = [
@@ -93,48 +95,51 @@ const FILE_KEYS = [
 type FileKey = (typeof FILE_KEYS)[number];
 type FileState = Record<FileKey, File | null>;
 
-const emptyText = () =>
-  Object.fromEntries(TEXT_KEYS.map((k) => [k, ""])) as TextState;
 const emptyFiles = () =>
   Object.fromEntries(FILE_KEYS.map((k) => [k, null])) as FileState;
 
-const fromClient = (c: Client): TextState => {
-  const rec = c as unknown as Record<string, unknown>;
-  return Object.fromEntries(
-    TEXT_KEYS.map((k) => [k, rec[k] == null ? "" : String(rec[k])]),
-  ) as TextState;
+const fromClient = (client?: Partial<Client>): TextState =>
+  Object.fromEntries(TEXT_KEYS.map((key) => [key, String(client?.[key] ?? "")])) as TextState;
+
+export type CbsClientDraft = {
+  initial: Partial<Client> & { client_type: ClientType };
+  identifiers: Record<string, string>;
 };
 
 export function ClientForm({
   initial,
+  imported,
   onSuccess,
   onCancel,
 }: {
   initial?: Client;
-  onSuccess: () => void;
+  imported?: CbsClientDraft;
+  onSuccess: (client: Client) => void;
   onCancel: () => void;
 }) {
   const qc = useQueryClient();
   const { user, activeTenant } = useAuth();
   const isEdit = Boolean(initial);
+  const source = initial ?? imported?.initial;
   const [type, setType] = useState<ClientType>(
-    initial?.client_type ?? "INDIVIDUAL",
+    source?.client_type ?? "INDIVIDUAL",
   );
   const [text, setText] = useState<TextState>(
-    initial ? fromClient(initial) : emptyText(),
+    () => fromClient(source),
   );
   const [files, setFiles] = useState<FileState>(emptyFiles());
+  const [mandates, setMandates] = useState<SigningMandate[]>(initial?.signing_mandates ?? []);
   const [extraPhones, setExtraPhones] = useState<string[]>(
     initial?.phones?.map((p) => p.number) ?? [],
   );
   const [error, setError] = useState<string | null>(null);
-  const [customFields, setCustomFields] = useState<Record<string, unknown>>((initial as Client & { custom_fields?: Record<string, unknown> })?.custom_fields || {});
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>(initial?.custom_fields ?? {});
   const [configurationApplication, setConfigurationApplication] = useState("");
   const [validateKyc, setValidateKyc] = useState(false);
   const dossiers = useQuery({ queryKey: ["client-form-dossiers", activeTenant || user?.tenant, initial?.id], enabled: !!initial && hasPerm(user, "credits.view_creditapplication"),
     queryFn: async () => { const result: CreditApplication[] = []; let page = 1; while (true) { const response = await api.get<Paginated<CreditApplication>>("/credit-applications/", { params: { client: initial?.id, page, page_size: 200 } }); result.push(...response.data.results.filter((item) => item.client === initial?.id)); if (!response.data.next) return result; page++; } } });
-  const configuration = useQuery({ queryKey: ["client-form-configuration", activeTenant || user?.tenant, type, initial?.agency, configurationApplication],
-    queryFn: async () => (await api.get<EffectiveConfiguration>("/clients/form-configuration/", { params: { client_type: type, agency: initial?.agency || undefined, application: configurationApplication || undefined, client: initial?.id } })).data });
+  const configuration = useQuery({ queryKey: ["client-form-configuration", activeTenant || user?.tenant, type, source?.agency, configurationApplication, initial?.id],
+    queryFn: async () => (await api.get<EffectiveConfiguration>("/clients/form-configuration/", { params: { client_type: type, agency: source?.agency || undefined, application: configurationApplication || undefined, client: initial?.id } })).data });
 
   const isCorporate = type === "CORPORATE" || type === "PROFESSIONAL";
   const isMarried = text.marital_status === "MARRIED";
@@ -143,19 +148,24 @@ export function ClientForm({
   const mutation = useMutation({
     mutationFn: async () => {
       const fd = new FormData();
-      fd.append("client_type", type);
+      const fields: Record<string, unknown> = {};
+      const originalText = fromClient(source);
       for (const key of TEXT_KEYS) {
         const value = text[key].trim();
-        if (isEdit) {
+        if (imported) {
+          if (!key.startsWith("cbs_") && value !== originalText[key].trim()) {
+            fields[key] = !value && DATE_KEYS.has(key) ? null : value;
+          }
+        } else if (isEdit) {
           // En modification, on envoie les champs vides pour permettre de les
           // effacer — sauf les dates (une chaîne vide casserait la validation).
           if (DATE_KEYS.has(key)) {
-            if (value) fd.append(key, value);
+            if (value || key === "incorporation_date") fields[key] = value;
           } else {
-            fd.append(key, value);
+            fields[key] = value;
           }
         } else if (value) {
-          fd.append(key, value);
+          fields[key] = value;
         }
       }
       for (const key of FILE_KEYS) {
@@ -163,25 +173,38 @@ export function ClientForm({
         if (file) fd.append(key, file);
       }
       const phones = extraPhones.map((p) => p.trim()).filter(Boolean);
-      fd.append("additional_phones", JSON.stringify(phones));
-      fd.append("custom_fields", JSON.stringify(customFields));
+      if (!imported || phones.length) fields.additional_phones = phones;
+      if (!imported || Object.keys(customFields).length) fields.custom_fields = customFields;
+      const signingMandates = isCorporate ? mandates : [];
+      if (JSON.stringify(signingMandates) !== JSON.stringify(initial?.signing_mandates ?? [])) {
+        fields.signing_mandates = signingMandates;
+      }
+      if (imported) {
+        for (const [key, value] of Object.entries(imported.identifiers)) fd.append(key, value);
+        fd.append("kyc_fields", JSON.stringify(fields));
+        return (await api.post<Client>("/clients/cbs-import/", fd)).data;
+      }
+      fd.append("client_type", type);
+      for (const [key, value] of Object.entries(fields)) {
+        fd.append(key, typeof value === "string" ? value : JSON.stringify(value));
+      }
       if (validateKyc && configuration.data?.kyc && !configuration.data.kyc.independent_review) {
         fd.append("kyc_status", "VALIDATED");
       }
       if (configurationApplication) fd.append("configuration_application", configurationApplication);
 
       if (isEdit && initial) {
-        return (await api.patch(`/clients/${initial.id}/`, fd)).data;
+        return (await api.patch<Client>(`/clients/${initial.id}/`, fd)).data;
       }
-      return (await api.post("/clients/", fd)).data;
+      return (await api.post<Client>("/clients/", fd)).data;
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["clients"] });
       if (initial) {
+        qc.invalidateQueries({ queryKey: ["contract-signatories"] });
         qc.invalidateQueries({ queryKey: ["client", initial.id] });
         qc.invalidateQueries({ queryKey: ["client-audit", initial.id] });
       }
-      onSuccess();
     },
     onError: (e: unknown) => {
       const data = (
@@ -193,7 +216,12 @@ export function ClientForm({
       setError(
         errors && typeof errors === "object"
           ? Object.entries(errors)
-              .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+              .map(([key, value]) => {
+                if (value && typeof value === "object" && !Array.isArray(value)) {
+                  return Object.entries(value).map(([field, message]) => field + " : " + String(message)).join(" · ");
+                }
+                return key === "detail" ? String(value) : key + " : " + String(value);
+              })
               .join(" · ")
           : "Enregistrement impossible. Vérifiez les champs requis.",
       );
@@ -205,9 +233,27 @@ export function ClientForm({
   const setFile = (key: FileKey) => (file: File | null) =>
     setFiles((prev) => ({ ...prev, [key]: file }));
 
+  function chooseType(next: ClientType) {
+    if (next === type) return;
+    if (!isEdit) {
+      setCustomFields({});
+      setValidateKyc(false);
+      if ((next === "INDIVIDUAL") !== (type === "INDIVIDUAL")) {
+        setText(({ phone, email, address, city, country }) => ({
+          ...fromClient(), phone, email, address, city, country,
+        }));
+        setFiles(emptyFiles());
+        setMandates([]);
+      }
+    }
+    setError(null);
+    setType(next);
+  }
+
   function submit(e: FormEvent) {
     e.preventDefault();
-    mutation.mutate();
+    setError(null);
+    if (!mutation.isPending) mutation.mutate(undefined, { onSuccess });
   }
 
   const fieldProps = {
@@ -224,7 +270,11 @@ export function ClientForm({
     <ClientReferencesContext.Provider value={configuration.data?.references}>
     <form className="stack" onSubmit={submit}>
       {!!dossiers.data?.length && <Card title="Contexte des exigences"><label className="field"><span>Règles de la fiche client ou d'un dossier accessible</span><select value={configurationApplication} onChange={(event) => setConfigurationApplication(event.target.value)}><option value="">Fiche client — sans produit</option>{dossiers.data.map((item) => <option key={item.id} value={item.id}>{item.reference}</option>)}</select></label><p className="muted">Un dossier soumis utilise ses règles conservées. Les données client restent communes à ses dossiers.</p></Card>}
-      <Card
+      {imported ? <Card title="Identité récupérée du CBS">
+        <p>{type === "CORPORATE" ? "Personne morale" : "Personne physique"} · Code adhérent {source?.cbs_client_id}
+          {source?.cbs_account_number && <> · Compte {source.cbs_account_number}</>}</p>
+        <p className="muted small">Toute modification des données récupérées ou ajout de pièce soumet la fiche à une vérification KYC.</p>
+      </Card> : <Card
         title={
           <>
             <User size={17} /> Type de client
@@ -243,7 +293,7 @@ export function ClientForm({
               type="button"
               key={value}
               className={`type-choice${type === value ? " active" : ""}`}
-              onClick={() => setType(value)}
+              onClick={() => chooseType(value)}
             >
               <Icon size={20} />
               {lbl}
@@ -255,29 +305,36 @@ export function ClientForm({
             ? `Matricule : ${initial?.reference || "—"} (non modifiable).`
             : "Le matricule est généré automatiquement à l'enregistrement."}
         </p>
-      </Card>
+      </Card>}
 
       {isCorporate ? (
-        <CorporateFields {...fieldProps} />
+        <>
+          <CorporateFields {...fieldProps} />
+          <MandatesEditor title="Mandats de signature de l’emprunteur" mandates={mandates} onChange={setMandates} />
+        </>
       ) : (
-        <IndividualFields {...fieldProps} isMarried={isMarried} />
+        <IndividualFields {...fieldProps} isMarried={isMarried} cbsBirthPlace={source?.cbs_birth_place} />
       )}
+      {isEdit && <Card title="Core Banking"><div className="form-grid two-col">
+        <Text label="Matricule du client (Core Banking)" value={text.cbs_client_id} onChange={set("cbs_client_id")} />
+        <Text label="N° de compte Core Banking" value={text.cbs_account_number} onChange={set("cbs_account_number")} />
+      </div></Card>}
       {configuration.data?.kyc && <Card title="Exigences KYC applicables"><p className="muted">{configurationApplication ? "Exigences du dossier sélectionné." : "Exigences de la fiche client sans produit."}</p>
         {configuration.data.kyc.independent_review
           ? <p>Après enregistrement, un second utilisateur habilité doit viser le KYC depuis la fiche client.</p>
-          : <label className="checkbox-line"><input type="checkbox" checked={validateKyc} onChange={(event) => setValidateKyc(event.target.checked)} />Valider le KYC à l’enregistrement</label>}
+          : !imported && <label className="checkbox-line"><input type="checkbox" checked={validateKyc} onChange={(event) => setValidateKyc(event.target.checked)} />Valider le KYC à l’enregistrement</label>}
         <p>Informations requises : {configuration.data.kyc.required_fields.join(", ") || "Aucune exigence additionnelle"}.</p>
         <p>Pièces requises : {configuration.data.kyc.required_documents.join(", ") || "Aucune exigence additionnelle"}.</p>
         {configuration.data.kyc.check_expiry && <p>La pièce d'identité doit avoir une date d'expiration renseignée et non échue.</p>}
         {!!configuration.data.kyc.validity_days && <p>Validité de la revue : {configuration.data.kyc.validity_days} jours.</p>}
       </Card>}
       {!!configuration.data?.forms?.client_fields.length && <Card title="Informations complémentaires"><CustomFields definitions={configuration.data.forms.client_fields} value={customFields} onChange={setCustomFields} /></Card>}
-      {configuration.isError && <p className="form-error">Impossible de charger la configuration de la fiche client. Rechargez le formulaire.</p>}
+      {configuration.isError && <div className="form-error">Impossible de charger la configuration de la fiche client. <button type="button" className="btn btn-ghost btn-sm" onClick={() => configuration.refetch()}>Réessayer</button></div>}
 
       {error && <div className="form-error">{error}</div>}
       <div className="page-actions">
         <button type="button" className="btn btn-ghost" onClick={onCancel}>
-          Annuler
+          {imported ? "Nouvelle recherche CBS" : "Annuler"}
         </button>
         <button className="btn btn-primary" disabled={mutation.isPending || configuration.isLoading || configuration.isError}>
           {mutation.isPending
@@ -472,10 +529,11 @@ function IndividualFields({
   set,
   setFile,
   isMarried,
+  cbsBirthPlace,
   extraPhones,
   setExtraPhones,
   fileUrls,
-}: FieldProps & { isMarried: boolean }) {
+}: FieldProps & { isMarried: boolean; cbsBirthPlace?: string }) {
   return (
     <>
       <Card
@@ -491,6 +549,8 @@ function IndividualFields({
           <Text label="Prénom" value={text.first_name} onChange={set("first_name")} />
           <Text label="Date de naissance" type="date" value={text.birth_date} onChange={set("birth_date")} />
           <Text label="Pays de naissance" value={text.birth_country} onChange={set("birth_country")} />
+          <Text label="Ville ou commune de naissance" value={text.birth_city} onChange={set("birth_city")} />
+          {cbsBirthPlace && <p className="muted">Lieu déclaré au CBS : {cbsBirthPlace}</p>}
           <Text label="Nationalité" value={text.nationality} onChange={set("nationality")} />
           <Select label="Situation matrimoniale" value={text.marital_status} onChange={set("marital_status")} options={MARITAL} />
           <Text label="Profession" value={text.profession} onChange={set("profession")} />
@@ -518,26 +578,6 @@ function IndividualFields({
         />
       </Card>
 
-      <Card
-        title={
-          <>
-            <Landmark size={17} /> Core Banking
-          </>
-        }
-      >
-        <div className="form-grid two-col">
-          <Text
-            label="Matricule du client (Core Banking)"
-            value={text.cbs_client_id}
-            onChange={set("cbs_client_id")}
-          />
-          <Text
-            label="N° de compte Core Banking"
-            value={text.cbs_account_number}
-            onChange={set("cbs_account_number")}
-          />
-        </div>
-      </Card>
 
       {isMarried && (
         <Card
@@ -591,6 +631,7 @@ function IndividualFields({
   );
 }
 
+
 function CorporateFields({
   text,
   files,
@@ -611,9 +652,14 @@ function CorporateFields({
       >
         <div className="form-grid two-col">
           <Text label="Raison sociale" value={text.company_name} onChange={set("company_name")} required />
+          <Text label="Sigle" value={text.sigle} onChange={set("sigle")} />
           <Select label="Statut juridique" value={text.legal_form} onChange={set("legal_form")} options={LEGAL_FORMS} />
           <Text label="Numéro IFU" value={text.ifu} onChange={set("ifu")} />
+          <Text label="Numéro NINEA" value={text.ninea} onChange={set("ninea")} />
           <Text label="Numéro RCCM" value={text.rccm} onChange={set("rccm")} />
+          <Text label="Date de constitution" type="date" value={text.incorporation_date} onChange={set("incorporation_date")} />
+          <Text label="Siège social" value={text.head_office} onChange={set("head_office")} />
+          <Text label="Boîte postale" value={text.postal_box} onChange={set("postal_box")} />
           <FileField label="Scan IFU" file={files.ifu_scan} onChange={setFile("ifu_scan")} currentUrl={fileUrls?.ifu_scan} accept="image/*,application/pdf" />
           <FileField label="Scan RCCM" file={files.rccm_scan} onChange={setFile("rccm_scan")} currentUrl={fileUrls?.rccm_scan} accept="image/*,application/pdf" />
         </div>
@@ -639,26 +685,6 @@ function CorporateFields({
         />
       </Card>
 
-      <Card
-        title={
-          <>
-            <Landmark size={17} /> Core Banking
-          </>
-        }
-      >
-        <div className="form-grid two-col">
-          <Text
-            label="Matricule du client (Core Banking)"
-            value={text.cbs_client_id}
-            onChange={set("cbs_client_id")}
-          />
-          <Text
-            label="N° de compte Core Banking"
-            value={text.cbs_account_number}
-            onChange={set("cbs_account_number")}
-          />
-        </div>
-      </Card>
 
       <Card
         title={

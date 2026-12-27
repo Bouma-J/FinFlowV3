@@ -85,6 +85,10 @@ class Document(SoftDeleteModel, TenantScopedModel):
         related_name="uploaded_documents",
     )
     # Lien vers la pièce métier d'origine (ex. credits.CreditDocument:<uuid>)
+    last_file_author = models.ForeignKey(
+        "accounts.User", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="+", verbose_name="auteur du dernier remplacement",
+    )
     origin_key = models.CharField(
         "clé d'origine",
         max_length=120,

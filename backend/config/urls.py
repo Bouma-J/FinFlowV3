@@ -2,7 +2,6 @@
 from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path, re_path
-from django.views.static import serve
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularSwaggerView,
@@ -82,10 +81,12 @@ if (
     getattr(settings, "STORAGE_BACKEND", "local") != "s3"
     and settings.DEBUG
 ):
+    from apps.contracts.downloads import serve_development_media
+
     urlpatterns += [
         re_path(
             r"^media/(?P<path>.*)$",
-            serve,
+            serve_development_media,
             {"document_root": settings.MEDIA_ROOT},
         ),
     ]

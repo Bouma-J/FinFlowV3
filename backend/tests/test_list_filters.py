@@ -136,7 +136,9 @@ def test_dashboard_filters_agency_and_gestionnaire(
         content_type__app_label="reporting",
         codename="view_dashboard",
     )
-    manager.user_permissions.add(perm)
+    manager.user_permissions.add(
+        perm, Permission.objects.get(content_type__app_label="credits", codename="view_creditapplication")
+    )
 
     with tenant_context(tenant_a.id):
         ag_centre = Agency.objects.create(

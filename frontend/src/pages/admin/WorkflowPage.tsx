@@ -518,7 +518,7 @@ export function AdminWorkflowPage() {
           {def.target_type === "CREDIT" && (
             <>
               <label className="field">
-                <span>Montant min (optionnel)</span>
+                <span>Montant min dans la devise du produit ou, sans produit, de la filiale (optionnel)</span>
                 <input
                   type="number"
                   min={0}
@@ -669,7 +669,7 @@ export function AdminWorkflowPage() {
                             title={
                               `Montants sans étape décisionnelle : ` +
                               `${d.decision_gaps.label}. Les dossiers concernés ` +
-                              `seraient approuvés sur de simples avis consultatifs.`
+                              `doivent disposer d’une étape décisionnelle avant activation.`
                             }
                           />
                         )}

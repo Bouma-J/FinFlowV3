@@ -31,8 +31,7 @@ from apps.common.demo_bulk import seed_bulk_operational_data
 from apps.common.demo_params import seed_demo_parametrage
 from apps.common.demo_rich import seed_rich_operational_data
 from apps.common.tenancy import tenant_context
-from apps.corebanking.models import CoreBankingConnector
-from apps.corebanking.perfect_defaults import ensure_perfect_connector, perfect_connector_defaults
+from apps.corebanking.perfect_defaults import ensure_perfect_connector
 from apps.tenants.models import Agency, Tenant
 from apps.workflow.models import ApprovalStep, WorkflowDefinition
 
@@ -116,7 +115,7 @@ class Command(BaseCommand):
         )
         from apps.tenants.services import bootstrap_tenant
 
-        bootstrap_tenant(tenant)
+        bootstrap_tenant(tenant, provision_connector=False)
 
         with tenant_context(tenant.id):
             analyst_role, _ = get_or_create_tenant_role(
@@ -295,23 +294,9 @@ class Command(BaseCommand):
                     step_kind=ApprovalStep.StepKind.DECISIONAL,
                 )
 
-            defaults = perfect_connector_defaults(
-                demo=True, base_url="https://cbs.fil01.local/api"
+            ensure_perfect_connector(
+                tenant, demo=True, name="CBS Filiale 01", base_url="https://cbs.fil01.local/api"
             )
-            demo_connector, _ = CoreBankingConnector.objects.get_or_create(
-                tenant=tenant,
-                name="CBS Filiale 01",
-                defaults=defaults,
-            )
-            # Le bootstrap a pu créer le connecteur technique par défaut.
-            # La démo doit utiliser un seul connecteur actif explicitement simulé.
-            from apps.corebanking.perfect_defaults import DEFAULT_CONNECTOR_NAME
-
-            for placeholder in CoreBankingConnector.objects.filter(name=DEFAULT_CONNECTOR_NAME, is_active=True).exclude(pk=demo_connector.pk):
-                placeholder.is_active = False
-                placeholder.save(update_fields=["is_active", "updated_at"])
-            # Complète endpoints Perfect si le connecteur existait déjà.
-            ensure_perfect_connector(tenant, demo=True, name="CBS Filiale 01")
 
             # Paramétrage : produits, motifs, parties, circuits multi-critères
             seed_demo_parametrage(tenant=tenant, stdout=self.stdout)

@@ -2,8 +2,27 @@
 import logging
 
 from celery import shared_task
+from django.db import transaction
 
 logger = logging.getLogger("finflow")
+
+
+@transaction.atomic
+def _record_portfolio_error(tenant_id, connector_id, error=None):
+    from .models import CoreBankingConnector
+
+    connector = CoreBankingConnector.all_tenants.select_for_update().filter(pk=connector_id, tenant_id=tenant_id).first()
+    if connector is None:
+        return
+    rules = dict(connector.mapping_rules or {})
+    if error is not None:
+        rules["portfolio_import_error"] = str(error)[:240]
+    elif "portfolio_import_error" in rules:
+        del rules["portfolio_import_error"]
+    else:
+        return
+    connector.mapping_rules = rules
+    connector.save(update_fields=["mapping_rules", "updated_at"])
 
 
 @shared_task(
@@ -23,33 +42,19 @@ def import_cbs_portfolio_task(
         with tenant_context(tenant_id):
             connector = None
             if connector_id:
-                connector = CoreBankingConnector.objects.filter(
-                    pk=connector_id
-                ).first()
+                connector = CoreBankingConnector.objects.get(pk=connector_id)
             stats = import_cbs_portfolio(
                 tenant_id, connector=connector, loan_refs=loan_refs
             )
             if connector is not None:
-                rules = dict(connector.mapping_rules or {})
-                rules.pop("portfolio_import_error", None)
-                connector.mapping_rules = rules
-                connector.save(update_fields=["mapping_rules", "updated_at"])
+                _record_portfolio_error(tenant_id, connector_id)
     except Exception as exc:  # noqa: BLE001
         logger.exception(
             "Import portefeuille CBS filiale %s échoué", tenant_id
         )
         try:
-            with tenant_context(tenant_id):
-                failed = None
-                if connector_id:
-                    failed = CoreBankingConnector.objects.filter(
-                        pk=connector_id
-                    ).first()
-                if failed is not None:
-                    rules = dict(failed.mapping_rules or {})
-                    rules["portfolio_import_error"] = str(exc)[:240]
-                    failed.mapping_rules = rules
-                    failed.save(update_fields=["mapping_rules", "updated_at"])
+            if connector_id:
+                _record_portfolio_error(tenant_id, connector_id, exc)
         except Exception:  # noqa: BLE001
             logger.exception(
                 "Impossible d'enregistrer l'échec d'import CBS filiale %s",
@@ -73,19 +78,21 @@ def import_cbs_portfolio_task(
 def retry_cbs_integrations(limit: int = 50):
     """Rejoue les opérations CBS marquées RETRY."""
     from apps.corebanking.models import IntegrationLog
-    from apps.corebanking.services import send_operation
+    from apps.corebanking.services import resolve_active_connector, send_operation
 
     logs = list(
         IntegrationLog.all_tenants.filter(status=IntegrationLog.Status.RETRY)
-        .exclude(operation="SUBMIT_CREDIT")
+        # Une recherche d'identité est rejouée par l'agent pour obtenir un résultat frais.
+        .exclude(operation__in=["SUBMIT_CREDIT", "LOOKUP_ONBOARDING_CLIENT"])
         .select_related("connector")
         .order_by("created_at")[:limit]
     )
     done = 0
     for log in logs:
         try:
+            connector = resolve_active_connector(log.tenant_id, expected=log.connector)
             send_operation(
-                log.connector,
+                connector,
                 log.operation,
                 log.request_payload or {},
                 log.idempotency_key or "",

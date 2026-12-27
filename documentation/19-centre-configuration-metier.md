@@ -57,7 +57,7 @@ Un champ numérique requis accepte zéro, qui est une valeur valide. Cette exige
 - Une version future retirée ne s'active pas ; si elle est la dernière version de la série, son retrait désactive cette série. Utiliser une nouvelle version pour rétablir explicitement un fonctionnement.
 - Chaque création et transition est enregistrée dans la piste d'audit avec le contexte utilisateur.
 
-La séparation des acteurs concerne les nouveaux profils versionnés. Les écrans historiques de politique et de seuils restent disponibles pour administrer le socle filiale selon leurs droits existants ; leur migration vers un cycle de publication identique reste un travail ultérieur.
+Les écrans historiques de politique et de seuils permettent de consulter les valeurs de base. Les changements passent par un profil du Centre de configuration et sa publication par un second utilisateur habilité.
 
 ## Conservation des règles et dossiers existants
 
@@ -67,7 +67,7 @@ Les contrats, ratios et contrôles suivants utilisent ces règles conservées. U
 
 Trois paramètres d'organisation restent courants pour les dossiers déjà soumis :
 
-- fonction exécutant la transmission au CBS ;
+- service chargé du décaissement ;
 - séparation entre autorisateur et exécutant ;
 - séparation entre demandeur et exécutant.
 
@@ -82,7 +82,7 @@ Les brouillons non soumis utilisent les règles actives. Le formulaire indique l
 La simulation d'un profil enregistré présente :
 
 - sa correspondance avec le produit, l'agence et la clientèle simulés ;
-- les valeurs avant et après application du candidat ;
+- les valeurs avant et après application du candidat, en tenant compte des autres profils programmés à sa date d’effet ;
 - l'origine des valeurs résultantes ;
 - le nombre de dossiers modifiables de même périmètre et celui des dossiers conservant une configuration.
 

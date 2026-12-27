@@ -100,7 +100,7 @@ export function RestructureRequestPanel({
   loanId: string;
   caseId?: string | null;
   currency: string;
-  outstanding?: string;
+  outstanding?: string | null;
   currentDuration: number;
   currentRate: string;
   restructures: LoanRestructure[];

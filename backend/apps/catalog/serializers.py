@@ -47,14 +47,24 @@ class CreditProductSerializer(serializers.ModelSerializer):
             "cbs_credit_product",
             "cbs_repayment_product",
         ]
+        extra_kwargs = {
+            "duration_min_months": {"min_value": 1},
+            "duration_max_months": {"min_value": 1},
+            "interest_rate": {"min_value": 0},
+            "processing_fee_rate": {"min_value": 0},
+        }
 
     def validate(self, attrs):
-        amount_min = attrs.get("amount_min")
-        amount_max = attrs.get("amount_max")
-        if amount_min is not None and amount_max is not None and amount_min > amount_max:
-            raise serializers.ValidationError(
-                "Le montant minimum ne peut excéder le montant maximum."
-            )
+        product = self.instance or CreditProduct()
+        for lower, upper, message in (
+            ("amount_min", "amount_max", "Le montant minimum ne peut excéder le montant maximum."),
+            ("duration_min_months", "duration_max_months", "La durée minimale ne peut excéder la durée maximale."),
+        ):
+            if lower in attrs or upper in attrs:
+                minimum = attrs.get(lower, getattr(product, lower))
+                maximum = attrs.get(upper, getattr(product, upper))
+                if minimum is not None and maximum is not None and minimum > maximum:
+                    raise serializers.ValidationError({upper: message})
         return attrs
 
     def validate_cbs_product_code(self, value):

@@ -129,7 +129,7 @@ const COLLECTION_PREFS: {
   {
     key: "cc_tenant_email",
     title: "Copie filiale",
-    hint: "Met l’e-mail de la filiale en CC sur les alertes.",
+    hint: "Pour les circuits, la boîte de la filiale reçoit un avis sans identité, référence ni montant. Les autres alertes restent en copie.",
   },
 ];
 
@@ -168,9 +168,7 @@ export function AdminNotificationsPage() {
     user?.permissions.includes("notifications.change_tenantnotificationsettings") ||
     user?.permissions.includes("tenants.change_tenant"),
   );
-  const canViewLogs = Boolean(
-    canManage || hasAnyPerm(user, ["notifications.view_notificationlog"]),
-  );
+  const canViewLogs = hasAnyPerm(user, ["notifications.view_notificationlog"]);
   const [form, setForm] = useState<NotificationSettings>(EMPTY);
   const [smtpPassword, setSmtpPassword] = useState("");
   const [error, setError] = useState<string | null>(null);

@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError as ModelValidationError
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -19,7 +20,7 @@ from .serializers import (
     CoreBankingConnectorSerializer,
     IntegrationLogSerializer,
 )
-from .services import CoreBankingError, probe_credit_situation, send_operation
+from .services import CoreBankingError, probe_credit_situation, resolve_active_connector, send_operation
 
 
 class CoreBankingConnectorViewSet(TenantScopedViewSet):
@@ -33,6 +34,11 @@ class CoreBankingConnectorViewSet(TenantScopedViewSet):
     }
     filterset_fields = ["protocol", "is_active"]
     search_fields = ["name"]
+
+    def handle_exception(self, exc):
+        if isinstance(exc, ModelValidationError):
+            exc = ValidationError(getattr(exc, "message_dict", exc.messages))
+        return super().handle_exception(exc)
 
     def get_queryset(self):
         return super().get_queryset().order_by("name", "id")
@@ -61,7 +67,12 @@ class CoreBankingConnectorViewSet(TenantScopedViewSet):
         if str(operation).strip().upper() == "SUBMIT_CREDIT":
             raise ValidationError("La création d'un crédit doit être transmise depuis le dossier après autorisation de mise en place.")
         payload = request.data.get("payload", {})
-        log = send_operation(connector, operation, payload)
+        try:
+            if operation != "PING":
+                connector = resolve_active_connector(connector.tenant_id, expected=connector)
+            log = send_operation(connector, operation, payload)
+        except CoreBankingError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
         return Response(IntegrationLogSerializer(log).data)
 
     @action(detail=False, methods=["post"], url_path="probe-situation")
@@ -143,6 +154,10 @@ class CoreBankingConnectorViewSet(TenantScopedViewSet):
         """Importe les crédits CBS et constitue les dossiers de recouvrement."""
         require_finflow_admin(request.user)
         connector = self.get_object()
+        try:
+            connector = resolve_active_connector(connector.tenant_id, expected=connector)
+        except CoreBankingError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
         upload = request.FILES.get("file") or request.FILES.get("fichier")
         loan_refs = loan_refs_from_upload(upload) if upload else None
         sync = str(request.query_params.get("sync", "")).lower() in (

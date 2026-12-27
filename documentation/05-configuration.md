@@ -177,7 +177,7 @@ Windows, donc l’antivirus hôte s’applique aussi aux envois FIN_FLOW.
 
 | Variable | Défaut | Rôle |
 |----------|--------|------|
-| `GROUP_CONSOLIDATION_CURRENCY` | `XOF` | Devise consolidation |
+| `GROUP_CONSOLIDATION_CURRENCY` | `XOF` | Devise affichée en premier dans les montants de crédit consolidés. Chaque total conserve sa devise d’origine. |
 | `SEED_DEMO` | `0` (Compose) | Seed au boot |
 | `AUDIT_RETENTION_DAYS` | `365` | Purge audit (`0` = off) |
 | `REPORTING_SNAPSHOT_MAX_AGE_SECONDS` | `3600` | Fraîcheur snapshots |

@@ -8,6 +8,8 @@ def assert_surety_generation(template, engagement_id) -> None:
 
     from .models import ContractCategory
 
+    if engagement_id and template.category != ContractCategory.SURETY:
+        raise ValidationError({"surety_engagement": "Un engagement exige un modèle de cautionnement."})
     if (
         getattr(template, "category", "") == ContractCategory.SURETY
         and not engagement_id
@@ -23,13 +25,9 @@ def assert_surety_generation(template, engagement_id) -> None:
 
 
 def required_templates_for(application):
-    """Modèles obligatoires (actifs) applicables à un dossier donné."""
-    from .models import ContractCategory, ContractTemplate
-
-    templates = ContractTemplate.all_tenants.filter(
-        tenant_id=application.tenant_id, is_active=True, is_required=True
-    ).exclude(category=ContractCategory.SURETY).select_related("product")
-    return [t for t in templates if t.applies_to_application(application)]
+    from .requirements import frozen_templates, live_required_templates
+    frozen = frozen_templates(application)
+    return list(frozen.values()) if frozen is not None else live_required_templates(application)
 
 
 def missing_required_contracts(application) -> list[str]:
@@ -46,11 +44,14 @@ def missing_required_contracts(application) -> list[str]:
         )
     if policy.require_credit_signed_contracts:
         contracts = contracts.filter(status=GeneratedContract.Status.SIGNED).exclude(signed_file="")
-    generated_template_ids = set(contracts.values_list("template_id", flat=True))
+    generated = list(contracts.values_list("template_id", "pk", "context_snapshot"))
+    legacy = set((application.approval_snapshot or {}).get("baseline_contracts", []))
     return [
         t.name
         for t in required_templates_for(application)
-        if t.id not in generated_template_ids
+        if not any(template_id == t.pk and (
+            not hasattr(t, "approved_digest") or context.get("template_revision") == t.approved_digest or str(pk) in legacy
+        ) for template_id, pk, context in generated)
     ]
 
 

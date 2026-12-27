@@ -1,6 +1,6 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, OuterRef, Subquery
 from django.utils import timezone
 from rest_framework import mixins, viewsets
 from rest_framework.decorators import action
@@ -13,7 +13,7 @@ from apps.common.permissions import HasModelPermission, IsConfigurationAdministr
 from apps.common.access import apply_data_scope
 from apps.common.tenancy import get_current_tenant_id
 from apps.common.viewsets import TenantContextMixin
-from apps.credits.models import CreditApplication
+from apps.credits.models import CreditApplication, FinancialAnalysis
 from apps.tenants.models import Agency, Tenant
 
 from .catalog import parameter_catalog
@@ -140,14 +140,18 @@ class ConfigurationProfileViewSet(TenantContextMixin, mixins.ListModelMixin,
         from .governance import validate_locks
         obj.locked_keys = validate_locks(obj.locked_keys, obj.overrides, group=obj.tenant_id is None)
         if obj.tenant_id is not None:
-            group_profiles = active_profiles(None, at=obj.effective_from or timezone.now())
-            # Inclure les socles déjà programmés : une publication locale ne doit
-            # pas préparer sciemment une substitution qui deviendra neutralisée.
-            group_profiles += list(ConfigurationProfile.all_tenants.filter(
-                tenant__isnull=True, status="PUBLISHED", effective_from__gt=timezone.now()))
-            for group_profile in group_profiles:
+            start = obj.effective_from or timezone.now()
+            group_profiles = active_profiles(None, at=start)
+            # Une version déjà remplacée à la date de démarrage du profil
+            # local ne peut plus lui imposer son verrou.
+            later_dates = ConfigurationProfile.all_tenants.filter(
+                tenant__isnull=True, status="PUBLISHED", effective_from__gt=start,
+            ).order_by("effective_from").values_list("effective_from", flat=True).distinct()
+            for date in later_dates:
+                group_profiles.extend(active_profiles(None, at=date))
+            attempted = {f"{section}.{key}" for section, values in obj.overrides.items() for key in values}
+            for group_profile in set(group_profiles):
                 overlaps = all(not left or not right or left == right for left, right in zip(scope(obj), scope(group_profile)))
-                attempted = {f"{section}.{key}" for section, values in obj.overrides.items() for key in values}
                 if overlaps and attempted.intersection(group_profile.locked_keys):
                     raise ValidationError("Ce profil adapte des clés verrouillées par le Groupe. Supprimez ces adaptations et simulez à nouveau.")
         try:
@@ -176,7 +180,7 @@ class ConfigurationProfileViewSet(TenantContextMixin, mixins.ListModelMixin,
                 raise ValidationError("Conservez le périmètre de la série ; utilisez un nouveau code pour changer de périmètre.")
             if other.code == obj.code and other.version >= obj.version:
                 raise ValidationError("Une version plus récente a déjà été publiée.")
-            if other.code == obj.code and other.effective_from and other.effective_from > (obj.effective_from or now):
+            if other.code == obj.code and other.status == "PUBLISHED" and other.effective_from and other.effective_from > (obj.effective_from or now):
                 raise ValidationError("Une version antérieure est programmée après cette date. Révisez le calendrier de publication.")
         obj.status, obj.published_at, obj.published_by = "PUBLISHED", now, request.user
         obj.effective_from = obj.effective_from or now
@@ -250,8 +254,10 @@ class ConfigurationProfileViewSet(TenantContextMixin, mixins.ListModelMixin,
                     valid = False
                 if not valid:
                     raise ValidationError({key: "Référence introuvable dans cette filiale."})
-        before = application_configuration(dossier) if dossier is not None else resolve_context(target_tenant, context)
-        after = resolve_context(target_tenant, context, candidate=obj)
+        now = timezone.now()
+        preview_at = max(now, obj.effective_from or now)
+        before = application_configuration(dossier) if dossier is not None else resolve_context(target_tenant, context, at=preview_at)
+        after = resolve_context(target_tenant, context, at=preview_at, candidate=obj)
         changes = [{"section": section, "key": key, "before": before[section].get(key), "after": value}
                    for section in SECTIONS
                    for key, value in after[section].items() if value != before[section].get(key)]
@@ -263,12 +269,15 @@ class ConfigurationProfileViewSet(TenantContextMixin, mixins.ListModelMixin,
             if value:
                 dossiers = dossiers.filter(**{field: value})
         if obj.individual_profile:
-            dossiers = dossiers.filter(financial_analyses__is_reference=True,
-                                       financial_analyses__individual_profile=obj.individual_profile)
+            # Même sélection que FinancialAnalysis.reference_for, y compris les
+            # dossiers historiques qui n'ont pas encore d'analyse marquée.
+            analysis = FinancialAnalysis.all_tenants.filter(application_id=OuterRef("pk"), is_draft=False)
+            profile = analysis.order_by("-is_reference", "-created_at").values("individual_profile")[:1]
+            dossiers = dossiers.alias(analysis_profile=Subquery(profile)).filter(analysis_profile=obj.individual_profile)
         impact = {
             "editable_matching": dossiers.filter(status__in=["DRAFT", "RETURNED"], configuration_snapshot={}).distinct().count(),
             "frozen_matching": dossiers.exclude(configuration_snapshot={}).distinct().count(),
-            "note": "Les règles conservées des dossiers soumis ne sont pas remplacées. L'organisation de la transmission CBS reste courante.",
+            "note": "Les dossiers soumis conservent leurs règles métier. Le service chargé du décaissement et la séparation des acteurs suivent le paramétrage courant.",
         }
         result = {"matches": matches(obj, context), "specificity": specificity(obj),
                   "before": before, "after": after, "changes": changes, "impact": impact}
@@ -281,4 +290,45 @@ class ConfigurationProfileViewSet(TenantContextMixin, mixins.ListModelMixin,
                                     "after": assess_rules(dossier, configuration=after),
                                     "note": "Simulation sans enregistrement. Les règles conservées de ce dossier restent inchangées."}
             result["pricing_evaluation"] = {"before": quote_pricing(dossier, configuration=before), "after": quote_pricing(dossier, configuration=after)}
+            result["credit_route"] = preview_credit_route(dossier, after, result["evaluation"]["after"])
         return Response(result)
+
+
+def preview_credit_route(dossier, configuration, evaluation):
+    from apps.corebanking.disbursement import execution_mode
+    from apps.corebanking.services import CoreBankingError, resolve_active_connector
+    from apps.credits.amounts import reference_amount
+    from apps.credits.risk import decision_risk
+    from apps.workflow.services import WorkflowError, select_definition
+
+    amount = reference_amount(dossier) or dossier.amount_requested
+    analysis = FinancialAnalysis.reference_for(dossier)
+    risk = decision_risk(getattr(analysis, "recommendation", ""), evaluation["score_risk_level"],
+                         configuration["policy"]["risk_mode"])
+    if risk is None:
+        risk = dossier.risk_level
+    try:
+        connector = resolve_active_connector(dossier.tenant_id)
+        channel = execution_mode(connector)
+    except CoreBankingError:
+        channel = "UNCONFIGURED"
+    issue = ""
+    circuit = None
+    if amount is not None:
+        try:
+            circuit = select_definition(dossier.tenant_id, "CREDIT", amount, risk, dossier.product, dossier.currency)
+        except WorkflowError as exc:
+            issue = str(exc)
+    steps = []
+    if circuit:
+        for step in circuit.steps.select_related("required_group__tenant_role").order_by("order", "pk"):
+            if step.applies_to(amount, risk):
+                group = step.required_group
+                role = getattr(group, "tenant_role", None)
+                steps.append({"order": step.order, "name": step.name, "role": role.name if role else group.name})
+    return {
+        "circuit": f"{circuit.name} · v{circuit.version}" if circuit else "",
+        "issue": issue or ("" if circuit else "Aucun circuit applicable à ce dossier."),
+        "steps": steps, "execution_mode": channel,
+        "documents": list(dossier.product.checklist_items.filter(is_mandatory=True).values_list("label", flat=True)) if dossier.product_id else [],
+    }

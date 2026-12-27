@@ -24,12 +24,12 @@ l’action est refusée (403), pas seulement masquée dans l’UI.
 
 ### Packs bootstrap (création de filiale)
 
-À chaque création de filiale, **23 rôles** sont créés avec un pack adaptable
-(modifiable ensuite dans Administration → Rôles & droits) :
+Le provisionnement d’une filiale prévoit **25 rôles**. Leurs droits sont consultables dans **Administration → Rôles & droits**.
 
 | Rôle | Contenu typique |
 |------|-----------------|
 | **Administrateur filiale** | Pack complet (tous modules métier + paramétrage) : clients, dossiers, garanties, recouvrement, admin — **uniquement** sa filiale |
+| **Administrateur crédit** | Contrôle final et autorisation de mise en place. Exécution lorsque la politique de la filiale désigne ce service et que la séparation des acteurs le permet. |
 | **Chargé d'affaire** | Instruction : clients, dossiers (création / édition créateur), analyses, garanties, cautions, contrats générés — pas de mise en place |
 | **Chef d'agence** | Même pack instruction (validation 1er niveau via groupe circuit) |
 | **Analyste crédit et risque** | Analyses / visites / documents uniquement — **pas** de création ni d’édition des champs dossier |
@@ -50,13 +50,13 @@ l’action est refusée (403), pas seulement masquée dans l’UI.
 | **Responsable / Assistant Audit** | Piste d'audit + lecture métier pour investigations |
 
 Les anciens rôles bootstrap **Analyste crédit** et **Responsable agence** sont
-retirés (supprimés à la sync s'ils n'ont plus d'utilisateur).
+retirés lors de la synchronisation lorsqu’ils sont sans utilisateur et qu’aucun circuit ni aucune tâche ne les utilise.
 
 #### Mise en place (séparation des pouvoirs)
 
-1. L’**Assistant des opérations** initie (`credits.initiate_disburse_creditapplication`) → statut `DISBURSEMENT_PENDING`.
-2. Le **Responsable des opérations** valide (`credits.disburse_creditapplication`) → prêt + échéancier.
-3. Le responsable peut aussi mettre en place directement sans étape d’initiation.
+1. L’administration crédit contrôle les pièces, les conditions et l’accord, puis autorise la mise en place.
+2. L’exécutant doit détenir le droit de décaissement et celui du service désigné dans la politique de sa filiale. Les règles de séparation configurées s’appliquent à chaque dossier.
+3. En mode local, FinFlow enregistre le prêt et son échéancier. En mode CBS, la confirmation du système bancaire précède cet enregistrement.
 
 Les ViewSets métier (`TenantScopedViewSet`) appliquent `HasModelPermission` par défaut.
 Exceptions : décisions workflow (`decide` / levée de réserves) = groupes de circuit ;

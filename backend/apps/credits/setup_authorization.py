@@ -35,8 +35,18 @@ def policy_fingerprint(application):
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
+def _mapping_is_current(application, saved):
+    from apps.catalog.cbs_mapping import cbs_mapping_snapshot
+
+    current = cbs_mapping_snapshot(application)
+    # Les anciens contrôles du simulateur pouvaient omettre les correspondances.
+    if (current.get("identifier_policy") == "LOCAL_LEGACY" and
+            (not saved or saved.get("identifier_policy") == "LOCAL_LEGACY")):
+        return True
+    return saved == current
+
+
 def review_is_current(application):
-    from apps.catalog.cbs_mapping import cbs_mapping_snapshot, resolve_application_cbs
 
     review = application.setup_review or {}
     return bool(
@@ -47,17 +57,18 @@ def review_is_current(application):
         and review.get("fingerprint") == fingerprint(application)
         and review.get("evidence_fingerprint") == evidence_fingerprint(application)
         and review.get("policy_fingerprint") == policy_fingerprint(application)
-        and (not resolve_application_cbs(application)["requires_real"]
-             or review.get("cbs_mapping") == cbs_mapping_snapshot(application))
+        and _mapping_is_current(application, review.get("cbs_mapping"))
     )
 
 
 def authorization_failures(application):
-    from apps.catalog.cbs_mapping import cbs_mapping_snapshot, resolve_application_cbs
+    from apps.catalog.cbs_mapping import resolve_application_cbs
 
     current_mapping = resolve_application_cbs(application)
-    if (current_mapping["requires_real"] or not current_mapping["connector_id"]) and current_mapping["errors"]:
-        return [e["message"] for e in current_mapping["errors"]]
+    mapping_failures = [e["message"] for e in current_mapping["errors"]
+                        if current_mapping["execution_mode"] != "SIMULATED" or e["field"] == "connector"]
+    if mapping_failures:
+        return mapping_failures
 
     authorization = application.setup_authorization or {}
     if (
@@ -77,12 +88,13 @@ def authorization_failures(application):
         or authorization.get("evidence_fingerprint")
         != evidence_fingerprint(application)
         or authorization.get("policy_fingerprint") != policy_fingerprint(application)
-        or (resolve_application_cbs(application)["requires_real"]
-            and authorization.get("cbs_mapping") != cbs_mapping_snapshot(application))
+        or not _mapping_is_current(application, authorization.get("cbs_mapping"))
     ):
         return [
             "Le dossier, les preuves ou la politique ont changé : un nouveau contrôle et une nouvelle autorisation sont nécessaires."
         ]
+    if (authorization.get("schedule") or {}).get("start") != timezone.localdate().isoformat():
+        return ["La date de mise à disposition ou le calendrier autorisé a changé. Validez le nouvel échéancier avant le décaissement."]
     return []
 
 
@@ -161,7 +173,7 @@ def assert_setup_authorization(application, *, user):
     permission = EXECUTION_PERMISSIONS.get(policy.setup_execution_role)
     if permission is None:
         raise WorkflowError(
-            "Le responsable de la transmission au CBS n'est pas configuré."
+            "Le responsable du décaissement n'est pas configuré."
         )
     assert_actor(application, user, "credits.disburse_creditapplication")
     assert_actor(application, user, permission)
@@ -169,7 +181,7 @@ def assert_setup_authorization(application, *, user):
         user.pk
     ) == application.setup_authorization.get("authorized_by"):
         raise WorkflowError(
-            "L'auteur de l'autorisation ne peut pas transmettre lui-même le dossier au CBS."
+            "L'auteur de l'autorisation ne peut pas exécuter lui-même le décaissement."
         )
 
 
@@ -185,7 +197,7 @@ def invalidate_authorization(application, reason, *, user=None):
 
 
 @transaction.atomic
-def authorize_setup(application, user, comment):
+def authorize_setup(application, user, comment, *, schedule_token=None):
     from .services import _assert_disbursement_prerequisites
     from apps.audit.events import log_workflow_event
 
@@ -202,6 +214,9 @@ def authorize_setup(application, user, comment):
     _assert_disbursement_prerequisites(application)
     from apps.catalog.cbs_mapping import cbs_mapping_snapshot
     policy = get_instruction_policy(application.tenant_id, application=application)
+    schedule = current_setup_terms(application)
+    if schedule_token is not None and schedule_token != schedule["token"]:
+        raise WorkflowError("L’échéancier affiché a changé. Consultez les nouvelles dates avant d’autoriser.")
     application.setup_authorization = {
         "status": "AUTHORIZED",
         "authorized_by": str(user.pk),
@@ -216,6 +231,7 @@ def authorize_setup(application, user, comment):
         "evidence_fingerprint": evidence_fingerprint(application),
         "policy_fingerprint": policy_fingerprint(application),
         "cbs_mapping": cbs_mapping_snapshot(application),
+        "schedule": schedule,
     }
     # L'autorisation constitue la demande nominative adressée au service exécutant.
     if application.status != "DISBURSEMENT_PENDING":
@@ -237,7 +253,7 @@ def authorize_setup(application, user, comment):
         application,
         "SETUP_AUTHORIZED",
         user=user,
-        detail=f"{comment.strip()} — Transmission : {policy.get_setup_execution_role_display()}.",
+        detail=f"{comment.strip()} — Exécution par {policy.get_setup_execution_role_display()}.",
     )
     return application
 
@@ -264,6 +280,38 @@ def revoke_setup(application, user, reason):
     return application
 
 
+def _display_execution_mode(application):
+    from apps.corebanking.disbursement import execution_mode
+    from apps.corebanking.services import CoreBankingError, resolve_active_connector
+
+    recorded = (application.setup_authorization or {}).get("executed_mode")
+    if recorded:
+        return recorded
+    # Les prêts antérieurs au paramétrage peuvent garder un reçu de simulation.
+    loan = getattr(application, "loan", None)
+    if loan is not None:
+        if loan.cbs_disbursement_status == "LOCAL":
+            return "LOCAL"
+        if (loan.cbs_disbursement_payload or {}).get("simulated"):
+            return "SIMULATED"
+        return "CBS" if loan.cbs_disbursement_status or loan.cbs_contract_number else "UNCONFIGURED"
+    try:
+        return execution_mode(resolve_active_connector(application.tenant_id))
+    except CoreBankingError:
+        return "UNCONFIGURED"
+
+
+def current_setup_terms(application):
+    from django.core.exceptions import ValidationError
+    from .simulation import prepare_setup_schedule, setup_terms
+
+    day = timezone.localdate()
+    try:
+        return setup_terms(prepare_setup_schedule(application, day), day)
+    except (ValueError, ArithmeticError, ValidationError) as exc:
+        raise WorkflowError(f"L'échéancier doit être corrigé avant le décaissement : {exc}") from exc
+
+
 def setup_state(application, user):
     policy = get_instruction_policy(application.tenant_id, application=application)
     failures = authorization_failures(application)
@@ -282,12 +330,24 @@ def setup_state(application, user):
             can_transmit = False
     except WorkflowError:
         can_transmit = False
+    try:
+        current = current_setup_terms(application)
+    except WorkflowError as exc:
+        current = None
+        failures = [*failures, str(exc)]
+        can_transmit = False
+    if application.setup_authorization.get("status") == "AUTHORIZED" and current != application.setup_authorization.get("schedule"):
+        can_transmit = False
+        if not failures:
+            failures = ["Le calendrier a changé. Autorisez le nouvel échéancier avant la mise en place."]
     return {
+        "schedule": current,
         "authorization": application.setup_authorization,
         "authorization_valid": not failures,
         "authorization_failures": failures,
         "review_current": review_is_current(application),
         "execution_role": policy.setup_execution_role,
         "execution_role_display": policy.get_setup_execution_role_display(),
+        "disbursement_mode": _display_execution_mode(application),
         "can_transmit": can_transmit,
     }

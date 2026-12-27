@@ -142,6 +142,8 @@ export interface Delegation {
   agency?: string | null;
   step_kind?: string;
   approval_required?: boolean;
+  status?: "PENDING" | "ACTIVE" | "SCHEDULED" | "EXPIRED" | "REVOKED" | "INACTIVE_ACCOUNT";
+  status_display?: string;
   approved_by?: string | null;
   approved_at?: string | null;
   id: string;
@@ -346,6 +348,7 @@ export interface CreditInstructionPolicy {
   require_setup_authorizer_separation: boolean;
   recheck_kyc_on_setup: boolean;
   require_verified_documents: boolean;
+  require_independent_document_verifier: boolean;
   id: string;
   collateral_coverage_mode: "ALERT" | "BLOCK_SUBMIT" | "BLOCK_APPROVE";
   require_field_visit: boolean;
@@ -372,7 +375,11 @@ export interface CreditReadinessCheck {
   message: string;
 }
 
+export type DisbursementMode = "LOCAL" | "CBS" | "SIMULATED" | "UNCONFIGURED";
+
 export interface CreditSetupState {
+  schedule?: { start: string; first: string; last: string; payments: number; token: string } | null;
+  disbursement_mode: DisbursementMode;
   failures: string[];
   authorization_failures: string[];
   authorization_valid: boolean;
@@ -386,6 +393,8 @@ export interface CreditSetupState {
     complement_request?: { requested_by_display?: string; requested_at?: string; comment?: string };
   };
   authorization: {
+    schedule?: CreditSetupState["schedule"];
+    executed_mode?: DisbursementMode;
     status?: "AUTHORIZED" | "REVOKED";
     authorized_by?: string;
     authorized_by_display?: string;
@@ -433,6 +442,7 @@ export interface CbsConnector {
   protocol: string;
   base_url: string;
   is_active: boolean;
+  client_import_mode: "DISABLED" | "CBS" | "INHERIT";
   timeout_seconds: number;
   max_retries: number;
   mapping_rules?: Record<string, unknown>;
@@ -741,6 +751,7 @@ export interface GedDocument {
   /** Chemin SPA fourni par l'API (préféré aux heuristiques front). */
   related_path?: string | null;
   uploaded_by?: string | null;
+  last_file_author?: string | null;
   uploaded_by_name?: string;
   created_at: string;
 }
@@ -775,6 +786,16 @@ export interface ClientPhone {
   label: string;
 }
 
+export interface SigningMandate {
+  id?: string;
+  name: string;
+  position: string;
+  reference: string;
+  valid_from: string;
+  valid_until: string | null;
+  mode: "INDIVIDUAL" | "JOINT";
+}
+
 export interface Client {
   custom_fields?: Record<string, unknown>;
   id: string;
@@ -788,6 +809,8 @@ export interface Client {
   last_name: string;
   birth_date: string | null;
   birth_country: string;
+  birth_city: string;
+  cbs_birth_place?: string;
   country: string;
   marital_status: string;
   nationality: string;
@@ -809,6 +832,9 @@ export interface Client {
   // Personne morale
   company_name: string;
   sigle: string;
+  ninea: string;
+  incorporation_date: string | null;
+  signing_mandates: SigningMandate[];
   legal_form: string;
   ifu: string;
   rccm: string;
@@ -910,6 +936,7 @@ export interface SuretyPhone {
 }
 
 export interface Surety {
+  signing_mandates?: SigningMandate[];
   id: string;
   surety_type: "PHYSICAL" | "MORAL";
   display_name: string;
@@ -918,6 +945,7 @@ export interface Surety {
   last_name: string;
   birth_date: string | null;
   birth_country: string;
+  birth_city: string;
   activity: string;
   marital_status?: string;
   matrimonial_regime?: string;
@@ -969,7 +997,7 @@ export interface Surety {
   guaranteed_amount?: string | null;
   commitment_ceiling: string;
   total_committed: string;
-  available_ceiling: string;
+  available_ceiling: string | null;
   is_active: boolean;
   engagements?: SuretyEngagement[];
   created_at: string;
@@ -1119,6 +1147,7 @@ export interface CreditApplication {
   currency: string;
   currency_label?: string;
   cbs_refs?: {
+    execution_mode?: DisbursementMode;
     financing_object?: { id?: string; code?: string; label?: string; cbs_code?: string };
     credit_product?: { id?: string; cbs_code?: string; label?: string; source_reference?: string };
     repayment_product?: { id?: string; cbs_code?: string; label?: string; source_reference?: string };
@@ -1222,6 +1251,8 @@ export interface CreditApplication {
   submitted_by_display: string | null;
   disbursed_at?: string | null;
   disbursement_requested_at?: string | null;
+  settlement_detail?: string;
+  loan_disbursement_status?: string | null;
   disbursement_requested_by?: string | null;
   setup_authorization?: CreditSetupState["authorization"];
   cbs_demande_number?: string;
@@ -1235,6 +1266,7 @@ export interface CreditApplication {
   collection_stage_display?: string;
   loan_id?: string | null;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface FinancialDocument {
@@ -1483,7 +1515,7 @@ export interface FinancialAnalysis {
   // Activité génératrice de revenus / groupement
   has_side_activity?: boolean;
   activity_turnover?: string;
-  activity_expenses?: string;
+  activity_expenses?: string | null;
   activity_comment?: string;
   activity_name?: string;
   activity_business_age_months?: number | null;
@@ -1743,8 +1775,10 @@ export interface SuretyEngagement {
   contract_id?: string | null;
   contract_status?: string | null;
   contract_status_display?: string | null;
+  contract_requires_rectification?: boolean;
   contract_file_url?: string | null;
   contract_signed_file_url?: string | null;
+  contract_template_id?: string | null;
   contract_template_name?: string | null;
   created_at: string;
 }
@@ -1832,6 +1866,7 @@ export interface ApprovalTask {
   decision_comment: string;
   proposed_amount: string | null;
   reject_reason: string | null;
+  authority_exception?: string;
   acted_by: string | null;
   acted_by_display: string | null;
   acted_at: string | null;
@@ -1883,6 +1918,8 @@ export interface ApprovalCondition {
   responsible_display?: string;
   due_date?: string | null;
   expected_evidence?: string;
+  evidence_required?: boolean;
+  evidence_version?: number | null;
   evidence_document_display?: string;
   id: string;
   application: string;
@@ -2182,6 +2219,10 @@ export interface DashboardData {
   scope: "FILIALE" | "GROUPE";
   filters_applied?: Record<string, string>;
   credits: {
+    amounts_by_currency?: {
+      currency: string; requested: string | number | null; approved: string | number | null;
+      disbursed: string | number | null; pending: string | number | null;
+    }[];
     summary: {
       total: number;
       amount_requested: string | null;
@@ -2198,20 +2239,22 @@ export interface DashboardData {
       disbursement_pending_count?: number;
       disbursement_pending_amount?: string | null;
     };
-    by_status: { status: string; count: number; amount: string | null }[];
-    by_product: { product: string; count: number; amount: string | null }[];
+    by_status: { status: string; currency?: string; count: number; amount: string | null }[];
+    by_product: { product: string; currency?: string; count: number; amount: string | null }[];
     by_agency?: {
       agency_id: string;
       agency: string;
+      currency?: string;
       count: number;
       amount: string | null;
     }[];
-    monthly: { month: string; count: number; amount: string | number | null }[];
+    monthly: { month: string; count: number; amount: string | number | null; currency?: string | null }[];
     recent: {
       id: string;
       reference: string;
       client: string;
       product: string;
+      currency?: string;
       amount: string | null;
       status: string;
       created_at: string;
@@ -2282,10 +2325,11 @@ export interface DashboardData {
     conditions_pending: number;
   };
   risk: {
-    by_par_class: { par_class: string; count: number; amount: string | null }[];
-    by_stage?: { stage: string; count: number; amount: string | null }[];
+    by_par_class: { par_class: string; currency?: string; count: number; amount: string | null }[];
+    by_stage?: { stage: string; currency?: string; count: number; amount: string | null }[];
     open_cases?: number;
-    total_overdue: string | number;
+    total_overdue: string | number | null;
+    overdue_by_currency?: { currency: string; amount: string | number | null }[];
     followups_due?: number;
     pending_promises?: number;
     broken_promises_30d?: number;
@@ -2361,8 +2405,10 @@ export interface ContractTemplate {
   description: string;
   engine: "DOCX" | "XLSX";
   file: string;
-  applies_to: "ANY" | "INDIVIDUAL" | "CORPORATE";
+  applies_to: "ANY" | "INDIVIDUAL" | "CORPORATE" | "COMPANY" | "GROUP";
   applies_to_display: string;
+  surety_type: "ANY" | "PHYSICAL" | "MORAL";
+  required_variables: string[];
   product: string | null;
   product_label: string | null;
   amount_min: string | null;
@@ -2378,6 +2424,8 @@ export interface ApplicableTemplate {
   template: ContractTemplate;
   generated: boolean;
   generated_contract_id: string | null;
+  generated_contract_status: GeneratedContract["status"] | null;
+  generated_contract_requires_rectification?: boolean;
 }
 
 export interface GeneratedContract {
@@ -2391,6 +2439,7 @@ export interface GeneratedContract {
   status_display: string;
   signed_file: string | null;
   signed_at: string | null;
+  revision_reason?: string;
   notes: string;
   extra_values: Record<string, string>;
   created_by_name: string | null;
@@ -2865,7 +2914,7 @@ export interface LoanDetail {
   disbursed_at: string;
   first_due_date: string;
   status: string;
-  outstanding_principal?: string;
+  outstanding_principal?: string | null;
   collection_case_id?: string | null;
   financial_ops_frozen?: boolean;
   financial_ops_frozen_reason?: string;
@@ -2906,7 +2955,7 @@ export interface CollectionCase {
   next_due_date?: string | null;
   pending_promises_count?: number;
   guarantees_count?: number;
-  outstanding_principal?: string;
+  outstanding_principal?: string | null;
   can_operate?: boolean;
   can_comment?: boolean;
   financial_ops_frozen?: boolean;

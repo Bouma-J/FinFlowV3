@@ -9,6 +9,7 @@ from .models import DataScope, Delegation, MfaMethod, TenantRole, User, validate
 from .capabilities import CAPABILITIES
 from .services import (
     create_tenant_role,
+    validate_account_roles,
     validate_groups_for_tenant,
     validate_sod_role_assignment,
 )
@@ -290,14 +291,6 @@ class UserSerializer(serializers.ModelSerializer):
             if is_group and not attrs.get("is_staff", True):
                 pass  # autoriser désactivation staff groupe
         groups = attrs.get("groups")
-        if groups is not None:
-            tenant = attrs.get("tenant", getattr(self.instance, "tenant", None))
-            if tenant is not None:
-                try:
-                    validate_groups_for_tenant(tenant.id, groups)
-                    validate_sod_role_assignment(groups)
-                except ValueError as exc:
-                    raise serializers.ValidationError({"group_ids": str(exc)})
         from .services import groups_cover_whole_filiale
 
         held = groups if groups is not None else (
@@ -350,10 +343,9 @@ class UserSerializer(serializers.ModelSerializer):
         groups = attrs.get("groups")
         if groups is None and self.instance is not None:
             groups = list(self.instance.groups.all())
-        if tenant is not None and groups:
+        if groups:
             try:
-                validate_groups_for_tenant(tenant.pk, groups)
-                validate_sod_role_assignment(groups)
+                validate_account_roles(tenant.pk if tenant else None, groups)
             except ValueError as exc:
                 raise serializers.ValidationError({"group_ids": str(exc)})
         return attrs
@@ -525,11 +517,6 @@ class UserCreateSerializer(serializers.ModelSerializer):
                     attrs["agencies"] = [agency]
             groups = attrs.get("groups", [])
             if groups:
-                try:
-                    validate_groups_for_tenant(attrs["tenant"].id, groups)
-                    validate_sod_role_assignment(groups)
-                except ValueError as exc:
-                    raise serializers.ValidationError({"group_ids": str(exc)})
                 from .services import groups_cover_whole_filiale
 
                 if groups_cover_whole_filiale(groups):
@@ -542,6 +529,13 @@ class UserCreateSerializer(serializers.ModelSerializer):
             if attrs.get("agency") is not None or attrs.get("agencies"):
                 raise serializers.ValidationError({"agency": "Un utilisateur Groupe ne doit pas être rattaché à une agence."})
             attrs["data_scope"] = DataScope.TENANT
+        groups = attrs.get("groups", [])
+        if groups:
+            tenant = attrs.get("tenant")
+            try:
+                validate_account_roles(tenant.pk if tenant else None, groups)
+            except ValueError as exc:
+                raise serializers.ValidationError({"group_ids": str(exc)}) from exc
         return attrs
 
     def create(self, validated_data):
@@ -889,6 +883,7 @@ class MeSerializer(serializers.ModelSerializer):
 
 
 class DelegationSerializer(serializers.ModelSerializer):
+    status_display = serializers.CharField(source="status.label", read_only=True)
     is_currently_valid = serializers.BooleanField(read_only=True)
     delegator_display = serializers.SerializerMethodField()
     delegate_display = serializers.SerializerMethodField()
@@ -906,6 +901,7 @@ class DelegationSerializer(serializers.ModelSerializer):
             "end_date",
             "is_active",
             "is_currently_valid",
+            "status", "status_display",
             "max_amount", "product", "agency", "step_kind", "approval_required", "approved_by", "approved_at",
             "created_at",
         ]

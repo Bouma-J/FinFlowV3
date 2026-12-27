@@ -74,10 +74,12 @@ def test_kyc_to_setup(tenant_a, product_a, kind, figures, purpose):
                 client_type=kind, **figures,
             )
             details["opening_cash_balance"] = "0"
+            from apps.credits.analytics import monthly_contract_calendar
+            schedule = projection._compute_loan_schedule()
             details["cashflow"] = [
-                {"month": row["due_date"].strftime("%Y-%m"), "inflows": "200000", "outflows": "50000",
-                 "existing_service": "0", "new_service": str(row["total"])}
-                for row in projection._compute_loan_schedule()
+                {"month": month, "inflows": "200000", "outflows": "50000",
+                 "existing_service": "0", "new_service": str(due)}
+                for month, due in monthly_contract_calendar(schedule, projection._financial_schedule_origin).items()
             ]
         analysis = api.post("/api/v1/financial-analyses/", {
             "application": draft.data["id"], "is_reference": True, "recommendation": "FAVORABLE", **figures,
@@ -154,7 +156,11 @@ def test_negative_decision(tenant_a, client_a, product_a, outcome):
         app = _ready_application(tenant_a, client_a, product_a, reference="DEC", submitter=author)
         submit_application(app, author)
         task = ApprovalTask.objects.get(instance__object_id=app.pk)
-        process_decision(task, decider, outcome, comment="Complément de justificatif requis.")
+        from apps.catalog.models import RejectReason
+        reason = None
+        if outcome == "REJECTED":
+            reason = RejectReason.objects.create(tenant=tenant_a, code="JUSTIF", label="Justificatif insuffisant")
+        process_decision(task, decider, outcome, comment="Complément de justificatif requis.", reject_reason=reason)
         app.refresh_from_db()
         assert app.status == outcome
         assert not Loan.objects.filter(application=app).exists()

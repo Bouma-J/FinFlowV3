@@ -695,7 +695,7 @@ export function CollectionCaseDetailPage() {
             </div>
             <div>
               <dt>Capital restant dû</dt>
-              <dd>{formatMoney(c.outstanding_principal || "0")}</dd>
+              <dd>{c.outstanding_principal == null ? "À rapprocher" : formatMoney(c.outstanding_principal)}</dd>
             </div>
             <div>
               <dt>Prochaine échéance</dt>
@@ -911,7 +911,7 @@ export function CollectionCaseDetailPage() {
                       <SuretyEngagementActions
                         engagement={e}
                         canManage
-                        canContracts={false}
+                        allowContractChanges={false}
                         invalidateKeys={[["collection-case", id]]}
                       />
                     </div>

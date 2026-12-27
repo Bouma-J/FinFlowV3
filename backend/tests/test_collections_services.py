@@ -744,3 +744,15 @@ def test_dialogue_recommendation_emails_assigned_agent(
         assert "agent@filiale.test" in log.recipients
         assert "chef@filiale.test" not in log.recipients
         mock_send.assert_called()
+
+
+def test_unconfirmed_historical_loan_suspends_collection_and_reminders(tenant_a, product_a, client_a):
+    from apps.collections.services import refresh_loan_overdue
+    with tenant_context(tenant_a.pk):
+        loan, case = _overdue_loan(tenant_a, product_a, client_a, days=15, principal="3000", ref="A-RAPPROCHER")
+        loan.status = Loan.Status.CBS_REVIEW
+        loan.save(update_fields=["status"])
+        case.refresh_from_db()
+        assert refresh_loan_overdue(loan) == case
+        assert send_collection_reminder(case, channel="EMAIL", force=True)["status"] == "SKIPPED"
+        assert not NotificationLog.objects.filter(kind=NotificationLog.Kind.COLLECTION_REMINDER).exists()

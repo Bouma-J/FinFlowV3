@@ -4,7 +4,8 @@ Connecteurs vers les Core Banking Systems des filiales.
 Chaque filiale dispose d'un connecteur paramétrable indépendant. Les
 échanges sont journalisés (traçabilité, idempotence, reprise sur échec).
 """
-from django.db import models
+from django.core.exceptions import ValidationError
+from django.db import models, transaction
 
 from apps.common.models import TenantScopedModel
 
@@ -18,6 +19,11 @@ class CoreBankingConnector(TenantScopedModel):
         SFTP = "SFTP", "Échange SFTP"
         BATCH = "BATCH", "Fichier batch"
 
+    class ClientImportMode(models.TextChoices):
+        INHERIT = "INHERIT", "Suivre le mode du connecteur"
+        CBS = "CBS", "Rechercher les clients dans le CBS"
+        DISABLED = "DISABLED", "Saisie manuelle uniquement"
+
     name = models.CharField("nom", max_length=255)
     protocol = models.CharField(max_length=10, choices=Protocol.choices)
     base_url = models.CharField("URL d'accès", max_length=500, blank=True)
@@ -28,6 +34,10 @@ class CoreBankingConnector(TenantScopedModel):
     certificate_reference = models.CharField("réf. certificat", max_length=255, blank=True)
 
     is_active = models.BooleanField("actif", default=True)
+    client_import_mode = models.CharField(
+        "récupération des clients", max_length=10, choices=ClientImportMode.choices,
+        default=ClientImportMode.INHERIT,
+    )
     timeout_seconds = models.PositiveIntegerField("timeout (s)", default=30)
     max_retries = models.PositiveIntegerField("tentatives max", default=3)
 
@@ -43,6 +53,29 @@ class CoreBankingConnector(TenantScopedModel):
 
     def __str__(self):
         return f"{self.name} ({self.get_protocol_display()})"
+
+    def _check_active_connector(self):
+        if self.is_active and self.tenant_id and CoreBankingConnector.all_tenants.filter(
+            tenant_id=self.tenant_id, is_active=True
+        ).exclude(pk=self.pk).exists():
+            raise ValidationError({"is_active": "Un autre connecteur CBS est actif dans cette filiale. Désactivez-le avant d'activer celui-ci."})
+
+    def clean(self):
+        super().clean()
+        self._check_active_connector()
+
+    @transaction.atomic
+    def save(self, *args, **kwargs):
+        from apps.common.tenancy import get_current_tenant_id
+        from apps.tenants.models import Tenant
+
+        if not self.tenant_id:
+            self.tenant_id = get_current_tenant_id()
+        fields = kwargs.get("update_fields")
+        if self.tenant_id and (fields is None or {"is_active", "tenant", "tenant_id"}.intersection(fields)):
+            Tenant.objects.select_for_update().get(pk=self.tenant_id)
+            self._check_active_connector()
+        return super().save(*args, **kwargs)
 
     def get_auth_config_decrypted(self) -> dict:
         """auth_config avec mots de passe / tokens déchiffrés."""

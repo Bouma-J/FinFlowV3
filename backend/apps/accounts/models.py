@@ -296,10 +296,32 @@ class Delegation(models.Model):
     def __str__(self):
         return f"{self.delegator} → {self.delegate}"
 
+    class Status(models.TextChoices):
+        REVOKED = "REVOKED", "Révoquée"
+        EXPIRED = "EXPIRED", "Expirée"
+        INACTIVE_ACCOUNT = "INACTIVE_ACCOUNT", "Compte inactif"
+        PENDING = "PENDING", "Approbation requise"
+        SCHEDULED = "SCHEDULED", "Planifiée"
+        ACTIVE = "ACTIVE", "En cours"
+
+    @property
+    def status(self):
+        today = timezone.now().date()
+        if not self.is_active:
+            return self.Status.REVOKED
+        if self.end_date < today:
+            return self.Status.EXPIRED
+        if not self.delegator.is_active or not self.delegate.is_active:
+            return self.Status.INACTIVE_ACCOUNT
+        if self.approval_required and not self.approved_by_id:
+            return self.Status.PENDING
+        if self.start_date > today:
+            return self.Status.SCHEDULED
+        return self.Status.ACTIVE
+
     @property
     def is_currently_valid(self):
-        today = timezone.now().date()
-        return self.is_active and self.start_date <= today <= self.end_date and (not self.approval_required or self.approved_by_id is not None)
+        return self.status == self.Status.ACTIVE
 
 
 class TenantRole(models.Model):

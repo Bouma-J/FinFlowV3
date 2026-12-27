@@ -30,17 +30,35 @@ def _app(tenant, client, product, *, ref="D-AV"):
 
 
 def _record_monthly_plan(analysis):
+    from apps.credits.analytics import monthly_contract_calendar
     schedule = analysis._compute_loan_schedule()
-    service = {}
-    for payment in schedule:
-        month = payment["due_date"].isoformat()[:7]
-        service[month] = service.get(month, Decimal("0")) + payment["total"]
+    service = monthly_contract_calendar(schedule, analysis._financial_schedule_origin)
     analysis.analysis_details.update({
         "opening_cash_balance": "0",
         "cashflow": [{"month": month, "inflows": str(analysis.projected_monthly_inflows),
                       "outflows": "0", "new_service": str(due)} for month, due in service.items()],
     })
     analysis.save(update_fields=["analysis_details"])
+
+
+def test_loss_is_not_missing_turnover_and_incomplete_activity_stays_in_draft(tenant_a, product_a, client_a):
+    from apps.credits.serializers import FinancialAnalysisSerializer
+    with tenant_context(tenant_a.pk):
+        application = _app(tenant_a, client_a, product_a)
+        data = {
+            "application": application.pk, "individual_profile": "MIXTE", "salary_income": 250000,
+            "recommendation": "FAVORABLE", "is_reference": True,
+            "analysis_details": {"extra_activities": [{"label": "Commerce", "turnover": "100000"}]},
+        }
+        draft = FinancialAnalysisSerializer(data={**data, "is_draft": True})
+        assert draft.is_valid(), draft.errors
+        final = FinancialAnalysisSerializer(data=data)
+        assert not final.is_valid() and "charges" in str(final.errors)
+        data["analysis_details"]["extra_activities"][0]["expenses"] = "110000"
+        final = FinancialAnalysisSerializer(data=data)
+        assert final.is_valid(), final.errors
+        analysis = final.save(tenant=tenant_a)
+        assert assert_analysis_ready_for_submission(application) == analysis
 
 
 def test_draft_stays_out_of_the_reference_until_it_is_recorded(tenant_a, product_a, client_a):
@@ -259,8 +277,9 @@ def test_purpose_changes_the_required_test_without_a_new_form(tenant_a, product_
         application.save(update_fields=["purpose_type", "updated_at"])
         analysis.individual_profile = FinancialAnalysis.IndividualProfile.INDEPENDANT
         analysis.activity_turnover = Decimal("300000")
+        analysis.activity_expenses = Decimal("0")
         analysis.analysis_details = {"stress_assumptions": "Les ventes baissent."}
-        analysis.save(update_fields=["individual_profile", "activity_turnover", "analysis_details", "updated_at"])
+        analysis.save(update_fields=["individual_profile", "activity_turnover", "activity_expenses", "analysis_details", "updated_at"])
         with pytest.raises(WorkflowError, match="créances|stock"):
             assert_analysis_ready_for_submission(application)
 
@@ -463,6 +482,7 @@ def test_informal_service_skips_stock_delay_and_cash_until_goods_or_receivables(
             client_type="INDIVIDUAL",
             individual_profile=FinancialAnalysis.IndividualProfile.INDEPENDANT,
             activity_turnover=Decimal("300000"),
+            activity_expenses=Decimal("0"),
             analysis_details={
                 "last_purchase_date": "2026-10-01",
                 "cash_control_date": "2026-10-11",
@@ -518,6 +538,7 @@ def test_informal_dated_sales_count_as_the_sales_reconciliation(tenant_a, produc
             client_type="INDIVIDUAL",
             individual_profile=FinancialAnalysis.IndividualProfile.INDEPENDANT,
             activity_turnover=Decimal("300000"),
+            activity_expenses=Decimal("0"),
             analysis_details={
                 "receivable_delay_days": "0",
                 "analysis_period_start": "2026-10-01",

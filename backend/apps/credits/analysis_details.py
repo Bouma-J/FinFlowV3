@@ -247,6 +247,17 @@ PRODUCTION_COST_KEYS = ("material_cost", "direct_labor", "other_production_cost"
 MONEY = Decimal("0.01")
 
 
+def incomplete_activity(details):
+    for index, row in enumerate((details or {}).get("extra_activities") or [], 1):
+        if not isinstance(row, dict):
+            return f"Activité complémentaire {index} : ligne à corriger."
+        fields = (str(row.get("label") or "").strip(), row.get("turnover"), row.get("expenses"))
+        present = [value not in (None, "") for value in fields]
+        if any(present) and not all(present):
+            return f"Activité complémentaire {index} : renseignez le libellé, les recettes et les charges, y compris zéro."
+    return ""
+
+
 def iter_complete_extra_activities(details):
     """Recettes et charges des autres activités complètes."""
     rows = (details or {}).get("extra_activities") or []
@@ -258,7 +269,7 @@ def iter_complete_extra_activities(details):
         label = str(row.get("label") or "").strip()
         turnover = row.get("turnover")
         expenses = row.get("expenses")
-        if not label or (turnover in (None, "") and expenses in (None, "")):
+        if not label or turnover in (None, "") or expenses in (None, ""):
             continue
         yield _dec_amount(turnover), _dec_amount(expenses)
 

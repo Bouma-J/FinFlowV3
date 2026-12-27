@@ -1,4 +1,5 @@
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import ReadOnlyModelViewSet
@@ -25,9 +26,6 @@ from .serializers import (
 )
 
 logger = logging.getLogger("finflow")
-
-TENANT_HEADER = "HTTP_X_TENANT_ID"
-
 
 class NotificationLogViewSet(TenantScopedReadOnlyViewSet):
     queryset = NotificationLog.objects.all()
@@ -59,10 +57,6 @@ class TenantNotificationSettingsViewSet(TenantContextMixin, ReadOnlyModelViewSet
     def _resolve_tenant(self, request):
         tenant_id = get_current_tenant_id()
         if not tenant_id:
-            tenant_id = request.META.get(TENANT_HEADER) or None
-        if not tenant_id and getattr(request.user, "tenant_id", None):
-            tenant_id = request.user.tenant_id
-        if not tenant_id:
             return None
         return Tenant.objects.filter(pk=tenant_id).first()
 
@@ -81,6 +75,11 @@ class TenantNotificationSettingsViewSet(TenantContextMixin, ReadOnlyModelViewSet
             or user.has_perm("notifications.view_tenantnotificationsettings")
         )
 
+    def get_queryset(self):
+        if not self._can_view(self.request.user):
+            raise PermissionDenied("Droit insuffisant.")
+        return super().get_queryset().filter(tenant_id=get_current_tenant_id()).order_by("pk")
+
     @action(detail=False, methods=["get", "patch"])
     def current(self, request):
         tenant = self._resolve_tenant(request)
@@ -89,14 +88,12 @@ class TenantNotificationSettingsViewSet(TenantContextMixin, ReadOnlyModelViewSet
                 {"detail": "Sélectionnez une filiale pour paramétrer les alertes."},
                 status=400,
             )
-        prefs = TenantNotificationSettings.for_tenant(tenant)
-        if request.method == "GET":
-            if not self._can_view(request.user):
-                return Response({"detail": "Droit insuffisant."}, status=403)
-            return Response(self.get_serializer(prefs).data)
-
-        if not self._can_manage(request.user):
+        allowed = self._can_view if request.method in ("GET", "HEAD") else self._can_manage
+        if not allowed(request.user):
             return Response({"detail": "Droit insuffisant."}, status=403)
+        prefs = TenantNotificationSettings.for_tenant(tenant)
+        if request.method in ("GET", "HEAD"):
+            return Response(self.get_serializer(prefs).data)
 
         serializer = self.get_serializer(prefs, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -182,21 +179,13 @@ class TenantNotificationSettingsViewSet(TenantContextMixin, ReadOnlyModelViewSet
                 or "connection refused" in low
             ):
                 hint = (
-                    "Timeout réseau vers le serveur SMTP. Sur Windows, désactivez "
-                    "temporairement Avast/Norton « Mail Shield » (ou Web Shield), "
-                    "ou ajoutez une exclusion pour smtp.gmail.com ports 587/465. "
-                    "Vérifiez aussi que le pare-feu n'bloque pas les sorties SMTP."
+                    "Vérifiez le nom du serveur SMTP, le port et les règles de sortie "
+                    "depuis le serveur FinFlow."
                 )
             elif "unexpected_eof" in low or "ssl" in low or "certificate" in low:
                 hint = (
-                    "Erreur SSL : un antivirus (Avast Mail Shield) ou un proxy "
-                    "injecte souvent un certificat auto-signé. Solutions : "
-                    "1) désactiver temporairement le Mail Shield, "
-                    "2) exporter la CA Avast dans backend/certs/ca-bundle.crt "
-                    "puis rebuild, "
-                    "3) en démo locale : SMTP_SSL_VERIFY=0 dans le .env / "
-                    "docker-compose. Gmail : port 587 + TLS + mot de passe "
-                    "d'application (16 caractères)."
+                    "Vérifiez le nom du serveur, la correspondance du port avec TLS "
+                    "ou STARTTLS et la chaîne de certification approuvée par la filiale."
                 )
             elif (
                 "authentication" in low

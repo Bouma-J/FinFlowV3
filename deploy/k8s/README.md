@@ -67,8 +67,8 @@ kubectl apply -f deploy/k8s/10-backend.yaml
 kubectl apply -f deploy/k8s/20-worker-frontend.yaml
 ```
 
-La migration est un Job unique avant le déploiement web ; les pods backend ne
-lancent pas eux-mêmes les migrations en parallèle. La route `backend` est un
+Le Job exécute les migrations puis synchronise les packs de rôles de chaque
+filiale avant le déploiement web. Une erreur interrompt le Job. La route `backend` est un
 alias interne requis par `frontend/nginx.conf`.
 
 ## Mise à jour

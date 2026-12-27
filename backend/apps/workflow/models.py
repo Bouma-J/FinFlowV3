@@ -145,14 +145,17 @@ class WorkflowDefinition(TenantScopedModel):
 
     def specificity_score(self) -> int:
         """Plus le score est élevé, plus le circuit est ciblé (prioritaire)."""
-        score = 0
-        if self.min_amount is not None or self.max_amount is not None:
-            score += 2
-        if self.product_id is not None:
-            score += 2
-        elif self.product_category_id is not None:
-            score += 1
-        return score
+        amount_filter = self.min_amount is not None or self.max_amount is not None
+        if self.product_id:
+            return 4 + int(amount_filter)
+        if self.product_category_id:
+            return 2 + int(amount_filter)
+        return int(amount_filter)
+
+    def matches_credit_currency(self, currency):
+        # Un circuit produit utilise la devise de ce produit. Un circuit partagé
+        # s'exprime dans la devise de la filiale, y compris ses seuils d'étape.
+        return not currency or currency == (self.product.currency if self.product_id else self.tenant.currency)
 
 
 class ApprovalStep(TenantScopedModel):
@@ -371,6 +374,8 @@ class ApprovalCondition(TenantScopedModel):
     stage = models.CharField("stade de contrôle", max_length=20, choices=Stage.choices, default=Stage.APPROVAL)
     due_date = models.DateField("date limite", null=True, blank=True)
     expected_evidence = models.CharField("justificatif attendu", max_length=500, blank=True)
+    evidence_required = models.BooleanField("pièce obligatoire", default=False)
+    evidence_version = models.PositiveIntegerField("version présentée", null=True, blank=True)
     responsible = models.ForeignKey(
         "accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="assigned_credit_conditions",
     )

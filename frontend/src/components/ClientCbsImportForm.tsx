@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 import {
   Building2,
   Search,
@@ -10,6 +10,7 @@ import { useMemo, useState, type FormEvent } from "react";
 
 import { api } from "@/api/client";
 import type { Client } from "@/api/types";
+import { ClientForm, type CbsClientDraft } from "@/components/ClientForm";
 
 type ClientType = "INDIVIDUAL" | "CORPORATE";
 type Criterion =
@@ -27,6 +28,8 @@ type CbsIssue = {
 
 export type CbsPreview = {
   client_type?: ClientType;
+  lookup_source?: string;
+  form_initial: CbsClientDraft["initial"];
   missing_required?: CbsIssue[];
   can_import?: boolean;
   import_block_message?: string;
@@ -43,6 +46,8 @@ export type CbsPreview = {
   num_ordre?: string;
   birth_date?: string;
   birth_place?: string;
+  birth_city?: string;
+  birth_country?: string;
   civility?: string;
   marital_status?: string;
   spouse_name?: string;
@@ -196,11 +201,11 @@ export function ClientCbsImportForm({
   onSuccess: (client: Client) => void;
   onCancel: () => void;
 }) {
-  const qc = useQueryClient();
   const [clientType, setClientType] = useState<ClientType>("INDIVIDUAL");
   const [criterion, setCriterion] = useState<Criterion>("code_adherent");
   const [query, setQuery] = useState("");
   const [preview, setPreview] = useState<CbsPreview | null>(null);
+  const [editing, setEditing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const isCorporate = clientType === "CORPORATE";
@@ -236,39 +241,20 @@ export function ClientCbsImportForm({
     },
   });
 
-  const save = useMutation({
-    mutationFn: async () => {
-      const { data } = await api.post<Client & { kyc_alert?: boolean }>(
-        "/clients/cbs-import/",
-        {
-          ...payload(),
-          code_adherent:
-            (criterion === "code_adherent" ? query.trim() : "") ||
-            preview?.code_adherent,
-        },
-      );
-      return data;
-    },
-    onSuccess: (client) => {
-      qc.invalidateQueries({ queryKey: ["clients"] });
-      onSuccess(client);
-    },
-    onError: (err) => setError(apiError(err)),
-  });
-
   function onLookup(e: FormEvent) {
     e.preventDefault();
     if (!query.trim()) {
       setError(`Saisissez un ${current.label.toLowerCase()}.`);
       return;
     }
-    lookup.mutate();
+    if (!lookup.isPending) lookup.mutate();
   }
 
   function resetSearch() {
     setPreview(null);
     setError(null);
     setQuery("");
+    setEditing(false);
   }
 
   function chooseType(value: ClientType) {
@@ -295,7 +281,9 @@ export function ClientCbsImportForm({
         ["first_name", "Prénoms", preview.first_name],
         ["civility", "Civilité", preview.civility],
         ["birth_date", "Date de naissance", preview.birth_date],
-        ["birth_place", "Lieu de naissance", preview.birth_place],
+        ["birth_place", "Lieu déclaré au CBS", preview.birth_place],
+        ["birth_city", "Ville ou commune de naissance", preview.birth_city],
+        ["birth_country", "Pays de naissance", preview.birth_country],
         ["marital_status", "Statut matrimonial", preview.marital_status],
         ["spouse_name", "Conjoint", preview.spouse_name],
         ["num_piece_identite", "Pièce d'identité", preview.num_piece_identite],
@@ -333,6 +321,21 @@ export function ClientCbsImportForm({
       ] as const)
     : [];
 
+  if (editing && preview?.form_initial) {
+    return <ClientForm
+      imported={{
+        initial: preview.form_initial,
+        identifiers: {
+          ...payload(),
+          code_adherent: preview.code_adherent || (criterion === "code_adherent" ? query.trim() : ""),
+          ...(preview.lookup_source && { lookup_source: preview.lookup_source }),
+        },
+      }}
+      onSuccess={onSuccess}
+      onCancel={resetSearch}
+    />;
+  }
+
   return (
     <div className="cbs-import">
       <form className="cbs-search" onSubmit={onLookup} aria-label="Recherche CBS">
@@ -344,6 +347,7 @@ export function ClientCbsImportForm({
           <button
             type="button"
             className={clientType === "INDIVIDUAL" ? "is-on" : undefined}
+            disabled={lookup.isPending}
             onClick={() => chooseType("INDIVIDUAL")}
           >
             <UserRound size={15} />
@@ -352,6 +356,7 @@ export function ClientCbsImportForm({
           <button
             type="button"
             className={clientType === "CORPORATE" ? "is-on" : undefined}
+            disabled={lookup.isPending}
             onClick={() => chooseType("CORPORATE")}
           >
             <Building2 size={15} />
@@ -368,7 +373,7 @@ export function ClientCbsImportForm({
               setPreview(null);
               setError(null);
             }}
-            disabled={Boolean(preview)}
+            disabled={Boolean(preview) || lookup.isPending}
           >
             {criteria.map((c) => (
               <option key={c.value} value={c.value}>
@@ -382,10 +387,11 @@ export function ClientCbsImportForm({
           <Search size={16} />
           <input
             type="search"
+            aria-label={current.label}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={current.placeholder}
-            disabled={Boolean(preview)}
+            disabled={Boolean(preview) || lookup.isPending}
             autoFocus
           />
           {query && !preview && (
@@ -393,6 +399,7 @@ export function ClientCbsImportForm({
               type="button"
               className="cbs-search-clear"
               aria-label="Effacer"
+              disabled={lookup.isPending}
               onClick={() => setQuery("")}
             >
               <X size={14} />
@@ -423,6 +430,9 @@ export function ClientCbsImportForm({
               <TriangleAlert size={18} />
               <span>{blockMessage}</span>
             </div>
+          )}
+          {!preview.form_initial && canImport && (
+            <p className="form-error">La fiche KYC n’a pas pu être préremplie. Relancez la recherche ou choisissez la saisie manuelle.</p>
           )}
           {preview.kyc_alert && canImport && (
             <div className="notice-warning">
@@ -456,10 +466,10 @@ export function ClientCbsImportForm({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={save.isPending || !canImport}
-              onClick={() => save.mutate()}
+              disabled={!canImport || !preview.form_initial}
+              onClick={() => setEditing(true)}
             >
-              {save.isPending ? "Enregistrement…" : "Enregistrer le client"}
+              Compléter la fiche KYC
             </button>
             <button type="button" className="btn btn-ghost" onClick={resetSearch}>
               Nouvelle recherche

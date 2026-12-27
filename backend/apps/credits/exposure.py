@@ -10,7 +10,7 @@ from .amounts import reference_amount
 from .exposure_models import BorrowerGroup, CreditExposureObservation
 from .models import CreditApplication, Loan
 
-PENDING_STATUSES = {"SUBMITTED", "IN_APPROVAL", "APPROVED", "CONTRACT_GENERATED", "DISBURSEMENT_PENDING"}
+PENDING_STATUSES = {"SUBMITTED", "IN_APPROVAL", "APPROVED", "CONTRACT_GENERATED", "DISBURSEMENT_PENDING", "CBS_PENDING", "CBS_REVIEW"}
 
 
 def evidence_matches_client(observation):

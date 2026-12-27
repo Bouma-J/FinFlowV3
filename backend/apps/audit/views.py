@@ -15,7 +15,7 @@ class AuditLogViewSet(TenantScopedReadOnlyViewSet):
 
     def get_queryset(self):
         qs = AuditLog.objects.select_related("user", "tenant")
-        if not is_group_context():
-            tenant_id = get_current_tenant_id()
-            qs = qs.filter(tenant_id=tenant_id) if tenant_id else qs.none()
-        return qs
+        tenant_id = get_current_tenant_id()
+        if tenant_id:
+            return qs.filter(tenant_id=tenant_id)
+        return qs if is_group_context() else qs.none()

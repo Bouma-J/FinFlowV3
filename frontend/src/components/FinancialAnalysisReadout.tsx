@@ -113,17 +113,23 @@ function paymentDelayRows(
 function ExtraActivities({
   details,
   currency,
+  weight,
 }: {
   details: FinancialAnalysis["analysis_details"];
   currency: string;
+  weight: number | null;
 }) {
   const rows = detailRows(details, "extra_activities").flatMap((row, index) => {
     const label = String(row.label || "").trim();
     const turnover = row.turnover;
     const expenses = row.expenses;
     if (!label || ((turnover == null || turnover === "") && (expenses == null || expenses === ""))) return [];
-    const net = (numeric(turnover) || 0) - (numeric(expenses) || 0);
-    return [<div key={`activity-${index}`}><dt>{label}</dt><dd>{formatMoney(net, currency)}</dd></div>];
+    const sales = numeric(turnover);
+    const costs = numeric(expenses);
+    const net = sales != null && costs != null ? sales - costs : null;
+    const retained = net == null ? null : net <= 0 ? net : weight == null ? null : net * weight / 100;
+    const amount = (value: number | null) => value == null ? "À renseigner" : formatMoney(value, currency);
+    return [<div key={`activity-${index}`}><dt>{label}</dt><dd>Recettes {amount(sales)} · Charges {amount(costs)} · Marge {amount(net)} · Revenu retenu sur la période {amount(retained)}</dd></div>];
   });
   if (rows.length === 0) return null;
   return <dl className="def-list two">{rows}</dl>;
@@ -955,7 +961,7 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
     )}
     <ExtraMoneyLines details={a.analysis_details} name="activity_extra_charges" currency={currency} />
     {paymentDelayRows(a.analysis_details, paymentCycle)}
-    <ExtraActivities details={a.analysis_details} currency={currency} />
+    <ExtraActivities details={a.analysis_details} currency={currency} weight={numeric(a.metrics?.income_weight)} />
     <Note label="Commentaire sur l'activité" text={a.activity_comment || ""} />
     <Note label="Qualité des créances" text={detailText("receivables_quality")} />
     {alert(purchaseAlert, "Les achats retenus s'écartent de plus de 10 % des achats déclarés, ramenés au mois.")}

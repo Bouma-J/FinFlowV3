@@ -19,7 +19,7 @@ from apps.common.storage_urls import (
 from apps.common.tenancy import get_current_tenant_id
 from apps.common.viewsets import AgencyScopedMixin, AgencyScopedViewSet
 
-from .cbs_services import import_client_from_cbs, preview_client_from_cbs
+from .cbs_services import import_client_from_cbs, preview_client_from_cbs, preview_form_initial
 from .models import Client
 from .serializers import ClientListSerializer, ClientSerializer
 
@@ -81,8 +81,9 @@ class ClientViewSet(AgencyScopedViewSet):
         "files": ["clients.view_client"],
         "cbs_preview": ["clients.add_client"],
         "cbs_import": ["clients.add_client"],
-        "form_configuration": ["clients.view_client"],
+        "creation_options": ["clients.add_client"],
     }
+    action_any_perms = {"form_configuration": ["clients.view_client", "clients.add_client"]}
     filterset_fields = ["client_type", "kyc_status", "agency", "is_active", "city"]
     search_fields = [
         "reference", "first_name", "last_name", "company_name",
@@ -102,6 +103,8 @@ class ClientViewSet(AgencyScopedViewSet):
             raise ValidationError("Sélectionnez une filiale.")
         if request.query_params.get("application"):
             from .compliance import dossier_configuration
+            if not request.user.has_perm("clients.view_client"):
+                raise PermissionDenied("Le contexte d’un dossier existant nécessite le droit de consulter le client.")
             return Response(dossier_configuration(request, request.query_params.get("client"), request.query_params["application"]))
         client_type = request.query_params.get("client_type", "INDIVIDUAL")
         if client_type not in Client.ClientType.values:
@@ -114,8 +117,12 @@ class ClientViewSet(AgencyScopedViewSet):
                 valid = False
             if not valid or not user_has_agency_access(request.user, agency_id):
                 raise PermissionDenied("Agence hors de votre périmètre.")
-        return Response(resolve_context(tenant_id, {"product": "", "agency": str(agency_id or ""),
-                                                    "client_type": client_type, "individual_profile": ""}, resolve_conventions=False))
+        configuration = resolve_context(tenant_id, {"product": "", "agency": str(agency_id or ""),
+                                                    "client_type": client_type, "individual_profile": ""}, resolve_conventions=False)
+        if not request.user.has_perm("clients.view_client"):
+            return Response({"kyc": configuration["kyc"], "references": configuration["references"],
+                             "forms": {"client_fields": configuration["forms"]["client_fields"]}})
+        return Response(configuration)
 
     # Consultation ouverte à toute la filiale (si droit view_client).
     TENANT_READ_ACTIONS = frozenset({"list", "retrieve", "photo", "files"})
@@ -251,8 +258,23 @@ class ClientViewSet(AgencyScopedViewSet):
             tenant_id=tenant_id, data=request.data or {}
         )
         # Ne pas renvoyer le raw volumineux à l'UI sauf besoin debug.
+        initial = preview_form_initial(preview, tenant_id, request.user)
         payload = {k: v for k, v in preview.items() if k != "raw"}
+        payload["form_initial"] = initial
         return Response(payload)
+
+    @action(detail=False, methods=["get"], url_path="creation-options")
+    def creation_options(self, request):
+        """Renvoie le mode accessible pour cette filiale sans exposer le connecteur."""
+        from apps.common.scoped import require_tenant_id
+        from apps.corebanking.services import CoreBankingError, client_lookup_mode, resolve_active_connector
+
+        tenant_id = require_tenant_id()
+        try:
+            mode = client_lookup_mode(resolve_active_connector(tenant_id))
+        except CoreBankingError:
+            mode = None
+        return Response({"cbs_import_enabled": mode is not None, "cbs_mode": mode})
 
     @action(detail=False, methods=["post"], url_path="cbs-import")
     def cbs_import(self, request):
@@ -272,6 +294,7 @@ class ClientViewSet(AgencyScopedViewSet):
             tenant_id=tenant_id,
             user=request.user,
             data=request.data or {},
+            request=request,
         )
         data = ClientSerializer(client, context={"request": request}).data
         data["kyc_alert"] = bool(preview.get("kyc_alert"))

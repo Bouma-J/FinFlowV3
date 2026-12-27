@@ -62,7 +62,7 @@ def active_profiles(tenant_id, *, at=None):
     now = at or timezone.now()
     candidates = ConfigurationProfile.all_tenants.filter(
         tenant_id=tenant_id, status__in=["PUBLISHED", "RETIRED"],
-    ).filter(Q(effective_from__lte=now) | Q(status="RETIRED", retired_at__lte=now)).order_by("code", "-effective_from", "-version")
+    ).filter(Q(effective_from__lte=now) | Q(status="RETIRED", retired_at__lte=now)).order_by("code", "-version")
     latest = {}
     for profile in candidates:
         latest.setdefault(profile.code, profile)
@@ -148,6 +148,9 @@ def application_configuration(application, *, individual_profile=None):
         result.setdefault("pricing", pricing_defaults(getattr(application, "product", None)))
         result["origins"].setdefault("pricing", {key: "Tarification historique" for key in result["pricing"]})
         result["frozen"] = True
+        if "require_independent_document_verifier" not in result["policy"]:
+            result["policy"]["require_independent_document_verifier"] = False
+            result["origins"]["policy"]["require_independent_document_verifier"] = "Règle historique conservée"
         # L'organisation de l'exécution suit toujours la décision de gestion courante.
         current = resolve_context(application.tenant_id, result["context"], resolve_conventions=False)
         for key in OPERATIONAL_POLICY_KEYS:

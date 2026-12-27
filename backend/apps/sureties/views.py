@@ -1,14 +1,18 @@
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Prefetch, Sum
+from django.db.models.deletion import ProtectedError
 from rest_framework import status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
-from apps.common.access import apply_related_data_scope
+from apps.common.access import apply_data_scope, apply_related_data_scope
 from apps.common.list_filters import query_param
+from apps.common.tenancy import get_current_tenant_id
 from apps.common.viewsets import AgencyScopedViewSet
+from apps.contracts.access import visible_contract_applications
 from apps.contracts.serializers import (
+    ContractRevisionSerializer,
     GeneratedContractSerializer,
     SignedContractUploadSerializer,
 )
@@ -20,6 +24,7 @@ from .serializers import (
     SuretySerializer,
 )
 from .services import (
+    active_surety_templates,
     call_engagement,
     generate_engagement_contract,
     release_engagement,
@@ -27,7 +32,17 @@ from .services import (
 )
 
 
-class SuretyViewSet(AgencyScopedViewSet):
+class ProtectContractHistoryOnDelete:
+    def perform_destroy(self, instance):
+        try:
+            super().perform_destroy(instance)
+        except ProtectedError as exc:
+            raise ValidationError(
+                "Suppression impossible. Les actes signés ou historisés doivent rester rattachés à la caution."
+            ) from exc
+
+
+class SuretyViewSet(ProtectContractHistoryOnDelete, AgencyScopedViewSet):
     queryset = Surety.objects.select_related("agency").all()
     serializer_class = SuretySerializer
     filterset_fields = ["surety_type", "is_active", "agency"]
@@ -46,22 +61,22 @@ class SuretyViewSet(AgencyScopedViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        if self.action == "list":
-            return qs.prefetch_related(
-                "engagements__application__client",
-            )
-        return qs.prefetch_related(
-            "engagements__application__client",
-            "engagements__generated_contracts",
-            "phones",
-            "documents",
+        engagements = SuretyEngagement.objects.filter(
+            tenant_id=get_current_tenant_id(),
+            application__in=visible_contract_applications(self.request.user),
+        ).select_related("application__client", "surety")
+        qs = qs.prefetch_related(
+            Prefetch("engagements", queryset=engagements, to_attr="visible_engagements")
         )
+        if self.action == "list":
+            return qs
+        return qs.prefetch_related("phones", "documents")
 
 
-class SuretyEngagementViewSet(AgencyScopedViewSet):
+class SuretyEngagementViewSet(ProtectContractHistoryOnDelete, AgencyScopedViewSet):
     queryset = SuretyEngagement.objects.select_related(
         "surety", "application", "application__client"
-    ).prefetch_related("generated_contracts")
+    )
     serializer_class = SuretyEngagementSerializer
     filterset_fields = ["surety", "application", "status", "engagement_type"]
     agency_field = ""
@@ -77,7 +92,9 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
     def get_queryset(self):
         qs = super(AgencyScopedViewSet, self).get_queryset()
         user = self.request.user
-        if user and user.is_authenticated:
+        if self.action in {"generate_contract", "upload_signed", "contract_templates"}:
+            qs = qs.filter(application__in=visible_contract_applications(user))
+        else:
             qs = apply_related_data_scope(qs, user, "application__agency")
         client = query_param(self.request, "client")
         if client:
@@ -89,14 +106,22 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
 
         if application is None:
             return
+        qs = type(application).objects.filter(pk=application.pk, tenant_id=get_current_tenant_id())
+        if not apply_data_scope(qs, self.request.user).exists():
+            raise ValidationError({"application": "Dossier introuvable dans votre périmètre."})
         if not can_attach_collateral(application, self.request.user):
             raise ValidationError(
                 "Impossible de rattacher ou modifier une caution sur un "
                 f"dossier « {application.get_status_display()} »."
             )
 
-    def _check_ceiling(self, surety, amount, engagement_id=None):
-        locked = Surety.objects.select_for_update().get(pk=surety.pk)
+    def _check_ceiling(self, surety, amount, engagement_id=None, *, new_exposure=True):
+        qs = Surety.objects.select_for_update().filter(pk=surety.pk, tenant_id=get_current_tenant_id())
+        locked = apply_data_scope(qs, self.request.user).first()
+        if locked is None:
+            raise ValidationError({"surety": "Caution introuvable dans votre périmètre."})
+        if not locked.is_active and new_exposure:
+            raise ValidationError({"surety": "Une caution inactive ne peut pas prendre de nouvel engagement."})
         if locked.commitment_ceiling:
             others = locked.engagements.exclude(pk=engagement_id).filter(
                 status__in=(SuretyEngagement.Status.ACTIVE, SuretyEngagement.Status.CALLED)
@@ -126,8 +151,12 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
             "surety", serializer.instance.surety
         )
         previous = serializer.instance
+        if previous.application_id != application.pk:
+            self._assert_application_allows_collateral(previous.application)
         if previous.status != SuretyEngagement.Status.RELEASED:
-            self._check_ceiling(surety, amount, previous.pk)
+            self._check_ceiling(surety, amount, previous.pk, new_exposure=surety.pk != previous.surety_id or amount > previous.amount)
+        elif (amount, surety.pk, application.pk) != (previous.amount, previous.surety_id, previous.application_id):
+            raise ValidationError("Un engagement libéré conserve son montant, sa caution et son dossier.")
         if (amount != previous.amount or surety.pk != previous.surety_id
             or application.pk != previous.application_id
             or serializer.validated_data.get("engagement_type", previous.engagement_type) != previous.engagement_type):
@@ -159,35 +188,33 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
     @action(detail=True, methods=["get"])
     def contract_templates(self, request, pk=None):
         """Modèles SURETY applicables au dossier de l'engagement."""
-        from apps.contracts.models import ContractCategory, ContractTemplate
         from apps.contracts.serializers import ContractTemplateSerializer
 
         engagement = self.get_object()
-        application = engagement.application
-        result = []
-        for tpl in ContractTemplate.objects.filter(
-            is_active=True, category=ContractCategory.SURETY
-        ).order_by("ordering", "name"):
-            if tpl.applies_to_application(application):
-                result.append(
-                    ContractTemplateSerializer(
-                        tpl, context=self.get_serializer_context()
-                    ).data
-                )
-        return Response(result)
+        return Response(ContractTemplateSerializer(
+            active_surety_templates(engagement), many=True, context=self.get_serializer_context()
+        ).data)
 
     @action(detail=True, methods=["post"])
     def generate_contract(self, request, pk=None):
         engagement = self.get_object()
+        revision = ContractRevisionSerializer(data=request.data)
+        revision.is_valid(raise_exception=True)
+        replaces = revision.validated_data.get("replaces")
+        reason = revision.validated_data["revision_reason"]
+        signatory_ids = [str(key) for key in revision.validated_data.get("signatory_ids", [])]
+        surety_signatory_ids = [str(key) for key in revision.validated_data.get("surety_signatory_ids", [])]
         template_id = request.data.get("template")
-        extra_values = request.data.get("extra_values") or {}
+        extra_values = request.data.get("extra_values", {})
         if isinstance(extra_values, str):
             import json
 
             try:
-                extra_values = json.loads(extra_values or "{}")
-            except json.JSONDecodeError:
-                extra_values = {}
+                extra_values = json.loads(extra_values)
+            except json.JSONDecodeError as exc:
+                raise ValidationError({"extra_values": "Les valeurs manuelles doivent former un objet JSON valide."}) from exc
+        if not isinstance(extra_values, dict):
+            raise ValidationError({"extra_values": "Fournissez les valeurs manuelles sous forme d’objet."})
 
         sync = str(request.query_params.get("sync", "")).lower() in (
             "1",
@@ -195,13 +222,23 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
             "yes",
         )
         if not sync:
+            from apps.contracts.context import build_context
+            from apps.contracts.rendering import inspect_contract
             from apps.contracts.tasks import generate_contract_task
+            from apps.contracts.versions import validate_contract_revision
             from apps.sureties.services import _pick_surety_template
 
             template = _pick_surety_template(
-                engagement.application,
+                engagement,
                 str(template_id) if template_id else None,
             )
+            validate_contract_revision(engagement.application, template, engagement, request.user, replaces, reason)
+            context = build_context(
+                engagement.application, extra_values, template=template, primary_engagement=engagement,
+                signatory_ids=signatory_ids,
+                surety_signatory_ids=surety_signatory_ids,
+            )
+            inspect_contract(template, context)
             task = generate_contract_task.delay(
                 str(engagement.application_id),
                 str(template.id),
@@ -209,6 +246,10 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
                 extra_values,
                 str(engagement.tenant_id or engagement.application.tenant_id),
                 str(engagement.id),
+                str(replaces) if replaces else None,
+                reason,
+                signatory_ids=signatory_ids,
+                surety_signatory_ids=surety_signatory_ids,
             )
             from apps.common.scoped import track_async_task
 
@@ -227,6 +268,10 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
             user=request.user,
             template_id=str(template_id) if template_id else None,
             extra_values=extra_values,
+            replaces=replaces,
+            revision_reason=reason,
+            signatory_ids=signatory_ids,
+            surety_signatory_ids=surety_signatory_ids,
         )
         return Response(
             GeneratedContractSerializer(
@@ -238,13 +283,12 @@ class SuretyEngagementViewSet(AgencyScopedViewSet):
     @action(detail=True, methods=["post"])
     def upload_signed(self, request, pk=None):
         engagement = self.get_object()
-        serializer = SignedContractUploadSerializer(data=request.data)
+        serializer = SignedContractUploadSerializer(data=request.data, context=self.get_serializer_context())
         serializer.is_valid(raise_exception=True)
         gc = upload_engagement_signed_contract(
             engagement,
-            signed_file=serializer.validated_data["signed_file"],
             user=request.user,
-            notes=serializer.validated_data.get("notes", ""),
+            **serializer.validated_data,
         )
         return Response(
             GeneratedContractSerializer(

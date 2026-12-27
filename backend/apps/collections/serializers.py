@@ -66,7 +66,22 @@ class RepaymentSerializer(serializers.ModelSerializer):
         return repayment
 
 
-class CollectionActionSerializer(serializers.ModelSerializer):
+class CaseRecordSerializer(serializers.ModelSerializer):
+    def validate_case(self, case):
+        from apps.common.tenancy import get_current_tenant_id
+        from .access import scoped_collection_cases
+
+        if self.instance is not None and self.instance.case_id != case.pk:
+            raise serializers.ValidationError("Le dossier de recouvrement d’une écriture ne peut pas être modifié.")
+        qs = CollectionCase.objects.filter(tenant_id=get_current_tenant_id(), pk=case.pk)
+        if self.context.get("request") is not None:
+            qs = scoped_collection_cases(qs, _request_user(self))
+        if not qs.exists():
+            raise serializers.ValidationError("Dossier introuvable dans votre périmètre.")
+        return case
+
+
+class CollectionActionSerializer(CaseRecordSerializer):
     action_type_display = serializers.CharField(
         source="get_action_type_display", read_only=True
     )
@@ -157,7 +172,12 @@ class CollectionActionSerializer(serializers.ModelSerializer):
         return action
 
 
-class PaymentPromiseSerializer(serializers.ModelSerializer):
+class PaymentPromiseSerializer(CaseRecordSerializer):
+    def validate_amount(self, value):
+        if value <= 0:
+            raise serializers.ValidationError("Une promesse de paiement doit porter sur un montant strictement positif.")
+        return value
+
     status_display = serializers.CharField(
         source="get_status_display", read_only=True
     )
@@ -182,7 +202,7 @@ class PaymentPromiseSerializer(serializers.ModelSerializer):
         return can_edit_authored(_request_user(self), obj)
 
 
-class CollectionDialogueMessageSerializer(serializers.ModelSerializer):
+class CollectionDialogueMessageSerializer(CaseRecordSerializer):
     kind_display = serializers.CharField(source="get_kind_display", read_only=True)
     created_by_name = serializers.SerializerMethodField()
     can_edit = serializers.SerializerMethodField()
@@ -908,7 +928,7 @@ class CollectionCaseSerializer(CollectionCaseListSerializer):
     def get_outstanding_principal(self, obj):
         from .services import outstanding_principal
 
-        return outstanding_principal(obj.loan)
+        return None if obj.loan.status == "CBS_REVIEW" else outstanding_principal(obj.loan)
 
     def get_repayments(self, obj):
         qs = obj.loan.repayments.select_related("created_by").all().order_by(

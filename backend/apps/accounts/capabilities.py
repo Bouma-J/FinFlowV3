@@ -97,7 +97,7 @@ def user_has_capability(user, code):
 
 
 def is_tenant_administrator(user):
-    """Administrateur filiale : tous les droits d'action dans sa filiale."""
+    """Indique si le compte possède la capacité d'administration de la filiale."""
     return user_has_capability(user, TENANT_ADMIN)
 
 

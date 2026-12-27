@@ -13,42 +13,52 @@ def is_demo_product_code(value):
 
 
 def resolve_application_cbs(application, *, connector=None):
-    from apps.corebanking.services import CoreBankingError, resolve_active_connector
+    from django.conf import settings
+    from apps.corebanking.services import CoreBankingError, resolve_active_connector, valid_lookup_url
+    from apps.corebanking.disbursement import execution_mode, target_fingerprint
     from .cbs_resolve import resolve_ref, resolve_financing_object_cbs, resolve_repayment_cbs
     from .models import RepaymentMethod
 
     tid = application.tenant_id
+    route_error = ""
     if connector is None:
         try:
             connector = resolve_active_connector(tid)
-        except CoreBankingError:
-            connector = None
+        except CoreBankingError as exc:
+            route_error = str(exc)
     rules = (connector.mapping_rules or {}) if connector else {}
     disb = rules.get("disbursement") or {}
     defaults = disb.get("defaults") or {}
-    requires_real = bool(connector and not rules.get("force_simulate") and str(disb.get("mode", "CBS")).upper() != "LOCAL")
+    mode = execution_mode(connector)
+    requires_real = mode == "CBS"
     live = bool(connector and connector.is_active and connector.protocol == "REST"
-                and connector.base_url.strip() and not rules.get("force_simulate")
-                and str(disb.get("mode") or "CBS").upper() == "CBS")
+                and valid_lookup_url(connector.base_url) and requires_real
+                and (not rules.get("force_simulate") or disb.get("execution_mode") == "CBS"))
     errors = []
 
     def error(field, message):
         errors.append({"field": field, "message": message})
 
     if connector is None:
-        error("connector", "Aucun connecteur CBS actif pour cette filiale.")
+        error("connector", route_error)
+    elif mode == "UNCONFIGURED":
+        error("connector", "Le canal de décaissement de la filiale doit être configuré.")
     elif str(connector.tenant_id) != str(tid):
         error("connector", "Le connecteur CBS appartient à une autre filiale.")
+    elif mode == "SIMULATED" and not getattr(settings, "ALLOW_SIMULATED_CBS_SETUP", False):
+        error("connector", "Le simulateur de décaissement est désactivé. Sélectionnez un décaissement local ou CBS dans les paramètres de la filiale.")
     if requires_real and not live:
         error("connector", "La mise en place réelle exige un connecteur REST actif avec une URL CBS.")
 
     period = resolve_ref(LoanPeriodicity, tid, application.periodicity or "")
     curr = resolve_ref(Currency, tid, application.currency or "")
     mechanism = resolve_ref(RepaymentMethod, tid, application.repayment_mechanism or "")
-    if not period.get("cbs_code"):
+    if mode != "LOCAL" and not period.get("cbs_code"):
         error("periodicity", "Sélectionnez une périodicité active importée du CBS.")
-    if not curr.get("cbs_code"):
+    if mode != "LOCAL" and not curr.get("cbs_code"):
         error("currency", "Sélectionnez une devise active importée du CBS.")
+    if requires_real and application.repayment_mechanism == "BULLET" and disb.get("bullet_periods_confirmed") is not True:
+        error("repayment_mechanism", "Crédit in fine : confirmez sur le connecteur que Perfect interprète le nombre de périodes comme la durée jusqu’au paiement unique.")
     if live and not mechanism.get("cbs_code"):
         error("repayment_mechanism", "Sélectionnez un mécanisme d'amortissement actif avec son identifiant CBS (idProduitRemb).")
 
@@ -56,7 +66,7 @@ def resolve_application_cbs(application, *, connector=None):
     selected = getattr(application, "financing_object_id", None)
     if selected:
         obj = FinancingObject.all_tenants.filter(pk=selected, tenant_id=tid, is_active=True).exclude(cbs_code="").first()
-        if not obj:
+        if not obj and mode != "LOCAL":
             error("financing_object", "L'objet CBS sélectionné est absent, inactif ou hors filiale.")
     else:
         # Compatibilité des anciens dossiers : uniquement une correspondance
@@ -136,9 +146,9 @@ def resolve_application_cbs(application, *, connector=None):
             break
     if not manager:
         manager = str(defaults.get("idGestionnaire") or "").strip()
-    if not point or (live and not ServicePoint.all_tenants.filter(tenant_id=tid, cbs_code=point, is_active=True).exists()):
+    if (mode != "LOCAL" and not point) or (live and not ServicePoint.all_tenants.filter(tenant_id=tid, cbs_code=point, is_active=True).exists()):
         error("agency.cbs_point_of_service_id", "Associez l'agence à un point de service CBS actif de la filiale.")
-    if not manager or (live and not CbsManager.all_tenants.filter(tenant_id=tid, cbs_code=manager, is_active=True).exists()):
+    if (mode != "LOCAL" and not manager) or (live and not CbsManager.all_tenants.filter(tenant_id=tid, cbs_code=manager, is_active=True).exists()):
         error("submitted_by.cbs_id", "Associez le soumissionnaire à un gestionnaire CBS actif de la filiale.")
     client = getattr(application, "client", None)
     if not client or str(client.tenant_id) != str(tid):
@@ -146,7 +156,7 @@ def resolve_application_cbs(application, *, connector=None):
     code = (getattr(client, "cbs_client_id", "") or "").strip()
     account = (getattr(client, "cbs_account_number", "") or "").strip()
     identity = (getattr(client, "national_id", "") or "").strip()
-    if not (code or account or identity):
+    if mode != "LOCAL" and not (code or account or identity):
         error("client.cbs_client_id", "Renseignez un identifiant adhérent ou compte CBS sur le client.")
     values = {
         "idPeriodicite": period.get("cbs_code", ""), "codeDevise": curr.get("cbs_code", ""),
@@ -168,8 +178,9 @@ def resolve_application_cbs(application, *, connector=None):
             "credit_product": products["cbs_credit_product"], "repayment_product": products["cbs_repayment_product"],
             "product_cbs_code": values["idProduitCrd"], "product_repayment_cbs_code": values["idProduitRemb"],
             "manager_cbs_id": manager, "client_adherent_id": code or account or identity, "point_of_service_id": point,
-            "connector_id": str(connector.pk) if connector else None, "live_mode": live, "requires_real": requires_real, "values": values,
-            "errors": errors, "warnings": [e["message"] for e in errors], "ready_for_cbs": not errors}
+            "connector_id": str(connector.pk) if connector else None, "live_mode": live, "requires_real": requires_real, "execution_mode": mode, "values": values,
+            "target_fingerprint": target_fingerprint(connector) if disb.get("execution_mode") == "CBS" else None,
+            "errors": errors, "warnings": [e["message"] for e in errors], "ready_for_cbs": mode != "LOCAL" and not errors}
 
 
 def assert_application_cbs_mapping(application, *, connector=None):
@@ -177,7 +188,7 @@ def assert_application_cbs_mapping(application, *, connector=None):
 
     resolved = resolve_application_cbs(application, connector=connector)
     tenant_errors = any(e["field"] in {"connector", "client", "product", "agency"} for e in resolved["errors"])
-    if resolved["errors"] and (resolved["requires_real"] or not resolved["connector_id"] or tenant_errors):
+    if resolved["errors"] and (resolved["execution_mode"] != "SIMULATED" or tenant_errors):
         raise CoreBankingError("Correspondances CBS incomplètes : " + " ; ".join(
             f"{e['field']} : {e['message']}" for e in resolved["errors"]
         ))
@@ -187,11 +198,20 @@ def assert_application_cbs_mapping(application, *, connector=None):
 def cbs_mapping_snapshot(application):
     """Preuve stable des valeurs et confirmations, contrôlée à l'exécution."""
     resolved = resolve_application_cbs(application)
-    return {"connector_id": resolved["connector_id"], "values": resolved["values"],
+    if resolved["execution_mode"] == "LOCAL":
+        return {"connector_id": resolved["connector_id"], "execution_mode": "LOCAL"}
+    snapshot = {"connector_id": resolved["connector_id"], "values": resolved["values"],
             "identifier_policy": "PRIMARY_CBS_IDENTIFIER" if resolved["requires_real"] else "LOCAL_LEGACY",
             "mapping_contract": "MANUAL_CREDIT_PRODUCT_ID_FINANCING_OBJECT_REPAYMENT_METHOD_V3" if resolved["requires_real"] else "LOCAL_LEGACY",
             "credit_product": resolved["credit_product"], "repayment_product": resolved["repayment_product"],
             "financing_object_id": resolved["financing_object"].get("id")}
+    if resolved["target_fingerprint"]:
+        snapshot["target_fingerprint"] = resolved["target_fingerprint"]
+    if resolved["requires_real"] and application.repayment_mechanism == "BULLET":
+        snapshot["bullet_periods_confirmed"] = not any(
+            e["field"] == "repayment_mechanism" for e in resolved["errors"]
+        )
+    return snapshot
 
 
 def lock_application_cbs_mapping(application):

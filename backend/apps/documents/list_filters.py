@@ -68,22 +68,17 @@ def _client_scope_q(client_id):
 
     q = Q()
 
-    def _ids(qs):
-        return list(qs.values_list("id", flat=True)[:400])
-
-    def _add(app, model, qs):
+    def _add(app, model, qs, key="pk"):
         nonlocal q
         ct = _content_type(app, model)
-        ids = _ids(qs)
-        if ct and ids:
-            q |= Q(content_type=ct, object_id__in=ids)
+        if ct:
+            q |= Q(content_type=ct, object_id__in=qs.order_by().values(key))
 
     ct_client = _content_type("clients", "client")
     if ct_client:
         q |= Q(content_type=ct_client, object_id=client_id)
 
     apps = CreditApplication.objects.filter(client_id=client_id)
-    app_ids = _ids(apps)
     _add("credits", "creditapplication", apps)
     _add("credits", "loan", Loan.objects.filter(application__client_id=client_id))
     _add("guarantees", "guarantee", Guarantee.objects.filter(client_id=client_id))
@@ -110,22 +105,8 @@ def _client_scope_q(client_id):
     )
     cases = CollectionCase.objects.filter(loan__application__client_id=client_id)
     _add("collections", "collectioncase", cases)
-    if app_ids:
-        surety_ids = list(
-            SuretyEngagement.objects.filter(application_id__in=app_ids)
-            .values_list("surety_id", flat=True)
-            .distinct()[:400]
-        )
-        ct_surety = _content_type("sureties", "surety")
-        if ct_surety and surety_ids:
-            q |= Q(content_type=ct_surety, object_id__in=surety_ids)
-    case_ids = _ids(cases)
-    if case_ids:
-        _add(
-            "collections",
-            "litigationfile",
-            LitigationFile.objects.filter(case_id__in=case_ids),
-        )
+    _add("sureties", "surety", SuretyEngagement.objects.filter(application__client_id=client_id), "surety_id")
+    _add("collections", "litigationfile", LitigationFile.objects.filter(case__loan__application__client_id=client_id))
 
     return q if q else Q(pk__in=[])
 

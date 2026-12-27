@@ -144,7 +144,7 @@ export function AdminCbsReferentialsPage() {
   const isCbsOnly = CBS_READONLY_TABS.includes(tab);
 
   const connectors = useQuery({
-    queryKey: ["cbs-connectors", activeTenant],
+    queryKey: ["cbs-connectors", activeTenant, "active"],
     queryFn: async () =>
       (
         await api.get<Paginated<CbsConnector>>("/cbs-connectors/", {
@@ -154,10 +154,8 @@ export function AdminCbsReferentialsPage() {
     enabled: !needsTenant,
   });
 
-  const activeConnector =
-    connectors.data?.results?.find((c) => c.is_active) ??
-    connectors.data?.results?.[0] ??
-    null;
+  const activeConnector = connectors.data?.count === 1 ? connectors.data.results[0] : null;
+  const routeMessage = (connectors.data?.count ?? 0) > 1 ? "Plusieurs connecteurs sont actifs. Choisissez la destination dans Connecteurs CBS." : "Aucun connecteur CBS actif";
 
   const items = useQuery({
     queryKey: ["cbs-catalog", tab, activeTenant, page, LIST_PAGE_SIZE],
@@ -212,7 +210,7 @@ export function AdminCbsReferentialsPage() {
   const syncFromCbs = useMutation({
     mutationFn: async () => {
       if (!activeConnector) {
-        throw new Error("Aucun connecteur CBS actif.");
+        throw new Error(routeMessage);
       }
       return (
         await api.post<CbsRefSyncReport>(
@@ -270,7 +268,7 @@ export function AdminCbsReferentialsPage() {
             title={
               activeConnector
                 ? `Importer depuis ${activeConnector.name}`
-                : "Aucun connecteur CBS actif"
+                : routeMessage
             }
           >
             <Download size={16} />

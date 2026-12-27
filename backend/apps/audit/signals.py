@@ -32,8 +32,13 @@ def _iter_audited_models():
 
 def _serialize_instance(instance):
     data = {}
+    excluded = {"created_at", "updated_at"}
+    if instance._meta.label_lower == "corebanking.corebankingconnector":
+        excluded.update(("auth_config", "mapping_rules"))
+        from apps.corebanking.disbursement import execution_mode
+        data["disbursement_execution_mode"] = execution_mode(instance)
     for field in instance._meta.fields:
-        if field.name in ("created_at", "updated_at"):
+        if field.name in excluded:
             continue
         value = getattr(instance, field.attname, None)
         data[field.name] = str(value) if value is not None else None

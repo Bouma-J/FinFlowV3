@@ -3,6 +3,8 @@ import { RefreshCw, Search, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { api } from "@/api/client";
+import { useAuth } from "@/auth/AuthContext";
+import { hasPerm } from "@/auth/permissions";
 import type { Guarantee } from "@/api/types";
 import { Badge, formatMoney } from "@/components/ui";
 
@@ -44,6 +46,9 @@ export function RenewGuaranteesPanel({
   enabled = true,
 }: Props) {
   const qc = useQueryClient();
+  const { user } = useAuth();
+  const canRenew = enabled && ["credits.view_creditapplication", "credits.change_creditapplication",
+    "guarantees.add_guarantee", "guarantees.view_guarantee"].every(permission => hasPerm(user, permission));
   const [error, setError] = useState<string | null>(null);
   const [revaluatingId, setRevaluatingId] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState<Set<string>>(() =>
@@ -74,7 +79,7 @@ export function RenewGuaranteesPanel({
           `/credit-applications/${applicationId}/renewable-guarantees/`,
         )
       ).data,
-    enabled: enabled && !!applicationId,
+    enabled: canRenew && !!applicationId,
   });
 
   const renew = useMutation({
@@ -175,7 +180,7 @@ export function RenewGuaranteesPanel({
   const availableCount = allItems.length;
   const hasAvailable = availableCount > 0;
 
-  if (!enabled) return null;
+  if (!canRenew) return null;
 
   if (list.isLoading) {
     return (

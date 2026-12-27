@@ -14,6 +14,7 @@ const EXTRA_DEFAULTS = {
   require_setup_four_eyes: false, require_final_review: true,
   setup_execution_role: "OPERATIONS" as const, require_setup_authorizer_separation: false,
   recheck_kyc_on_setup: true, require_verified_documents: false,
+  require_independent_document_verifier: false,
   risk_mode: "RECOMMENDATION" as const, approval_validity_days: 0, max_analysis_age_days: 0,
 };
 
@@ -23,10 +24,11 @@ const EXTRA_FLAGS = [
   ["require_surety_contracts", "Exiger les contrats de cautionnement"],
   ["require_setup_request", "Exiger une demande formelle de mise en place"],
   ["require_setup_four_eyes", "Exiger une validation à quatre yeux de la mise en place"],
-  ["require_final_review", "Exiger le contrôle final avant transmission au CBS"],
+  ["require_final_review", "Exiger le contrôle final avant décaissement"],
   ["require_setup_authorizer_separation", "Séparer l'auteur et l'autorisateur de la mise en place"],
   ["recheck_kyc_on_setup", "Revérifier le KYC avant mise en place"],
   ["require_verified_documents", "Exiger la vérification des documents"],
+  ["require_independent_document_verifier", "Confier la vérification des pièces du dossier à un autre utilisateur que le déposant et le dernier remplaçant"],
 ] as const satisfies readonly (readonly [keyof CreditInstructionPolicy, string])[];
 
 const EMPTY: CreditInstructionPolicy = {
@@ -347,9 +349,9 @@ export function AdminCreditPolicyPage() {
           </section>
 
           <section className="card"><div className="card-body stack">
-            <h3>Décision et mise en place CBS</h3>
+            <h3>Décision et décaissement</h3>
             <p className="muted small">Après l'approbation du crédit, l'administration crédit effectue le contrôle final et autorise la mise en place. Cette autorisation préalable est obligatoire.</p>
-            <label className="field"><span>Responsable de la transmission au CBS</span><select value={form.setup_execution_role} onChange={(event) => setForm({ ...form, setup_execution_role: event.target.value as CreditInstructionPolicy["setup_execution_role"] })}><option value="OPERATIONS">Opérations</option><option value="CREDIT_ADMIN">Administrateur crédit</option></select></label>
+            <label className="field"><span>Service chargé du décaissement</span><select value={form.setup_execution_role} onChange={(event) => setForm({ ...form, setup_execution_role: event.target.value as CreditInstructionPolicy["setup_execution_role"] })}><option value="OPERATIONS">Opérations</option><option value="CREDIT_ADMIN">Administrateur crédit</option></select></label>
             {EXTRA_FLAGS.map(([key, label]) => <label className="checkbox" key={key}>
               <input type="checkbox" checked={form[key]} onChange={(event) => setForm({ ...form, [key]: event.target.checked })} /><span>{label}</span>
             </label>)}
@@ -360,7 +362,7 @@ export function AdminCreditPolicyPage() {
               <label className="field"><span>Validité de l'accord en jours (0 : sans limite)</span><input type="number" min="0" value={form.approval_validity_days} onChange={(event) => setForm({ ...form, approval_validity_days: Number(event.target.value) })} /></label>
               <label className="field"><span>Ancienneté maximale de l'analyse en jours (0 : sans limite)</span><input type="number" min="0" value={form.max_analysis_age_days} onChange={(event) => setForm({ ...form, max_analysis_age_days: Number(event.target.value) })} /></label>
             </div>
-            <p className="muted small">Un retour positif du CBS confirme la mise en place du dossier. Le versement effectif des fonds est réalisé dans le CBS.</p>
+            <p className="muted small">Le mode de décaissement de la filiale se règle dans Administration → Connecteurs CBS.</p>
           </div></section>
         </div></fieldset></>
       )}

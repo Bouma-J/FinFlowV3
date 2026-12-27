@@ -94,6 +94,8 @@ def covering_completed_dation(case: CollectionCase):
 
 def financial_ops_block(case: CollectionCase) -> tuple[bool, str, object]:
     """(gelé, motif, dation bloquante)."""
+    if case.loan.status == "CBS_REVIEW":
+        return True, "Décaissement en attente de rapprochement bancaire.", None
     if case.stage == CollectionCase.Stage.CLOSED:
         return False, "", None
     open_dation = open_dation_for_case(case)
@@ -124,6 +126,8 @@ def financial_ops_block(case: CollectionCase) -> tuple[bool, str, object]:
 
 def financial_ops_block_for_loan(loan) -> tuple[bool, str, object]:
     """Gel dation même hors dossier de recouvrement (fiche prêt)."""
+    if loan.status == "CBS_REVIEW":
+        return True, "Décaissement en attente de rapprochement bancaire.", None
     case = getattr(loan, "collection_case", None)
     if case is not None:
         return financial_ops_block(case)

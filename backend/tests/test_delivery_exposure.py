@@ -235,14 +235,41 @@ def test_observation_api_isolates_foreign_tenant(exposure_context, tenant_b):
 
 
 def test_dossier_exposure_requires_observation_permission(exposure_context):
+    from apps.credits.dossier_pdf import _exposure
+
     ctx = exposure_context
     user = User.objects.create_user(username="dossier-only", tenant=ctx.tenant, data_scope="TENANT")
     user.user_permissions.add(Permission.objects.get(content_type__app_label="credits", codename="view_creditapplication"))
     ctx.api.force_authenticate(user)
     assert ctx.api.get(f"/api/v1/credit-applications/{ctx.app.pk}/exposure/").status_code == 403
+    assert _exposure(ctx.app, user, ctx.app.currency) is None
+
+
+def test_export_applies_client_read_scope_separately_from_exposure(exposure_context, tenant_b):
+    from apps.credits.dossier_pdf import _collect
+
+    ctx = exposure_context
+    reader = User.objects.create_user(username="lecteur-kyc", tenant=ctx.tenant, agency=ctx.agency, data_scope="AGENCY")
+    reader.user_permissions.add(
+        Permission.objects.get(content_type__app_label="credits", codename="view_creditapplication"),
+        Permission.objects.get(content_type__app_label="clients", codename="view_client"),
+    )
+    ctx.app.client = related_client(ctx)
+    data = _collect(ctx.app, reader)
+    assert data["client_visible"] and ctx.app.client.display_name in dict(data["client_rows"]).values()
+
+    ctx.app.client = Client.all_tenants.create(
+        tenant=tenant_b, reference="AUTRE-FILIALE", first_name="Autre", last_name="Emprunteur",
+        client_type="INDIVIDUAL", spouse_phone="99448822",
+    )
+    data = _collect(ctx.app, reader)
+    assert not data["client_visible"] and data["client_rows"] == []
+    assert "AUTRE-FILIALE" not in str(data) and "99448822" not in str(data)
 
 
 def test_restricted_exposure_does_not_reveal_hidden_member_or_group_amount(exposure_context):
+    from apps.credits.dossier_pdf import _exposure
+
     ctx = exposure_context
     other = related_client(ctx)
     observation(ctx)
@@ -262,6 +289,13 @@ def test_restricted_exposure_does_not_reveal_hidden_member_or_group_amount(expos
     listed = ctx.api.get("/api/v1/borrower-groups/")
     assert listed.status_code == 200
     assert listed.data["results"] == []
+
+    exported = _exposure(ctx.app, user, "EUR")
+    assert exported["group_total"] is None and not exported["failures"]
+    assert len(exported["rows"]) == 1
+    assert exported["rows"][0][:2] == (ctx.client.display_name, "250 000 XOF")
+    assert "hors de votre périmètre" in exported["note"]
+    assert other.display_name not in str(exported)
 
 
 @pytest.mark.parametrize("limit,synced,fragment", [

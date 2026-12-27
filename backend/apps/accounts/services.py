@@ -3,6 +3,7 @@ import uuid
 
 from django.contrib.auth.models import Group, Permission
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 
 FILIALE_ADMIN_ROLE_NAME = "Administrateur filiale"
 CREDIT_ADMIN_ROLE_NAME = "Administrateur crédit"
@@ -805,6 +806,15 @@ def validate_sod_role_assignment(groups):
     validate_capability_combination(capabilities)
 
 
+def validate_account_roles(tenant_id, groups):
+    """Contrôle le périmètre et la séparation des fonctions d'une affectation."""
+    if tenant_id is not None:
+        validate_groups_for_tenant(tenant_id, groups)
+    elif any(getattr(group, "tenant_role", None) for group in groups):
+        raise ValueError("Un compte Groupe ne peut recevoir un rôle de filiale.")
+    validate_sod_role_assignment(groups)
+
+
 def get_or_create_tenant_role(tenant, name):
     """Retourne le groupe Django d'un rôle filiale (création si absent)."""
     from .models import TenantRole
@@ -993,9 +1003,12 @@ def retire_legacy_bootstrap_roles(tenant):
             continue
         if role.group.user_set.exists():
             continue
-        group = role.group
-        role.delete()
-        group.delete()
+        try:
+            # Le groupe possède le rôle par cascade. Une étape qui le référence
+            # doit conserver à la fois le groupe technique et le rôle métier.
+            role.group.delete()
+        except ProtectedError:
+            continue
 
 
 def ensure_default_role_packs(tenant):

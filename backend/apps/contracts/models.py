@@ -10,6 +10,7 @@ from django.db import models
 
 from apps.common.files import safe_filename
 from apps.common.models import AuthoredModel, TenantScopedModel
+from .deletion import preserve_contract_history
 
 
 def _tenant_segment(instance) -> str:
@@ -38,7 +39,7 @@ def generated_file_path(instance, filename):
     """Chemin de stockage d'un contrat généré (par filiale et dossier)."""
     return (
         f"contracts/{_tenant_segment(instance)}/generated/"
-        f"{instance.application_id}/{safe_filename(filename)}"
+        f"{instance.application_id}/{instance.pk}/{safe_filename(filename)}"
     )
 
 
@@ -46,7 +47,7 @@ def signed_file_path(instance, filename):
     """Chemin de stockage du scan signé d'un contrat."""
     return (
         f"contracts/{_tenant_segment(instance)}/signed/"
-        f"{instance.application_id}/{safe_filename(filename)}"
+        f"{instance.application_id}/{instance.pk}/{safe_filename(filename)}"
     )
 
 
@@ -76,6 +77,8 @@ class ContractTemplate(TenantScopedModel, AuthoredModel):
         ANY = "ANY", "Tous les clients"
         INDIVIDUAL = "INDIVIDUAL", "Particuliers uniquement"
         CORPORATE = "CORPORATE", "Entreprises et groupements"
+        COMPANY = "COMPANY", "Personnes morales uniquement"
+        GROUP = "GROUP", "Groupements uniquement"
 
     code = models.CharField("code", max_length=40, blank=True)
     name = models.CharField("intitulé du contrat", max_length=200)
@@ -98,6 +101,10 @@ class ContractTemplate(TenantScopedModel, AuthoredModel):
     applies_to = models.CharField(
         "s'applique à", max_length=15,
         choices=AppliesTo.choices, default=AppliesTo.ANY,
+    )
+    surety_type = models.CharField(
+        "profil de la caution", max_length=10, default="ANY",
+        choices=[("ANY", "Toutes les cautions"), ("PHYSICAL", "Personne physique"), ("MORAL", "Personne morale")],
     )
     product = models.ForeignKey(
         "catalog.CreditProduct",
@@ -123,6 +130,10 @@ class ContractTemplate(TenantScopedModel, AuthoredModel):
             "(ex. nom d'un témoin, mention spéciale)."
         ),
     )
+    required_variables = models.JSONField(
+        "variables obligatoires", default=list, blank=True,
+        help_text="Balises à utiliser dans le modèle et à renseigner avant sa génération.",
+    )
 
     is_required = models.BooleanField(
         "obligatoire avant mise en place", default=False,
@@ -142,15 +153,24 @@ class ContractTemplate(TenantScopedModel, AuthoredModel):
     def __str__(self):
         return self.name
 
-    def applies_to_application(self, application) -> bool:
+    def applies_to_application(self, application, *, engagement=None) -> bool:
         """Indique si ce modèle est pertinent pour un dossier donné."""
+        if getattr(self, "approved_digest", None):
+            return engagement is None
         if not self.is_active:
             return False
+        if self.category == ContractCategory.SURETY and self.surety_type != "ANY":
+            if not engagement or engagement.surety.surety_type != self.surety_type:
+                return False
         client = getattr(application, "client", None)
         is_legal_entity = bool(getattr(client, "is_legal_entity", False))
         if self.applies_to == self.AppliesTo.INDIVIDUAL and is_legal_entity:
             return False
         if self.applies_to == self.AppliesTo.CORPORATE and not is_legal_entity:
+            return False
+        if self.applies_to == self.AppliesTo.COMPANY and getattr(client, "client_type", None) != "CORPORATE":
+            return False
+        if self.applies_to == self.AppliesTo.GROUP and getattr(client, "client_type", None) != "PROFESSIONAL":
             return False
         if self.product_id and self.product_id != application.product_id:
             return False
@@ -164,6 +184,16 @@ class ContractTemplate(TenantScopedModel, AuthoredModel):
         return True
 
 
+class ContractTemplateRevision(models.Model):
+    """Configuration de rendu conservée pour les obligations déjà approuvées."""
+    template = models.ForeignKey(ContractTemplate, on_delete=models.PROTECT, related_name="approved_revisions")
+    digest = models.CharField(max_length=64)
+    spec = models.JSONField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["template", "digest"], name="unique_approved_template_revision")]
+
+
 class GeneratedContract(TenantScopedModel, AuthoredModel):
     """Contrat produit pour un dossier de crédit à partir d'un modèle."""
 
@@ -174,13 +204,13 @@ class GeneratedContract(TenantScopedModel, AuthoredModel):
 
     application = models.ForeignKey(
         "credits.CreditApplication",
-        on_delete=models.CASCADE,
+        on_delete=preserve_contract_history,
         related_name="generated_contracts",
         verbose_name="dossier",
     )
     surety_engagement = models.ForeignKey(
         "sureties.SuretyEngagement",
-        on_delete=models.SET_NULL,
+        on_delete=preserve_contract_history,
         null=True,
         blank=True,
         related_name="generated_contracts",
@@ -214,6 +244,11 @@ class GeneratedContract(TenantScopedModel, AuthoredModel):
     )
     signed_at = models.DateTimeField("signé le", null=True, blank=True)
     notes = models.TextField("observations", blank=True)
+    replaces = models.ForeignKey(
+        "self", on_delete=models.RESTRICT, related_name="revisions",
+        null=True, blank=True, verbose_name="version précédente",
+    )
+    revision_reason = models.TextField("motif de rectification", blank=True)
 
     class Meta:
         verbose_name = "contrat généré"
@@ -225,3 +260,8 @@ class GeneratedContract(TenantScopedModel, AuthoredModel):
 
     def __str__(self):
         return f"{self.template_name} — {self.application_id}"
+
+    @property
+    def has_signature(self):
+        """Protège aussi les actes historiques présentant une preuve de signature partielle."""
+        return bool(self.signed_file or self.signed_at or self.status == self.Status.SIGNED)

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   Plus,
+  Search,
   TriangleAlert,
   UserRound,
   X,
@@ -13,6 +14,7 @@ import type { Client, Paginated } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
 import { ClientCbsImportForm } from "@/components/ClientCbsImportForm";
+import { ClientForm } from "@/components/ClientForm";
 import {
   AgencyFilter,
   FilterField,
@@ -27,6 +29,7 @@ import {
   PageHeader,
   PaginationBar,
   QueryStatus,
+  Spinner,
   TenantScopeNotice,
 } from "@/components/ui";
 
@@ -40,7 +43,49 @@ function typeLabel(t: string) {
       : "Personne physique";
 }
 
+function ClientCreation({ tenant, onSuccess, onCancel }: {
+  tenant: string;
+  onSuccess: (client: Client) => void;
+  onCancel: () => void;
+}) {
+  const [method, setMethod] = useState<"cbs" | "manual" | null>(null);
+  const options = useQuery({
+    queryKey: ["client-creation-options", tenant],
+    queryFn: async ({ signal }) => (
+      await api.get<{ cbs_import_enabled: boolean; cbs_mode: "CBS" | "LOCAL" | null }>("/clients/creation-options/", { signal })
+    ).data,
+    staleTime: 0,
+  });
+  if (options.isPending && method !== "manual") return <Spinner />;
+  const cbsAvailable = !options.isError && options.data?.cbs_import_enabled === true;
+  return <div className="stack">
+    {options.isError && <div className="notice-warning" role="status">
+      <TriangleAlert size={18} />
+      <span>Impossible de vérifier la disponibilité du CBS. La saisie manuelle est accessible.</span>
+      <button type="button" className="btn btn-ghost btn-sm" onClick={() => options.refetch()}>Réessayer</button>
+      {method !== "manual" && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMethod("manual")}>Saisir manuellement</button>}
+    </div>}
+    {cbsAvailable && <div className="page-actions" role="group" aria-label="Mode de création du client">
+      <button type="button" className={method === "cbs" ? "btn btn-primary" : "btn btn-ghost"}
+        aria-pressed={method === "cbs"} onClick={() => setMethod("cbs")}>
+        <Search size={16} /> {options.data?.cbs_mode === "LOCAL" ? "Rechercher dans le simulateur CBS" : "Rechercher dans le CBS"}
+      </button>
+      <button type="button" className={method === "manual" ? "btn btn-primary" : "btn btn-ghost"}
+        aria-pressed={method === "manual"} onClick={() => setMethod("manual")}>
+        <UserRound size={16} /> Saisir manuellement
+      </button>
+    </div>}
+    {cbsAvailable && method === "cbs" && <ClientCbsImportForm onSuccess={onSuccess} onCancel={onCancel} />}
+    {(method === "manual" || (options.isSuccess && !cbsAvailable)) && <ClientForm onSuccess={onSuccess} onCancel={onCancel} />}
+  </div>;
+}
+
 export function ClientsPage() {
+  const { user, activeTenant } = useAuth();
+  return <ClientDirectory key={[user?.id, activeTenant || user?.tenant].join("/")} />;
+}
+
+function ClientDirectory() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user, activeTenant } = useAuth();
@@ -55,8 +100,8 @@ export function ClientsPage() {
   );
   const [agency, setAgency] = useState("");
   const [isActive, setIsActive] = useState("");
-  const [importNotice, setImportNotice] = useState<string | null>(null);
-  const listMode = !(showForm && !needsTenant);
+  const [createdClient, setCreatedClient] = useState<Client | null>(null);
+  const listMode = !(showForm && canCreateClient && !needsTenant);
 
   function setFilter<T>(setter: (v: T) => void) {
     return (value: T) => {
@@ -110,7 +155,7 @@ export function ClientsPage() {
               <button
                 className="btn btn-primary"
                 onClick={() => {
-                  setImportNotice(null);
+                  setCreatedClient(null);
                   setShowForm((s) => !s);
                 }}
               >
@@ -122,11 +167,11 @@ export function ClientsPage() {
         />
         {needsTenant && <TenantScopeNotice />}
 
-        {importNotice && (
-          <div className="notice-warning">
-            <TriangleAlert size={18} />
-            <span>{importNotice}</span>
-          </div>
+        {createdClient && (
+          <p className="callout callout-info" role="status">
+            Client « {createdClient.display_name} » créé{createdClient.reference && <> · {createdClient.reference}</>}.
+            {createdClient.kyc_status === "PENDING" && " Le KYC est en attente de vérification."}
+          </p>
         )}
 
         {showForm && needsTenant && (
@@ -140,17 +185,12 @@ export function ClientsPage() {
         )}
       </div>
 
-      {showForm && !needsTenant ? (
-        <ClientCbsImportForm
+      {!listMode ? (
+        <ClientCreation
+          tenant={activeTenant || user?.tenant || ""}
           onSuccess={(client) => {
             closeForm();
-            if ((client as Client & { kyc_alert?: boolean }).kyc_alert) {
-              setImportNotice(
-                `Client « ${client.display_name} » créé. Le KYC est en attente de vérification sur la fiche client.`,
-              );
-            } else {
-              setImportNotice(null);
-            }
+            setCreatedClient(client);
           }}
           onCancel={closeForm}
         />

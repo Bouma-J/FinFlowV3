@@ -11,6 +11,11 @@ class ConfigurationProfileSerializer(serializers.ModelSerializer):
     agency_label = serializers.CharField(source="agency.name", read_only=True, default="")
     updated_by_display = serializers.SerializerMethodField()
     published_by_display = serializers.SerializerMethodField()
+    requires_other_publisher = serializers.SerializerMethodField()
+
+    def get_requires_other_publisher(self, obj):
+        actor = getattr(self.context.get("request"), "user", None)
+        return bool(actor and actor.pk and actor.pk in {obj.created_by_id, obj.updated_by_id})
 
     def get_updated_by_display(self, obj):
         return str(obj.updated_by) if obj.updated_by_id else ""
@@ -23,7 +28,7 @@ class ConfigurationProfileSerializer(serializers.ModelSerializer):
         fields = ["id", "code", "name", "version", "status", "locked_keys", "product", "product_label",
                   "agency", "agency_label", "client_type", "individual_profile", "effective_from",
                   "overrides", "reason", "submitted_at", "published_at", "published_by_display",
-                  "retired_at", "retirement_reason", "updated_by_display", "created_at", "updated_at"]
+                  "retired_at", "retirement_reason", "updated_by_display", "requires_other_publisher", "created_at", "updated_at"]
         read_only_fields = ["id", "version", "status", "submitted_at", "published_at", "retired_at",
                             "retirement_reason", "created_at", "updated_at"]
         validators = []  # L'unicité et l'allocation des versions sont gérées sous verrou.

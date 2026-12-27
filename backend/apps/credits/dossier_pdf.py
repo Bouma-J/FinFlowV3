@@ -1,32 +1,33 @@
 """Export PDF d'un dossier de crédit, à la charte de la filiale.
 
-Les pièces jointes sont inventoriées (nom, type, date). Leurs fichiers
+Les pièces jointes sont inventoriées (libellé, nature, nom du fichier). Leurs fichiers
 ne sont pas fusionnés dans le document.
 """
 from __future__ import annotations
 
 import io
-import os
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from xml.sax.saxutils import escape
+from functools import lru_cache
+from pathlib import Path
 
 from django.utils import timezone
 
-from apps.notifications.email_brand import colors_for_tenant, readable_text
+from apps.notifications.email_brand import colors_for_tenant
+
+from .dossier_pdf_layout import render_dossier
 
 _FONT = "DossierSans"
 _FONT_B = "DossierSans-Bold"
-_REGISTERED = False
 
 
+@lru_cache(maxsize=1)
 def _register_fonts() -> tuple[str, str]:
-    global _REGISTERED
+    import reportlab
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
 
-    if _REGISTERED:
-        return _FONT, _FONT_B
+    bundled = Path(reportlab.__file__).parent / "fonts"
     pairs = (
         (
             r"C:\Windows\Fonts\arial.ttf",
@@ -40,36 +41,14 @@ def _register_fonts() -> tuple[str, str]:
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         ),
+        (bundled / "Vera.ttf", bundled / "VeraBd.ttf"),
     )
     for regular, bold in pairs:
-        if os.path.isfile(regular) and os.path.isfile(bold):
-            pdfmetrics.registerFont(TTFont(_FONT, regular))
-            pdfmetrics.registerFont(TTFont(_FONT_B, bold))
-            _REGISTERED = True
+        if Path(regular).is_file() and Path(bold).is_file():
+            pdfmetrics.registerFont(TTFont(_FONT, str(regular)))
+            pdfmetrics.registerFont(TTFont(_FONT_B, str(bold)))
             return _FONT, _FONT_B
-    _REGISTERED = True
     return "Helvetica", "Helvetica-Bold"
-
-
-def _color(hex_value: str):
-    from reportlab.lib.colors import Color
-
-    raw = hex_value.lstrip("#")
-    return Color(
-        int(raw[0:2], 16) / 255,
-        int(raw[2:4], 16) / 255,
-        int(raw[4:6], 16) / 255,
-    )
-
-
-def _tint(hex_value: str, strength: float = 0.08):
-    """Mélange une couleur de la filiale avec le blanc."""
-    from reportlab.lib.colors import Color
-
-    raw = hex_value.lstrip("#")
-    channels = [int(raw[index:index + 2], 16) for index in (0, 2, 4)]
-    mixed = [channel + (255 - channel) * (1 - strength) for channel in channels]
-    return Color(*(value / 255 for value in mixed))
 
 
 def _money(amount, currency: str) -> str:
@@ -83,7 +62,8 @@ def _money(amount, currency: str) -> str:
         text = f"{number:,.0f}"
     else:
         text = f"{number:,.2f}"
-    return f"{text.replace(',', ' ')} {currency or ''}".strip()
+    formatted = text.replace(",", " ").replace(".", ",")
+    return f"{formatted} {currency or ''}".strip()
 
 
 def _institution_credit_rows(item, currency: str) -> list[tuple[str, str]]:
@@ -147,67 +127,53 @@ def _filled(value) -> bool:
 
 
 def build_dossier_pdf(application, user) -> bytes:
-    """Produit le PDF du dossier. ``user`` sert au filtre d'exposition."""
+    """Produit le PDF d'un dossier consultable par le lecteur dans la filiale active."""
     font, font_b = _register_fonts()
     brand = colors_for_tenant(application.tenant)
     payload = _collect(application, user)
-    return _render(payload, brand, font, font_b)
+    return render_dossier(payload, brand, font, font_b)
 
 
 def _collect(application, user) -> dict:
-    from apps.audit.models import AuditLog
-    from apps.catalog.models import Currency, LoanPeriodicity, RepaymentMethod
-    from apps.contracts.models import GeneratedContract
-    from apps.credits.amounts import reference_amount
-    from apps.credits.models import Loan, Periodicity, RepaymentMechanism
-    from apps.sureties.models import SuretyEngagement
-    from apps.workflow.models import ApprovalCondition, ApprovalTask, WorkflowInstance
-    from apps.workflow.services import latest_credit_cycle
+    from django.contrib.contenttypes.models import ContentType
+    from django.core.exceptions import PermissionDenied
     from django.db.models import UUIDField, Value
 
+    from apps.audit.models import AuditLog
+    from apps.catalog.models import Currency, LoanPeriodicity, RepaymentMethod
+    from apps.contracts.access import can_read_contract_evidence
+    from apps.contracts.models import GeneratedContract
+    from apps.credits.models import FieldVisit, Periodicity, RepaymentMechanism
+    from apps.workflow.models import ApprovalCondition, ApprovalTask
+    from apps.workflow.services import latest_credit_cycle
+
+    if not user or not user.has_perm("credits.view_creditapplication"):
+        raise PermissionDenied("Le droit de consulter le dossier est requis.")
     client = application.client
+    if client is not None and client.tenant_id != application.tenant_id:
+        client = None
+    # Comme ClientViewSet.retrieve, la lecture du KYC est ouverte à la filiale.
+    client_visible = client is not None and user.has_perm("clients.view_client")
+    financial_visible = user.has_perm("credits.view_financialanalysis")
+    guarantees_visible = user.has_perm("guarantees.view_guarantee")
+    sureties_visible = user.has_perm("sureties.view_suretyengagement")
+    visits_visible = user.has_perm("credits.view_fieldvisit")
+    contracts_visible = can_read_contract_evidence(user)
+    conditions_visible = user.has_perm("workflow.view_approvalcondition")
+    workflow_visible = user.has_perm("workflow.view_workflowinstance") or user.has_perm("workflow.view_approvaltask")
     currency = application.currency or "XOF"
-    amount = reference_amount(application)
     product = getattr(application, "product", None)
     agency = getattr(application, "agency", None)
     financing = getattr(application, "financing_object", None)
 
-    identity = [
-        ("Référence", application.reference or "—"),
-        ("Statut", application.get_status_display()),
-        ("Client", client.display_name if client else "—"),
-        ("Type de client", client.get_client_type_display() if client else "—"),
-        ("Matricule", (client.cbs_client_id or client.reference) if client else "—"),
-        ("Produit", getattr(product, "label", "") or "—"),
-        ("Agence", f"{agency.code} — {agency.name}" if agency else "—"),
-        ("Montant de référence", _money(amount, currency)),
-        ("Montant demandé", _money(application.amount_requested, currency)),
-        ("Montant proposé", _money(application.amount_proposed, currency)),
-        ("Montant approuvé", _money(application.amount_approved, currency)),
-        ("Durée", f"{application.duration_months} mois"),
-        ("Périodicité", _referential_label(
-            application, application.periodicity, LoanPeriodicity, Periodicity.choices,
-        )),
-        ("Mécanisme", _referential_label(
-            application, application.repayment_mechanism, RepaymentMethod, RepaymentMechanism.choices,
-        )),
-        ("Taux d'intérêt", _rate(application.interest_rate)),
-        ("Frais de dossier", _rate(application.fees_rate)),
-        ("Épargne obligatoire", "—" if application.mandatory_savings_rate in (None, "") else f"{application.mandatory_savings_rate} % du capital à chaque échéance"),
-        ("Première échéance", _date(application.first_due_date)),
-        ("Dernière échéance", _date(application.last_due_date)),
-        ("Objet", application.get_purpose_type_display() if application.purpose_type else "—"),
-        ("Objet de financement", getattr(financing, "label", "") or "—"),
-        ("Niveau de risque", str(application.risk_level) if application.risk_level else "—"),
-        ("Décision", _date(application.decision_date)),
-        ("Soumis le", _date(application.submitted_at)),
-        ("Soumis par", _person(application.submitted_by)),
-        ("Mis en place le", _date(application.disbursed_at)),
+    milestones = [
         ("Créé le", _date(application.created_at)),
         ("Créé par", _person(application.created_by)),
+        ("Soumis le", _date(application.submitted_at)),
+        ("Soumis par", _person(application.submitted_by)),
+        ("Décision", _date(application.decision_date)),
+        ("Mis en place le", _date(application.disbursed_at)),
     ]
-    if application.purpose:
-        identity.append(("Détail de la demande", application.purpose))
 
     fees = [
         (
@@ -217,8 +183,8 @@ def _collect(application, user) -> dict:
         for fee in application.extra_fees.all()
     ]
 
-    client_rows = _client_rows(client)
-    profile_blocks = _profile_blocks(application, currency)
+    client_rows = _client_rows(client) if client_visible else []
+    profile_blocks = _profile_blocks(application, currency, client_visible=client_visible)
     if application.stock_photos.exists():
         photo_target = "applicant" if client is not None and getattr(client, "client_type", "") == "INDIVIDUAL" else "activity"
         profile_blocks[photo_target].append((
@@ -231,7 +197,7 @@ def _collect(application, user) -> dict:
         ("Montant accordé", _money(application.amount_approved, currency) if _filled(application.amount_approved) else ""),
         ("Devise", _referential_label(application, application.currency, Currency, ())),
         ("Taux d'intérêt", _rate(application.interest_rate) if _filled(application.interest_rate) else ""),
-        ("Épargne obligatoire", "" if not application.mandatory_savings_rate else f"{application.mandatory_savings_rate} % du capital à chaque échéance"),
+        ("Épargne obligatoire", f"{_rate(application.mandatory_savings_rate)} du capital à chaque échéance" if _filled(application.mandatory_savings_rate) else ""),
         ("Périodicité", _referential_label(application, application.periodicity, LoanPeriodicity, Periodicity.choices)),
         ("Durée", f"{application.duration_months} mois" if application.duration_months else ""),
         ("Première échéance", _date(application.first_due_date) if application.first_due_date else ""),
@@ -240,17 +206,18 @@ def _collect(application, user) -> dict:
         ("Objet du financement", application.get_purpose_type_display() if application.purpose_type else ""),
         ("Objet de financement CBS", getattr(financing, "label", "") or ""),
         ("Niveau de risque", str(application.risk_level) if application.risk_level else ""),
-        ("Frais de dossier", _rate(application.fees_rate) if application.fees_rate else ""),
+        ("Frais de dossier", _rate(application.fees_rate) if _filled(application.fees_rate) else ""),
         ("Détails de la demande", application.purpose),
     ])
-    analyses = _analyses(application, currency)
-    guarantees = _guarantees(application, currency)
-    sureties = _sureties(application, currency)
-    from .models import FieldVisit
-
+    analyses = _analyses(application, currency) if financial_visible else []
+    guarantees, valuations = _guarantees(application, user, currency) if guarantees_visible else ([], [])
+    sureties = _sureties(application, user, currency) if sureties_visible else []
     place_labels = dict(FieldVisit.Place.choices)
     visits = []
-    for visit in application.field_visits.select_related("visited_by").prefetch_related("photos").all():
+    visit_rows = application.field_visits.filter(tenant_id=application.tenant_id).select_related(
+        "visited_by",
+    ).prefetch_related("photos") if visits_visible else ()
+    for visit in visit_rows:
         places = ", ".join(
             place_labels.get(code, code) for code in (visit.visited_places or [])
         )
@@ -273,7 +240,10 @@ def _collect(application, user) -> dict:
             visit.get_conclusion_display() if visit.conclusion else "—",
             report,
         ))
-    documents = _documents(application)
+    documents = _documents(application, user)
+    contract_rows = application.generated_contracts.filter(tenant_id=application.tenant_id).exclude(
+        status=GeneratedContract.Status.CANCELLED
+    ).select_related("created_by") if contracts_visible else ()
     contracts = [
         (
             item.template_name,
@@ -282,17 +252,12 @@ def _collect(application, user) -> dict:
             _person(item.created_by),
             _date(item.signed_at) if item.signed_at else "—",
         )
-        for item in application.generated_contracts.exclude(
-            status=GeneratedContract.Status.CANCELLED
-        ).select_related("created_by")
+        for item in contract_rows
     ]
     schedule = _schedule(application, currency)
     exposure = _exposure(application, user, currency)
 
-    try:
-        loan = application.loan
-    except Loan.DoesNotExist:
-        loan = None
+    loan = getattr(application, "loan", None) if user.has_perm("credits.view_loan") else None
     loan_rows = []
     if loan is not None:
         loan_rows = [
@@ -311,7 +276,15 @@ def _collect(application, user) -> dict:
         ("Date d'opération CBS", _date(application.cbs_operation_date)),
     ]
 
-    cycle = latest_credit_cycle(application)
+    from apps.workflow.services import conditions_with_visible_evidence
+
+    cycle = latest_credit_cycle(application) if conditions_visible else None
+    condition_rows = ApprovalCondition.all_tenants.filter(
+        tenant_id=application.tenant_id, application=application,
+    ).annotate(latest_cycle_id=Value(cycle.pk if cycle else None, output_field=UUIDField())).select_related(
+        "issued_by", "task__instance", "responsible", "evidence_document", "application",
+    )
+    condition_rows = conditions_with_visible_evidence(condition_rows, user) if conditions_visible else ()
     conditions = [
         (
             " · ".join(filter(None, [
@@ -320,8 +293,10 @@ def _collect(application, user) -> dict:
             ])),
             "\n".join(filter(None, [
                 item.description,
+                "Pièce obligatoire" if item.evidence_required else "Pièce facultative",
                 f"Justificatif attendu : {item.expected_evidence}" if item.expected_evidence else "",
-                f"Pièce présentée : {item.evidence_document.name}" if item.evidence_document_id else "",
+                f"Pièce présentée : {item.evidence_document.name}" if item.evidence_visible else "",
+                f"Version présentée : {item.evidence_version}" if item.evidence_visible and item.evidence_version else "",
             ])),
             "\n".join(filter(None, [
                 f"Émetteur : {_person(item.issued_by)}",
@@ -329,24 +304,18 @@ def _collect(application, user) -> dict:
                 f"Date limite : {_date(item.due_date)}" if item.due_date else "",
             ])),
         )
-        for item in ApprovalCondition.all_tenants.filter(
-            application=application
-        ).annotate(latest_cycle_id=Value(cycle.pk if cycle else None, output_field=UUIDField())).select_related(
-            "issued_by", "task__instance", "responsible", "evidence_document", "application",
-        )
+        for item in condition_rows
     ]
 
-    from django.contrib.contenttypes.models import ContentType
-
-    ct = ContentType.objects.get_for_model(application.__class__)
-    instance_ids = list(
-        WorkflowInstance.all_tenants.filter(
-            content_type=ct, object_id=application.pk
-        ).values_list("id", flat=True)
-    )
-    tasks = ApprovalTask.all_tenants.filter(instance_id__in=instance_ids).select_related(
-        "step", "acted_by"
-    ).order_by("step__order", "created_at")
+    tasks = ()
+    if workflow_visible:
+        tasks = ApprovalTask.all_tenants.filter(
+            tenant_id=application.tenant_id, instance__tenant_id=application.tenant_id,
+            instance__content_type=ContentType.objects.get_for_model(application.__class__),
+            instance__object_id=application.pk,
+        ).select_related("step", "acted_by").order_by(
+            "instance__created_at", "instance_id", "step__order", "created_at", "pk",
+        )
     decisions = [
         (
             task.step.name if task.step_id else "—",
@@ -362,6 +331,7 @@ def _collect(application, user) -> dict:
     creator = application.created_by
     history.append((_date(application.created_at), "Création", _person(creator), ""))
     logs = AuditLog.objects.filter(
+        tenant_id=application.tenant_id,
         action=AuditLog.Action.WORKFLOW,
         model_label=application._meta.label,
         object_id=str(application.pk),
@@ -386,19 +356,27 @@ def _collect(application, user) -> dict:
         "logo": _logo_bytes(application.tenant),
         "reference": application.reference or str(application.pk)[:8],
         "client_name": client.display_name if client else "—",
-        "headline_amount": _money(amount, currency),
         "status": application.get_status_display(),
         "product_label": getattr(product, "label", "") or "—",
         "agency_label": f"{agency.code} — {agency.name}" if agency else "—",
-        "is_individual": getattr(client, "client_type", "") == "INDIVIDUAL",
         "generated_at": timezone.localtime(timezone.now()).strftime("%d/%m/%Y à %H:%M"),
         "terms": terms,
-        "identity": identity,
+        "milestones": milestones,
         "fees": fees,
+        "client_visible": client_visible,
+        "financial_visible": financial_visible,
+        "collateral_visible": guarantees_visible or sureties_visible,
+        "guarantees_visible": guarantees_visible,
+        "sureties_visible": sureties_visible,
+        "visits_visible": visits_visible,
+        "contracts_visible": contracts_visible,
+        "workflow_visible": workflow_visible,
+        "conditions_visible": conditions_visible,
         "client_rows": client_rows,
         "profile_blocks": profile_blocks,
         "analyses": analyses,
         "guarantees": guarantees,
+        "valuations": valuations,
         "sureties": sureties,
         "visits": visits,
         "documents": documents,
@@ -416,7 +394,8 @@ def _collect(application, user) -> dict:
 def _rate(value) -> str:
     if value in (None, ""):
         return "—"
-    return f"{value} %"
+    number = _optional_decimal(value)
+    return f"{_quantity_text(number)} %" if number is not None else "—"
 
 
 def _quantity_text(value) -> str:
@@ -424,10 +403,8 @@ def _quantity_text(value) -> str:
         return "—"
     if value == value.to_integral_value():
         return f"{int(value):,}".replace(",", " ")
-    text = f"{value.quantize(Decimal('0.0001')):f}".rstrip("0").rstrip(".")
-    whole, _, fraction = text.partition(".")
-    body = f"{int(whole):,}".replace(",", " ") if whole.lstrip("-").isdigit() else whole
-    return body if not fraction else f"{body},{fraction}"
+    text = f"{value:,.4f}".rstrip("0").rstrip(".")
+    return text.replace(",", " ").replace(".", ",")
 
 
 def _optional_decimal(value):
@@ -445,7 +422,7 @@ def _variation_text(current, previous) -> str:
         return "—"
     percent = ((current - previous) / abs(previous) * Decimal("100")).quantize(Decimal("0.1"))
     sign = "+" if percent > 0 else ""
-    return f"{sign}{percent} %"
+    return f"{sign}{_quantity_text(percent)} %"
 
 
 def _spread_text(current, previous, currency: str) -> str:
@@ -521,7 +498,11 @@ def _dated_period_tables(currency, periods, mode, reading, title, indicator_titl
 
 def _comparison_tables(item, currency: str) -> list[dict]:
     """États comparatifs calculés à l'export, sans traiter une case vide comme zéro."""
+    from .analysis_details import ordered_statement_exercises, statement_months, statement_result
+
     tables = []
+    details = item.analysis_details or {}
+    exercises = ordered_statement_exercises(details) if item.is_corporate else []
     activity_comparison = item.is_individual and item.has_side_activity
     current_turnover = _optional_decimal(item.activity_turnover if activity_comparison else item.turnover)
     previous_turnover = _optional_decimal(item.turnover_prev)
@@ -530,19 +511,37 @@ def _comparison_tables(item, currency: str) -> list[dict]:
     turnover_label = "Chiffre d'affaires de l'activité" if activity_comparison else "Chiffre d'affaires"
     result_label = "Résultat de l'activité" if activity_comparison else "Résultat net"
     statement = []
-    def _stated(current, previous):
-        return any(value not in (None, Decimal("0")) for value in (current, previous))
-
-    if _stated(current_turnover, previous_turnover):
-        statement.append((
-            turnover_label, _money(current_turnover, currency), _money(previous_turnover, currency),
-            _spread_text(current_turnover, previous_turnover, currency), _variation_text(current_turnover, previous_turnover),
-        ))
-    if _stated(current_result, previous_result):
-        statement.append((
-            result_label, _money(current_result, currency), _money(previous_result, currency),
-            _spread_text(current_result, previous_result, currency), _variation_text(current_result, previous_result),
-        ))
+    if exercises:
+        # Utiliser les lignes de l'état plutôt que les champs historiques
+        # par défaut à zéro. Seuls deux exercices comparables ont une variation.
+        figures = []
+        for exercise in exercises:
+            income = exercise.get("income") or {}
+            sales = [_optional_decimal(income.get(key)) for key in ("sales_goods", "sales_manufactured", "sales_services", "accessory_products")]
+            turnover = sum(value for value in sales if value is not None) if any(value is not None for value in sales) else None
+            figures.append((exercise, turnover, statement_result(income), statement_months(exercise)))
+        rows = []
+        for index, (exercise, turnover, result, months) in enumerate(figures):
+            sales_growth = result_growth = "—"
+            if index + 1 < len(figures):
+                prior, previous_sales, previous_net, prior_months = figures[index + 1]
+                if months is not None and months == prior_months and prior["end_date"] < exercise["start_date"]:
+                    sales_growth = _variation_text(turnover, previous_sales)
+                    result_growth = _variation_text(result, previous_net)
+            period = " au ".join(filter(None, [exercise.get("start_date"), exercise.get("end_date")]))
+            rows.append((period, _money(turnover, currency), sales_growth, _money(result, currency), result_growth))
+        tables.append({"title": "États financiers par exercice", "headers": ["Exercice", "Chiffre d’affaires", "Variation CA", "Résultat net", "Variation du résultat"],
+                       "rows": rows, "widths": [43, 38, 26, 38, 29]})
+    elif item.is_corporate or activity_comparison:
+        for label, current, previous in [(turnover_label, current_turnover, previous_turnover), (result_label, current_result, previous_result)]:
+            if not current and not previous:
+                continue
+            # Les deux champs historiques ont un défaut à zéro sans marque de
+            # saisie. Sans autre montant antérieur, la comparaison est inconnue.
+            if not previous_turnover and not previous_result:
+                previous = None
+            statement.append((label, _money(current, currency), _money(previous, currency),
+                              _spread_text(current, previous, currency), _variation_text(current, previous)))
     if statement:
         tables.append({
             "title": "Compte de résultat — période en cours et période précédente",
@@ -550,7 +549,6 @@ def _comparison_tables(item, currency: str) -> list[dict]:
             "rows": statement,
             "widths": [40, 34, 38, 32, 30],
         })
-    details = item.analysis_details or {}
     evidence = details.get("repayment_evidence") or []
     if evidence:
         tables.append({
@@ -560,6 +558,23 @@ def _comparison_tables(item, currency: str) -> list[dict]:
                       row.get("source") or "—", row.get("observed_on") or "—", row.get("expected_on") or "—") for row in evidence],
             "widths": [38, 29, 49, 29, 29],
         })
+    external = details.get("external_credits")
+    debt_rows = []
+    if isinstance(external, list):
+        for row in external:
+            if isinstance(row, dict) and any(row.get(key) not in (None, "") for key in ("institution", "initial_amount", "outstanding", "monthly_payment")):
+                debt_rows.append((
+                    _text(row.get("institution")), {"ACTIVE": "En cours", "CLOSED": "Soldé"}.get(row.get("status"), "—"),
+                    _text(row.get("final_due_date")), _money(row.get("outstanding"), currency), _money(row.get("monthly_payment"), currency),
+                ))
+    else:
+        for row in details.get("debts") or []:
+            if isinstance(row, dict) and any(row.get(key) not in (None, "") for key in ("lender", "outstanding", "monthly_payment")):
+                debt_rows.append((_text(row.get("lender")), _text(row.get("status")), _text(row.get("maturity")),
+                                  _money(row.get("outstanding"), currency), _money(row.get("monthly_payment"), currency)))
+    if debt_rows:
+        tables.append({"title": "Crédits externes déclarés", "headers": ["Prêteur", "Situation", "Échéance finale", "Capital restant", "Mensualité"],
+                       "widths": [44, 27, 33, 35, 35], "rows": debt_rows})
     history = details.get("history") if isinstance(details.get("history"), list) else []
     history_rows, prior_turnover, prior_result = [], None, None
     for row in history:
@@ -867,17 +882,7 @@ def _comparison_tables(item, currency: str) -> list[dict]:
     return tables
 
 
-def _tpe_rows(item, currency: str) -> list[tuple]:
-    from apps.credits.analysis_details import apply_tpe_safety, detail_metrics
-
-    metrics = detail_metrics(item)
-    try:
-        installment = item.monthly_new_installment
-    except Exception:
-        installment = None
-    saved = {"repayment_capacity": item.repayment_capacity, "installment": installment}
-    apply_tpe_safety(saved, item)
-    metrics.update(saved)
+def _tpe_rows(item, currency: str, metrics) -> list[tuple]:
     labels = {
         "tpe_monthly_sales": "CA mensuel retenu (méthode TPE)",
         "tpe_sales_gap": "Écart CA retenu − CA déclaré ramené au mois",
@@ -943,21 +948,28 @@ def _client_rows(client) -> list[tuple[str, str]]:
     if client is None:
         return []
     address = " ".join(part for part in (client.address, client.city, client.country) if part)
-    birth = getattr(client, "birth_date", None)
+    if client.client_type == client.ClientType.INDIVIDUAL:
+        identifiers = [
+            ("Type de pièce", client.get_id_document_type_display()),
+            ("N° de pièce d'identité", client.national_id),
+            ("Expiration de la pièce", _date(client.id_document_expiry_date)),
+            ("Profession", client.profession),
+        ]
+    else:
+        identifiers = [
+            ("Forme juridique", client.get_legal_form_display()), ("Sigle", client.sigle),
+            ("RCCM", client.rccm), ("IFU", client.ifu), ("NINEA", client.ninea),
+        ]
     rows = _kept_rows([
-        ("Nom", client.display_name),
-        ("Type", client.get_client_type_display()),
+        ("Emprunteur", client.display_name), ("Type de client", client.get_client_type_display()),
+        ("Matricule", client.reference), ("Statut KYC", client.get_kyc_status_display()),
+        ("Dernière validation KYC", _date(client.kyc_validated_at)),
+        *identifiers,
         ("Téléphone", client.phone),
         ("E-mail", client.email),
         ("Adresse", address),
-        ("Pièce d'identité", client.national_id),
-        ("Profession", getattr(client, "profession", "")),
-        ("Date de naissance", _date(birth) if birth else ""),
         ("Compte", client.cbs_account_number),
         ("Identifiant CBS", client.cbs_client_id),
-        ("Raison sociale", getattr(client, "company_name", "")),
-        ("RCCM", getattr(client, "rccm", "")),
-        ("IFU", getattr(client, "ifu", "")),
     ])
     return rows
 
@@ -966,10 +978,10 @@ def _kept_rows(pairs) -> list[tuple[str, str]]:
     return [(label, _text(value)) for label, value in pairs if _filled(value)]
 
 
-def _profile_blocks(application, currency: str) -> dict:
+def _profile_blocks(application, currency: str, *, client_visible: bool) -> dict:
     client = application.client
     applicant_identity = []
-    if client is not None and getattr(client, "client_type", "") == "INDIVIDUAL":
+    if client_visible and client is not None and getattr(client, "client_type", "") == "INDIVIDUAL":
         spouse = " ".join(
             part for part in (getattr(client, "spouse_last_name", ""), getattr(client, "spouse_first_name", "")) if part
         )
@@ -979,6 +991,7 @@ def _profile_blocks(application, currency: str) -> dict:
             ("Prénom", getattr(client, "first_name", "")),
             ("Date de naissance", _date(client.birth_date) if getattr(client, "birth_date", None) else ""),
             ("Pays de naissance", getattr(client, "birth_country", "")),
+            ("Ville ou commune de naissance", getattr(client, "birth_city", "")),
             ("Nationalité", getattr(client, "nationality", "")),
             ("Situation matrimoniale", client.get_marital_status_display() if getattr(client, "marital_status", "") and hasattr(client, "get_marital_status_display") else ""),
             ("Conjoint", spouse),
@@ -1170,7 +1183,8 @@ def _extra_money_rows(item, currency: str, key: str) -> list[tuple[str, str]]:
     return rows
 
 
-def _extra_activity_rows(item, currency: str) -> list[tuple[str, str]]:
+def _extra_activity_rows(item, currency: str, weight) -> list[tuple[str, str]]:
+    weight = _optional_decimal(weight)
     rows = []
     for line in (item.analysis_details or {}).get("extra_activities") or []:
         if not isinstance(line, dict):
@@ -1180,94 +1194,13 @@ def _extra_activity_rows(item, currency: str) -> list[tuple[str, str]]:
         expenses = line.get("expenses")
         if not label or (turnover in (None, "") and expenses in (None, "")):
             continue
-        net = _optional_decimal(turnover) or Decimal("0")
-        net -= _optional_decimal(expenses) or Decimal("0")
-        rows.append((label, _money(net, currency)))
-    return rows
-
-
-def _metric_rows(item, currency: str) -> list[tuple[str, str]]:
-    from apps.credits.analytics import compute_metrics
-    from apps.credits.models import AnalysisThreshold
-
-    try:
-        thresholds = AnalysisThreshold.for_application(
-            item.application, individual_profile=item.individual_profile,
+        sales, costs = _optional_decimal(turnover), _optional_decimal(expenses)
+        net = sales - costs if sales is not None and costs is not None else None
+        retained = net if net is not None and net <= 0 else (
+            net * weight / 100 if net is not None and weight is not None else None
         )
-        metrics = compute_metrics(item, thresholds, recalculate_installment=True)
-    except Exception:
-        return []
-    flags = metrics.get("flags") or {}
-
-    def money(key):
-        value = metrics.get(key)
-        return None if value is None else _money(value, currency)
-
-    def rate(key):
-        value = metrics.get(key)
-        return None if value is None else _rate(value)
-
-    def times(key):
-        value = metrics.get(key)
-        return None if value is None else f"{value} ×"
-
-    if item.is_corporate:
-        pairs = [
-            ("Chiffre d'affaires", money("declared_income")),
-            ("DSCR global", times("global_dscr")),
-            ("DSCR sous stress", times("dscr_stress")),
-            ("Capacité avant nouveau crédit", money("repayment_capacity")),
-            ("Échéance mensuelle", money("installment")),
-            ("Marge de trésorerie après crédit", money("safety_margin")),
-            ("Couverture par garanties", rate("guarantee_coverage")),
-        ]
-    elif item.is_groupement:
-        pairs = [
-            ("Recettes collectives historiques / mois", money("collective_income")),
-            ("Part du principal cotisant", rate("largest_contributor_share")),
-            ("DSCR global", times("global_dscr")),
-            ("Charges collectives / mois", money("collective_charges")),
-            ("Capacité avant nouveau crédit", money("repayment_capacity")),
-            ("Échéance mensuelle", money("installment")),
-            ("Épargne obligatoire — équivalent mensuel", money("monthly_savings")),
-            ("Effort total", money("total_cash_effort")),
-            ("Marge de trésorerie après crédit", money("safety_margin")),
-            ("Taux d'endettement global", rate("debt_ratio")),
-            ("Taux d'endettement sous stress", rate("debt_ratio_stress")),
-            ("Couverture par garanties", rate("guarantee_coverage")),
-        ]
-    else:
-        pairs = [
-            ("Revenus déclarés / mois", money("declared_income")),
-            ("Revenus retenus après pondération / mois", money("weighted_income")),
-            ("Charges du ménage / mois", money("household_charges_monthly")),
-            ("Capacité avant nouveau crédit, dette existante déduite", money("repayment_capacity")),
-            ("Équivalent mensuel de la nouvelle échéance", money("installment")),
-            ("Épargne obligatoire — équivalent mensuel", money("monthly_savings")),
-            ("Effort total", money("total_cash_effort")),
-            ("Reste à vivre après crédit et épargne", money("safety_margin")),
-            ("Effort moyen sur la durée", money("average_monthly_cash_payment")),
-            ("Pic d'échéance", money("peak_cash_payment")),
-            ("Taux d'endettement global", rate("debt_ratio")),
-            ("Reste à vivre / personne", money("disposable_per_capita")),
-            ("Croissance du CA d'activité", rate("turnover_growth")),
-            ("Croissance du résultat d'activité", rate("result_growth")),
-            ("Quotité cessible disponible", money("transferable_quota_available") if _dec_positive(item.net_salary) else None),
-            ("Couverture par garanties", rate("guarantee_coverage")),
-            ("Taux d'endettement sous stress", rate("debt_ratio_stress")),
-            ("Reste disponible mensuel sous stress", money("stress_residual")),
-        ]
-    rows = [(label, value) for label, value in pairs if value not in (None, "")]
-    if flags.get("capacity_ok") is True:
-        rows.append(("Couverture de l'effort", "Effort couvert"))
-    elif flags.get("capacity_ok") is False:
-        rows.append(("Couverture de l'effort", "Effort non couvert"))
-    for key, label in (("forecast_missing_months", "Mois absents du prévisionnel"), ("forecast_incomplete_months", "Mois au budget incomplet")):
-        if metrics.get(key):
-            rows.append((label, ", ".join(metrics[key])))
-    if metrics.get("statement_result_gap"):
-        rows.append(("Écart entre résultat calculé et résultat lu", money("statement_result_gap")))
-    rows.extend(_tpe_rows(item, currency))
+        rows.append((label, f"Recettes {_money(sales, currency)} · Charges {_money(costs, currency)} · "
+                     f"Marge {_money(net, currency)} · Revenu retenu sur la période {_money(retained, currency)}"))
     return rows
 
 
@@ -1347,24 +1280,50 @@ def _consulted_documents(application, item) -> str:
 
 
 def _analyses(application, currency: str) -> list[dict]:
+    from django.db.models import Prefetch
+
+    from .dossier_pdf_finance import analysis_profile, decision_blocks
+    from .models import FinancialAnalysis, FinancialDocument
+
     analyses = []
-    for item in application.financial_analyses.all().order_by("created_at"):
-        profile = item.get_individual_profile_display() if item.individual_profile else {
-            "INDIVIDUAL": "Particulier",
-            "CORPORATE": "Entreprise",
-            "PROFESSIONAL": "Groupement",
-        }.get(item.client_type, item.client_type or "")
+    reference = FinancialAnalysis.reference_for(application)
+    items = application.financial_analyses.filter(tenant_id=application.tenant_id).select_related("created_by").prefetch_related(
+        Prefetch("documents", queryset=FinancialDocument.objects.filter(tenant_id=application.tenant_id)),
+    ).order_by("-created_at", "-pk")
+    for item in items:
+        is_reference = reference is not None and reference.pk == item.pk
+        profile = analysis_profile(item)
+        # Comme la fiche de consultation, relire l'exercice de référence même
+        # pour les dossiers historiques. Cette instance n'est jamais enregistrée.
+        item.apply_statement_inputs()
+        metrics, highlights, decisions = decision_blocks(item, currency)
+        details = item.analysis_details or {}
+        analysis_date = _date(item.analysis_date or item.created_at)
+        author = _person(item.created_by) if item.created_by_id else ""
+        recommendation = item.get_recommendation_display() if item.recommendation else ""
         sections = [{
-            "title": "Identification",
+            "title": "Fondements de l’analyse",
             "rows": _kept_rows([
-                ("Statut", "Brouillon" if item.is_draft else ""),
-                ("Date d'analyse", _date(item.analysis_date) if item.analysis_date else ""),
                 ("Période de référence", item.get_reference_period_display()),
-                ("Profil", profile),
-                ("Recommandation", item.get_recommendation_display() if item.recommendation else ""),
-                ("Autres détails du contexte", _detail_text(item, "analysis_context_comment")),
+                ("Source principale de remboursement", item.primary_repayment_source),
+                ("Fiabilité des informations", item.get_information_quality_display()),
+                ("Date d’arrêté des données", _date(item.financial_statement_date) if item.financial_statement_date else None),
+                ("Mois de relevés examinés", item.bank_statement_months),
+                ("Contrôles effectués", ", ".join(label for label, done in [
+                    ("Pièces financières", item.financial_documents_verified), ("Visite terrain", item.field_visit_confirmed),
+                    ("Inventaire des stocks", item.stock_count_verified), ("Caisse et banques", item.cash_position_verified),
+                ] if done)),
+                ("Documents consultés", _consulted_documents(application, item)),
+                ("Observations sur les vérifications", item.verification_comment),
+                ("Contexte", _detail_text(item, "analysis_context_comment")),
             ]),
         }]
+        period = metrics.get("statement_period")
+        if period:
+            sections[0]["rows"] = [(label, value) for label, value in sections[0]["rows"] if label != "Période de référence"]
+            period_dates = " au ".join(value for value in (period.get("start"), period.get("end")) if value)
+            sections[0]["rows"].insert(0, ("Exercice retenu pour les calculs", period_dates))
+        sections.extend(decisions)
         if item.is_corporate:
             flow_rows = _institution_credit_rows(item, currency)
             if flow_rows:
@@ -1406,7 +1365,7 @@ def _analyses(application, currency: str) -> list[dict]:
                     ("Salaire domicilié / traçable", "Oui" if item.salary_paid_through_bank else ""),
                     ("Salaire vérifié", "Oui" if item.salary_verified else ""),
                     ("Perspectives de l'emploi", _detail_text(item, "employment_outlook")),
-                ])},
+                ]) if item.individual_profile != "INDEPENDANT" else []},
                 {"title": "Patrimoine du ménage", "rows": _nonzero_money_rows(item, currency, [
                     ("personal_savings", "Épargne disponible"),
                     ("personal_real_estate_value", "Immobilier"),
@@ -1421,13 +1380,13 @@ def _analyses(application, currency: str) -> list[dict]:
             sections.append({"title": "Groupement", "rows": _nonzero_money_rows(item, currency, [
                 ("collective_contributions", "Cotisations"),
                 ("collective_other_income", "Autres recettes"),
-                ("group_activity_turnover", "CA commun"),
                 ("collective_operating_expenses", "Fonctionnement"),
-                ("group_activity_expenses", "Charges de l'activité"),
                 ("collective_savings", "Épargne"),
-            ]) + _kept_rows([
-                ("Membres", item.members_count if item.members_count else ""),
-                ("Cotisants actifs", item.active_contributing_members if item.active_contributing_members else ""),
+            ]) + (_nonzero_money_rows(item, currency, [
+                ("group_activity_turnover", "CA commun"), ("group_activity_expenses", "Charges de l’activité commune"),
+            ]) if item.uses_group_activity else []) + _kept_rows([
+                ("Membres", item.members_count), ("Cotisants actifs", item.active_contributing_members),
+                ("Membres en retard", item.members_with_arrears), ("Engagement solidaire", _yes(item.solidarity_commitment)),
                 ("Commentaire", item.group_comment),
                 ("Composition du bureau", _detail_text(item, "group_bureau")),
                 ("Rythme des réunions", _detail_text(item, "group_meeting_rhythm")),
@@ -1444,8 +1403,12 @@ def _analyses(application, currency: str) -> list[dict]:
                 ("total_debts", "Total dettes"),
                 ("equity", "Fonds propres"),
                 ("ongoing_credit_balance", "Encours financier"),
-            ])})
-        if item.has_side_activity or item.individual_profile in {"INDEPENDANT", "MIXTE"}:
+            ]) + [(label, _money(metrics[key], currency)) for label, key in [
+                ("Fonds de roulement", "working_capital"), ("Besoin en fonds de roulement", "bfr"),
+                ("Trésorerie nette", "treasury_net"), ("Écart entre résultat calculé et résultat lu sur l’état", "statement_result_gap"),
+                ("Seuil de rentabilité", "break_even_turnover"),
+            ] if metrics.get(key) is not None]})
+        if item.is_individual and (item.has_side_activity or item.individual_profile in {"INDEPENDANT", "MIXTE"}):
             sections.append({"title": "Activité", "rows": _nonzero_money_rows(item, currency, [
                 ("activity_turnover", "Recettes d'activité"),
                 ("activity_expenses", "Charges d'activité"),
@@ -1465,33 +1428,55 @@ def _analyses(application, currency: str) -> list[dict]:
                 ) if part)),
                 ("Activité", item.activity_name),
                 ("Commentaire", item.activity_comment),
-            ]) + _observed_payment_delays(application, item) + _extra_activity_rows(item, currency)})
+            ]) + _observed_payment_delays(application, item) + _extra_activity_rows(item, currency, metrics.get("income_weight"))})
+        if item.has_activity_path:
+            sections.append({"title": "Reconstitution et contrôle de l’activité", "rows": _tpe_rows(item, currency, metrics) + _kept_rows([
+                ("Modèle économique", details.get("business_model")), ("Saisonnalité", details.get("seasonality")),
+                ("Vérification des ventes", details.get("sales_verification")), ("Risques sur le stock", details.get("stock_risks")),
+            ])})
+        if item.uses_campaign or item.uses_creation:
+            project = []
+            if item.uses_campaign:
+                project.extend([
+                    ("Campagne", details.get("campaign_name")), ("Durée de mensualisation du surplus (mois)", metrics.get("campaign_duration_months")),
+                    ("Calendrier", details.get("campaign_calendar")), ("Débouchés", details.get("campaign_sales")),
+                ])
+            if item.uses_creation:
+                project.extend([
+                    ("Activité créée", details.get("creation_activity")), ("Montée en charge", details.get("creation_ramp")),
+                    ("Hypothèses de création", details.get("creation_assumptions")),
+                ])
+            sections.append({"title": "Projet et hypothèses d’exploitation", "rows": _kept_rows(project)})
         documents = [
             (doc.label or "Fichier", _file_name(doc.file))
             for doc in item.documents.all()
         ]
-        sections.extend([
-            {"title": "Synthèse de capacité", "rows": _metric_rows(item, currency)},
-            {"title": "Conclusion", "rows": _kept_rows([
-                ("Points forts", item.strengths),
-                ("Points de vigilance", item.weaknesses),
-                ("Conditions proposées", item.recommended_conditions),
-                ("Avis de l'analyste", item.comment),
-                ("Commentaire de vérification", item.verification_comment),
-                ("Documents consultés", _consulted_documents(application, item)),
-            ]) + documents},
-        ])
+        sections.append({"title": "Avis de l’analyste et suivi", "rows": _kept_rows([
+            ("Points forts", item.strengths), ("Points de vigilance", item.weaknesses),
+            ("Conditions proposées", item.recommended_conditions), ("Avis de l'analyste", item.comment),
+            ("Plan de financement", details.get("financing_plan")), ("Comportement bancaire", details.get("banking_behavior")),
+            ("Écarts avec le bureau de crédit", details.get("bureau_discrepancies")), ("Suivi proposé", details.get("monitoring_plan")),
+        ]) + documents})
         analyses.append({
-            "title": f"Analyse du {_date(item.created_at)}" + (" · brouillon" if item.is_draft else ""),
-            "sections": [block for block in sections if block["rows"]],
+            "title": f"Analyse du {analysis_date}",
+            "is_reference": is_reference, "is_draft": item.is_draft, "date": analysis_date,
+            "author": author, "profile": profile, "recommendation": recommendation, "highlights": highlights,
+            "sections": [block for block in sections if block["rows"] or block.get("tables")],
             "tables": _comparison_tables(item, currency),
         })
-    return analyses
+    return sorted(analyses, key=lambda item: not item["is_reference"])
 
 
-def _guarantees(application, currency: str) -> list[tuple]:
+def _guarantees(application, user, currency: str):
+    from apps.common.access import apply_data_scope
+    from .collateral import collateral_valuation, haircut_key_for_guarantee
+    from .models import AnalysisThreshold
+
+    guarantees = apply_data_scope(application.guarantees.filter(tenant_id=application.tenant_id), user)
     rows = []
-    for item in application.guarantees.all().order_by("created_at"):
+    valuations = []
+    thresholds = AnalysisThreshold.for_application(application)
+    for item in guarantees.select_related("client", "surety").order_by("created_at", "pk"):
         if item.belongs_to_applicant:
             owner = item.client.display_name if item.client_id else "—"
         elif item.surety_id:
@@ -1502,51 +1487,90 @@ def _guarantees(application, currency: str) -> list[tuple]:
             item.reference or "—",
             item.get_guarantee_type_display(),
             item.get_status_display(),
-            _money(item.current_value or item.expertise_value, currency),
+            _money(item.current_value if item.current_value is not None else item.expertise_value, currency),
             owner,
-            (item.description or item.address or "—")[:240],
+            item.description or item.address or "—",
         ))
-    return rows
+        _, prior, costs, retained, issue = collateral_valuation(item, thresholds)
+        haircut = getattr(thresholds, haircut_key_for_guarantee(item), None)
+        valuations.append((
+            item.reference or "—", _money(item.current_value, currency),
+            f"{haircut} %" if haircut is not None else "—",
+            _money(prior, currency) if item.prior_lien_amount is not None else "—",
+            _money(costs, currency) if item.realization_costs is not None else "—",
+            _money(retained if item.status == "ACTIVE" else 0, currency) if item.current_value is not None else "—",
+            issue or ("Hors couverture" if item.status != "ACTIVE" else ""),
+        ))
+    return rows, valuations
 
 
-def _sureties(application, currency: str) -> list[tuple]:
+def _sureties(application, user, currency: str) -> list[tuple]:
+    from apps.common.access import DataScope, apply_related_data_scope, effective_data_scope
     from apps.sureties.models import SuretyEngagement
 
     rows = []
-    engagements = SuretyEngagement.objects.filter(application=application).select_related("surety")
+    show_total = user.has_perm("sureties.view_surety") and effective_data_scope(user) == DataScope.TENANT
+    engagements = SuretyEngagement.objects.filter(application=application, tenant_id=application.tenant_id).select_related("surety")
+    engagements = apply_related_data_scope(engagements, user, "application__agency")
     for item in engagements:
         name = item.surety.display_name if item.surety_id else "—"
+        total = None
+        multiple_currencies = False
+        if show_total and item.surety_id:
+            committed = item.surety.engagements.filter(status__in=["ACTIVE", "CALLED"])
+            multiple_currencies = committed.exclude(application__currency=currency).exists()
+            if not multiple_currencies:
+                total = item.surety.total_committed
+        ceiling = item.surety.commitment_ceiling if total is not None else None
         rows.append((
             name,
             _money(item.amount, currency),
             item.get_status_display(),
+            "Plusieurs devises" if multiple_currencies else _money(total, currency),
+            _money(ceiling - total, currency) if ceiling and ceiling > 0 else "—",
         ))
     return rows
 
 
-def _documents(application) -> dict:
-    attached_labels = {
-        (doc.label or "").strip()
-        for doc in application.documents.all()
-        if (doc.label or "").strip()
-    }
-    missing = []
-    checklist = application.document_checklist or []
-    has_checklist = isinstance(checklist, list) and any(
-        isinstance(item, dict) and str(item.get("label") or "").strip() for item in checklist
-    )
-    if isinstance(checklist, list):
-        for item in checklist:
-            if not isinstance(item, dict):
-                continue
-            label = str(item.get("label") or "").strip()
-            if not label or label in attached_labels:
-                continue
-            missing.append((label, "Non jointe"))
+def _documents(application, user) -> dict:
+    from apps.catalog.models import ChecklistItem
+    from apps.documents.access import visible_documents
+    from apps.documents.ged_bridge import credit_document_origin_key
+    from .governance import checklist_document_status, checklist_documents, checklist_labels
+    from .instruction_policy import get_instruction_policy
+
+    can_read_ged = user.has_perm("documents.view_document")
+    can_read_files = user.has_perm("credits.view_creditdocument")
+    ged = visible_documents(checklist_documents(application), application.tenant_id, user) if can_read_ged else ()
+    policy = get_instruction_policy(application.tenant_id, application=application)
+    expected = [str(row.get("label") or "").strip() for row in application.document_checklist or [] if isinstance(row, dict)]
+    expected.extend(ChecklistItem.objects.filter(product=application.product, is_mandatory=True).values_list("label", flat=True))
+    joined = set()
+    verified = set()
+    mirrored = set()
     files = []
-    if application.request_letter_scan:
+    for doc in ged:
+        labels = checklist_labels(doc)
+        joined.update(labels)
+        state = checklist_document_status(doc, policy)
+        if state == "Vérifiée":
+            verified.update(labels)
+        mirrored.add(doc.origin_key)
+        files.append((doc.name, state, _file_name(doc.file)))
+    for doc in application.documents.all() if can_read_files else ():
+        if doc.file and credit_document_origin_key(doc) not in mirrored:
+            joined.add(doc.label.strip().casefold())
+            files.append((doc.label or "Pièce", "Document", _file_name(doc.file)))
+    missing = []
+    for label in dict.fromkeys(filter(None, expected)):
+        key = label.strip().casefold()
+        if key not in joined:
+            missing.append((label, "Non jointe" if can_read_ged and can_read_files else "Présence non vérifiable avec vos droits"))
+        elif policy.require_verified_documents and key not in verified:
+            missing.append((label, "Vérification requise"))
+    if application.request_letter_scan and can_read_files:
         files.append(("Lettre de demande", "Scan", _file_name(application.request_letter_scan)))
-    if application.tax_regime != "INFORMAL":
+    if can_read_files and application.tax_regime != "INFORMAL":
         for field, label in (
             (application.activity_ifu_scan, "IFU"),
             (application.activity_rccm_scan, "RCCM"),
@@ -1554,11 +1578,9 @@ def _documents(application) -> dict:
         ):
             if field:
                 files.append((label, "Scan", _file_name(field)))
-    for photo in application.stock_photos.all():
+    for photo in application.stock_photos.all() if can_read_files else ():
         files.append((photo.caption or "Photo", "Photo", _file_name(photo.image)))
-    for doc in application.documents.all():
-        files.append((doc.label or "Pièce", "Document", _file_name(doc.file)))
-    return {"missing": missing, "files": files, "has_checklist": has_checklist}
+    return {"missing": missing, "files": files, "has_checklist": any(expected)}
 
 
 def _file_name(field) -> str:
@@ -1567,61 +1589,23 @@ def _file_name(field) -> str:
 
 
 def _schedule(application, currency: str) -> dict:
-    from apps.credits.amounts import reference_amount
-    from apps.credits.models import Loan
-    from apps.credits.services import compute_amortization_schedule
+    from .simulation import dossier_schedule
 
-    try:
-        loan = application.loan
-    except Loan.DoesNotExist:
-        loan = None
-    if loan is not None and loan.installments.exists():
-        rows = [
-            (
-                str(item.number),
-                _date(item.due_date),
-                _money(item.principal_due, currency),
-                _money(item.interest_due, currency),
-                _money(item.total_due, currency),
-                item.get_status_display(),
-            )
-            for item in loan.installments.all()
-        ]
-        return {"title": "Échéancier du prêt", "rows": rows, "note": "", "last": "Statut"}
-
-    principal = application.amount_approved or reference_amount(application) or application.amount_requested
-    if not principal or not application.duration_months:
-        return {"title": "Échéancier", "rows": [], "note": "Les conditions ne permettent pas encore de calculer un échéancier.", "last": "Reste dû"}
-    try:
-        computed = compute_amortization_schedule(
-            principal,
-            application.interest_rate or 0,
-            application.duration_months,
-            periodicity=application.periodicity,
-            first_due_date=application.first_due_date,
-            savings_rate=application.mandatory_savings_rate or 0,
-            mechanism=application.repayment_mechanism,
-            tenant_id=application.tenant_id,
-        )
-    except Exception:
-        return {"title": "Échéancier", "rows": [], "note": "L'échéancier n'a pas pu être calculé.", "last": "Reste dû"}
+    schedule = dossier_schedule(application)
+    recorded = schedule["recorded"]
     rows = [
         (
-            str(item["number"]),
-            _date(item["due_date"]),
-            _money(item["principal"], currency),
-            _money(item["interest"], currency),
-            _money(item["total"], currency),
-            _money(item["balance"], currency),
+            str(item["number"]), _date(item["due_date"]), _money(item["principal"], currency),
+            _money(item["interest"], currency), _money(item["savings"], currency), _money(item["total"], currency),
+            item["status"] if recorded else _money(item["balance"], currency),
         )
-        for item in computed
+        for item in schedule["rows"]
     ]
-    return {
-        "title": "Échéancier prévisionnel",
-        "rows": rows,
-        "note": "Calculé à partir des conditions actuelles du dossier. Il sera figé à la mise en place.",
-        "last": "Reste dû",
-    }
+    note = schedule["note"]
+    if schedule["origin"]:
+        note = f"{note} Date d’effet du calcul : {_date(schedule['origin'])}.".strip()
+    return {"title": "Échéancier du prêt" if recorded else "Échéancier prévisionnel",
+            "rows": rows, "note": note, "last": "Statut" if recorded else "Reste dû"}
 
 
 def _exposure(application, user, currency: str) -> dict | None:
@@ -1635,39 +1619,35 @@ def _exposure(application, user, currency: str) -> dict | None:
         result = exposure_assessment(application)
     except Exception:
         return {"rows": [], "note": "Les engagements n'ont pas pu être consolidés.", "failures": []}
-    visible = {
-        str(pk)
-        for pk in apply_data_scope(
-            Client.all_tenants.filter(tenant_id=application.tenant_id),
-            user,
-        ).values_list("pk", flat=True)
-    }
-    names = {
-        str(pk): name
-        for pk, name in Client.all_tenants.filter(
-            tenant_id=application.tenant_id
-        ).values_list("pk", "company_name")
-    }
+    members = result.get("members") or []
+    member_ids = [member["client"] for member in members]
+    visible = apply_data_scope(
+        Client.all_tenants.filter(tenant_id=application.tenant_id, pk__in=member_ids), user,
+    )
+    names = {str(client.pk): client.display_name for client in visible}
+    restricted = any(pk not in names for pk in member_ids)
+    currency = result.get("currency") or currency
     rows = []
-    for row in result.get("members") or []:
-        if row["client"] not in visible:
+    for row in members:
+        if row["client"] not in names:
             continue
-        client = Client.all_tenants.filter(pk=row["client"]).first()
-        label = client.display_name if client else names.get(row["client"], "Client")
         rows.append((
-            label,
-            _money(row.get("external_total"), currency) if row.get("external_total") is not None else "—",
+            names[row["client"]],
+            _money(row.get("external_total"), currency),
             _money(row.get("pending_total"), currency),
-            _money(row.get("total"), currency) if row.get("total") is not None else "—",
+            _money(row.get("total"), currency),
             " ; ".join(row.get("issues") or []) or "—",
         ))
+    note = result.get("note") or ""
+    if restricted:
+        note += " Certaines relations sont hors de votre périmètre. Le total du groupe et ses alertes consolidées sont réservés aux lecteurs habilités."
     return {
         "rows": rows,
-        "note": result.get("note") or "",
-        "failures": result.get("failures") or [],
-        "client_total": result.get("client_total"),
-        "group_total": result.get("group_total"),
-        "currency": result.get("currency") or currency,
+        "note": note.strip(),
+        "failures": [] if restricted else result.get("failures") or [],
+        "client_total": result.get("client_total") if str(application.client_id) in names else None,
+        "group_total": None if restricted else result.get("group_total"),
+        "currency": currency,
     }
 
 
@@ -1688,363 +1668,11 @@ def _logo_bytes(tenant) -> bytes | None:
     try:
         from PIL import Image
 
-        image = Image.open(io.BytesIO(raw))
-        if image.mode not in ("RGB", "RGBA"):
-            image = image.convert("RGBA")
+        with Image.open(io.BytesIO(raw)) as source:
+            source.thumbnail((1200, 500), Image.Resampling.LANCZOS)
+            image = source.convert("RGBA")
         out = io.BytesIO()
         image.save(out, format="PNG")
         return out.getvalue()
     except Exception:
         return None
-
-
-def _render(data: dict, brand: dict, font: str, font_b: str) -> bytes:
-    from reportlab.lib.colors import white
-    from reportlab.lib.enums import TA_LEFT
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.lib.units import mm
-    from reportlab.platypus import (
-        SimpleDocTemplate,
-        Paragraph,
-        Spacer,
-        Table,
-        TableStyle,
-        KeepTogether,
-    )
-
-    primary = _color(brand["primary"])
-    secondary = _color(brand["secondary"])
-    accent = _color(brand["accent"])
-    sidebar = _color(brand["sidebar"])
-    sidebar_text = _color(brand["sidebar_text"])
-    body = _color("#17231f")
-    muted = _color("#5c6b66")
-    line = _color("#dce5e0")
-    soft = _color("#f4f7f5")
-    wash = _tint(brand["primary"], 0.08)
-    ink_on_sidebar = _color(brand["sidebar_text"])
-
-    styles = {
-        "h1": ParagraphStyle("h1", fontName=font_b, fontSize=16, leading=20, textColor=body),
-        "meta": ParagraphStyle("meta", fontName=font, fontSize=8.5, leading=11, textColor=muted),
-        "section": ParagraphStyle("section", fontName=font_b, fontSize=11, leading=14, textColor=primary),
-        "index": ParagraphStyle("index", fontName=font_b, fontSize=9, leading=12, textColor=accent),
-        "sub": ParagraphStyle("sub", fontName=font_b, fontSize=9, leading=12, textColor=secondary),
-        "chip_label": ParagraphStyle("chip_label", fontName=font_b, fontSize=7, leading=9, textColor=secondary),
-        "chip_value": ParagraphStyle("chip_value", fontName=font_b, fontSize=10, leading=13, textColor=body),
-        "body": ParagraphStyle("body", fontName=font, fontSize=9, leading=12, textColor=body, alignment=TA_LEFT),
-        "small": ParagraphStyle("small", fontName=font, fontSize=8, leading=10, textColor=body),
-        "small_b": ParagraphStyle("small_b", fontName=font_b, fontSize=8, leading=10, textColor=ink_on_sidebar),
-        "note": ParagraphStyle("note", fontName=font, fontSize=8, leading=11, textColor=muted),
-    }
-
-    def para(text, style="body"):
-        safe = escape(_text(text) if text is not None else "—").replace("\n", "<br/>")
-        return Paragraph(safe, styles[style])
-
-    page_width = 178 * mm
-
-    def section(index, title):
-        band = Table(
-            [[
-                Paragraph(f"{index:02d}", styles["index"]),
-                Paragraph(escape(title), styles["section"]),
-            ]],
-            colWidths=[14 * mm, page_width - 14 * mm],
-        )
-        band.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), wash),
-            ("LINEBEFORE", (0, 0), (0, 0), 3.5, accent),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("LEFTPADDING", (0, 0), (0, 0), 8),
-            ("LEFTPADDING", (1, 0), (1, 0), 0),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING", (0, 0), (-1, -1), 6),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-        ]))
-        return band
-
-    def kv(pairs):
-        if not pairs:
-            return para("Aucune information enregistrée.", "note")
-        rows = [[para(label, "small"), para(value, "small")] for label, value in pairs]
-        table = Table(rows, colWidths=[64 * mm, page_width - 64 * mm])
-        table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (0, -1), wash),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LINEBELOW", (0, 0), (-1, -1), 0.3, line),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-        ]))
-        return table
-
-    def grid(headers, rows, widths):
-        if not rows:
-            return para("Aucune information enregistrée.", "note")
-        head = [Paragraph(escape(item), styles["small_b"]) for item in headers]
-        body_rows = [[para(cell, "small") for cell in row] for row in rows]
-        table = Table([head, *body_rows], colWidths=widths, repeatRows=1)
-        table.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), sidebar),
-            ("TEXTCOLOR", (0, 0), (-1, 0), ink_on_sidebar),
-            ("LINEBELOW", (0, 0), (-1, 0), 2, accent),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LINEBELOW", (0, 1), (-1, -1), 0.25, line),
-            ("LEFTPADDING", (0, 0), (-1, -1), 5),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ("TOPPADDING", (0, 0), (-1, -1), 4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [white, wash]),
-        ]))
-        return table
-
-    def subtitle(title):
-        return Paragraph(escape(title), styles["sub"])
-
-    def missing_note():
-        return para("Aucune information enregistrée.", "note")
-
-    story = []
-    chips = []
-    for label, value in (
-        ("Client", data["client_name"]),
-        ("Référence", data["reference"]),
-        ("Montant", data["headline_amount"]),
-        ("Statut", data["status"]),
-    ):
-        chips.append([
-            Paragraph(escape(label.upper()), styles["chip_label"]),
-            Paragraph(escape(str(value)), styles["chip_value"]),
-        ])
-    hero = Table([chips], colWidths=[page_width / 4] * 4)
-    hero.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), wash),
-        ("LINEABOVE", (0, 0), (-1, 0), 3, accent),
-        ("LINEBEFORE", (1, 0), (-1, -1), 0.4, line),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-        ("TOPPADDING", (0, 0), (-1, -1), 7),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
-    ]))
-    story.append(hero)
-    story.append(Spacer(1, 5))
-    story.append(Paragraph(
-        escape(f"{data['product_label']}   ·   {data['agency_label']}   ·   Généré le {data['generated_at']}"),
-        styles["meta"],
-    ))
-    story.append(Spacer(1, 8))
-
-    blocks = []
-    profile = data["profile_blocks"]
-    documents = data["documents"]
-
-    def add(title, flowable):
-        blocks.append((title, flowable))
-
-    add("Profil client", kv(data["client_rows"]) if data["client_rows"] else missing_note())
-    if profile["compliance"]:
-        add("Conformité (LBC-FT)", kv(profile["compliance"]))
-    if data["is_individual"] or profile["applicant"]:
-        add("Profil du demandeur", kv(profile["applicant"]) if profile["applicant"] else missing_note())
-
-    terms = [kv(data["terms"]) if data["terms"] else missing_note()]
-    if data["fees"]:
-        terms.extend([
-            Spacer(1, 5), subtitle("Frais"), Spacer(1, 2),
-            grid(["Intitulé", "Valeur"], data["fees"], [112 * mm, 66 * mm]),
-        ])
-    if data["loan_rows"]:
-        terms.extend([Spacer(1, 5), subtitle("Mise en place"), Spacer(1, 2), kv(data["loan_rows"])])
-    if any(value != "—" for _, value in data["cbs_rows"]):
-        terms.extend([Spacer(1, 5), subtitle("Références CBS"), Spacer(1, 2), kv(data["cbs_rows"])])
-    add("Caractéristiques du prêt", terms)
-
-    collateral = []
-    if profile["premises"]:
-        collateral.extend([kv([("Occupation des locaux", profile["premises"])]), Spacer(1, 5)])
-    collateral.extend([
-        subtitle("Garanties"), Spacer(1, 2),
-        grid(
-            ["Référence", "Type", "Statut", "Valeur", "Propriétaire", "Description"],
-            data["guarantees"],
-            [22 * mm, 36 * mm, 22 * mm, 28 * mm, 30 * mm, 40 * mm],
-        ),
-        Spacer(1, 5), subtitle("Cautions"), Spacer(1, 2),
-        grid(
-            ["Caution", "Montant engagé", "Statut"],
-            data["sureties"],
-            [84 * mm, 52 * mm, 42 * mm],
-        ),
-    ])
-    add("Garanties et cautions", collateral)
-
-    if profile["special"]:
-        add("Conditions particulières", kv(profile["special"]))
-    add(
-        "Plan de financement",
-        kv(profile["financing"]) if profile["financing"] else para(
-            "Coût du projet, apport et quotité financée non renseignés.", "note",
-        ),
-    )
-    schedule = data["schedule"]
-    if schedule.get("rows"):
-        schedule_parts = []
-        if schedule.get("note"):
-            schedule_parts.extend([para(schedule["note"], "note"), Spacer(1, 4)])
-        schedule_parts.append(grid(
-            ["N°", "Échéance", "Capital", "Intérêts", "Total", schedule.get("last") or "Reste dû"],
-            schedule["rows"],
-            [14 * mm, 28 * mm, 32 * mm, 32 * mm, 36 * mm, 36 * mm],
-        ))
-        add("Échéancier", schedule_parts)
-    if profile["banking"]:
-        add("Comptes hors institution", kv(profile["banking"]))
-    if data["exposure"] is not None:
-        exposure = data["exposure"]
-        exposure_parts = []
-        if exposure.get("client_total") is not None or exposure.get("group_total") is not None:
-            exposure_parts.extend([kv([
-                ("Total client", _money(exposure.get("client_total"), exposure.get("currency"))),
-                ("Total du groupe lié", _money(exposure.get("group_total"), exposure.get("currency"))),
-            ]), Spacer(1, 4)])
-        exposure_parts.append(grid(
-            ["Personne", "Externe", "En circuit", "Total", "Points d'attention"],
-            exposure.get("rows") or [],
-            [42 * mm, 28 * mm, 28 * mm, 28 * mm, 52 * mm],
-        ))
-        if exposure.get("failures"):
-            exposure_parts.extend([Spacer(1, 4), para(" ; ".join(exposure["failures"]), "note")])
-        if exposure.get("note"):
-            exposure_parts.append(para(exposure["note"], "note"))
-        add("Engagements", exposure_parts)
-    if profile["activity"]:
-        add("Activité", kv(profile["activity"]))
-    add("Visites terrain", grid(
-        ["Date", "Auteur", "Lieu visité", "Personne", "Conclusion", "Compte rendu"],
-        data["visits"],
-        [22 * mm, 30 * mm, 32 * mm, 26 * mm, 26 * mm, 42 * mm],
-    ))
-    if data["analyses"]:
-        parts = []
-        for analysis in data["analyses"]:
-            parts.extend([subtitle(analysis["title"]), Spacer(1, 3)])
-            for block in analysis.get("sections") or []:
-                parts.extend([subtitle(block["title"]), Spacer(1, 2), kv(block["rows"]), Spacer(1, 4)])
-            for table in analysis.get("tables") or []:
-                parts.extend([
-                    Spacer(1, 4), subtitle(table["title"]), Spacer(1, 2),
-                    grid(
-                        table["headers"], table["rows"],
-                        [width * 178 / sum(table["widths"]) * mm for width in table["widths"]],
-                    ),
-                ])
-            parts.append(Spacer(1, 6))
-        add("Analyse financière", parts)
-    else:
-        add("Analyse financière", para("Aucune analyse enregistrée.", "note"))
-    if documents["has_checklist"]:
-        if documents["missing"]:
-            add("Pièces à réunir", grid(
-                ["Libellé", "État"], documents["missing"], [120 * mm, 58 * mm],
-            ))
-        else:
-            add("Pièces à réunir", para("Toutes les pièces listées sont déjà jointes.", "note"))
-    add("Fichiers déjà joints", grid(
-        ["Libellé", "Nature", "Fichier"], documents["files"], [74 * mm, 34 * mm, 70 * mm],
-    ))
-    if data["contracts"]:
-        add("Contrats", grid(
-            ["Contrat", "Statut", "Généré le", "Par", "Signé le"],
-            data["contracts"],
-            [52 * mm, 28 * mm, 32 * mm, 34 * mm, 32 * mm],
-        ))
-    if data["conditions"]:
-        add("Réserves", grid(
-            ["Statut et stade", "Réserve et justificatifs", "Suivi"],
-            data["conditions"],
-            [36 * mm, 100 * mm, 42 * mm],
-        ))
-    add("Historique et audit", grid(
-        ["Date", "Événement", "Acteur", "Détail"],
-        data["history"],
-        [34 * mm, 38 * mm, 42 * mm, 64 * mm],
-    ))
-    add("Circuit d'approbation", grid(
-        ["Étape", "Décision", "Avis", "Acteur", "Date", "Commentaire"],
-        data["decisions"],
-        [34 * mm, 24 * mm, 26 * mm, 30 * mm, 28 * mm, 36 * mm],
-    ))
-
-    for index, (title, flowable) in enumerate(blocks, start=1):
-        story.append(KeepTogether([section(index, title), Spacer(1, 3)]))
-        if isinstance(flowable, list):
-            story.extend(flowable)
-        else:
-            story.append(flowable)
-        story.append(Spacer(1, 6))
-
-    buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        leftMargin=16 * mm,
-        rightMargin=16 * mm,
-        topMargin=28 * mm,
-        bottomMargin=18 * mm,
-        title=f"Dossier {data['reference']}",
-        author=data["filiale"],
-    )
-    logo_bytes = data.get("logo")
-
-    def paint(canvas, doc_):
-        canvas.saveState()
-        width, height = A4
-        header_h = 18 * mm
-        canvas.setFillColor(sidebar)
-        canvas.rect(0, height - header_h, width, header_h, fill=1, stroke=0)
-        canvas.setFillColor(accent)
-        canvas.rect(0, height - header_h - 1.8 * mm, width, 1.8 * mm, fill=1, stroke=0)
-        text_x = 14 * mm
-        if logo_bytes:
-            try:
-                from reportlab.lib.utils import ImageReader
-
-                canvas.setFillColor(white)
-                canvas.roundRect(8 * mm, height - header_h + 2.4 * mm, 18 * mm, 13.2 * mm, 1.6 * mm, fill=1, stroke=0)
-                canvas.drawImage(
-                    ImageReader(io.BytesIO(logo_bytes)),
-                    9 * mm,
-                    height - header_h + 3 * mm,
-                    width=16 * mm,
-                    height=12 * mm,
-                    preserveAspectRatio=True,
-                    mask="auto",
-                    anchor="c",
-                )
-                text_x = 30 * mm
-            except Exception:
-                text_x = 14 * mm
-        canvas.setFillColor(sidebar_text)
-        canvas.setFont(font_b, 12)
-        canvas.drawString(text_x, height - 8 * mm, data["filiale"][:58])
-        canvas.setFont(font, 8)
-        canvas.drawRightString(width - 12 * mm, height - 7.6 * mm, "Dossier de crédit")
-        if data.get("filiale_meta"):
-            canvas.setFont(font, 7.5)
-            canvas.drawString(text_x, height - 13.2 * mm, data["filiale_meta"][:95])
-        canvas.setFillColor(accent)
-        canvas.rect(0, 12 * mm, width, 1.4 * mm, fill=1, stroke=0)
-        canvas.setFillColor(sidebar)
-        canvas.rect(0, 0, width, 12 * mm, fill=1, stroke=0)
-        canvas.setFillColor(sidebar_text)
-        canvas.setFont(font, 8)
-        canvas.drawString(12 * mm, 4.4 * mm, f"{data['filiale']}   ·   {data['reference']}"[:80])
-        canvas.drawRightString(width - 12 * mm, 4.4 * mm, f"Page {doc_.page}")
-        canvas.restoreState()
-
-    doc.build(story, onFirstPage=paint, onLaterPages=paint)
-    return buffer.getvalue()

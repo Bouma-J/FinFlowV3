@@ -14,7 +14,8 @@ import {
 import { useState, type FormEvent } from "react";
 
 import { api } from "@/api/client";
-import type { Surety } from "@/api/types";
+import type { SigningMandate, Surety } from "@/api/types";
+import { MandatesEditor } from "@/components/MandatesEditor";
 import {
   FreeDocumentsEditor,
   appendFreeDocuments,
@@ -55,7 +56,7 @@ const LEGAL_FORMS = [
 
 const TEXT_KEYS = [
   // Physique
-  "last_name", "first_name", "birth_date", "birth_country",
+  "last_name", "first_name", "birth_date", "birth_country", "birth_city",
   "activity", "marital_status", "matrimonial_regime", "estimated_income",
   "monthly_charges", "existing_monthly_payments",
   "id_document_type", "national_id", "id_document_issue_date",
@@ -122,6 +123,7 @@ export function SuretyForm({
     initial ? fromSurety(initial) : emptyText(),
   );
   const [files, setFiles] = useState<FileState>(emptyFiles());
+  const [mandates, setMandates] = useState<SigningMandate[]>(initial?.signing_mandates ?? []);
   const [extraPhones, setExtraPhones] = useState<string[]>(
     initial?.phones?.map((p) => p.number) ?? [],
   );
@@ -169,6 +171,10 @@ export function SuretyForm({
       }
       const phones = extraPhones.map((p) => p.trim()).filter(Boolean);
       fd.append("additional_phones", JSON.stringify(phones));
+      const signingMandates = isMoral ? mandates : [];
+      if (JSON.stringify(signingMandates) !== JSON.stringify(initial?.signing_mandates ?? [])) {
+        fd.append("signing_mandates", JSON.stringify(signingMandates));
+      }
       fd.append("commitment_ceiling", ceiling.trim() || "0");
       appendFreeDocuments(fd, docDrafts, deletedDocIds);
 
@@ -181,6 +187,7 @@ export function SuretyForm({
       qc.invalidateQueries({ queryKey: ["sureties"] });
       qc.invalidateQueries({ queryKey: ["collateral-summary"] });
       if (initial) {
+        qc.invalidateQueries({ queryKey: ["contract-signatories"] });
         qc.invalidateQueries({ queryKey: ["surety", initial.id] });
       }
       onSuccess(data);
@@ -303,6 +310,7 @@ export function SuretyForm({
               <Text label="Prénom" value={text.first_name} onChange={set("first_name")} />
               <Text label="Date de naissance" type="date" value={text.birth_date} onChange={set("birth_date")} />
               <Text label="Pays de naissance" value={text.birth_country} onChange={set("birth_country")} />
+              <Text label="Ville ou commune de naissance" value={text.birth_city} onChange={set("birth_city")} />
               <Text label="Activité de la caution" value={text.activity} onChange={set("activity")} />
               <Select label="Situation matrimoniale" value={text.marital_status} onChange={set("marital_status")} options={MARITAL} />
               {text.marital_status === "MARRIED" && (
@@ -382,7 +390,7 @@ export function SuretyForm({
               </div>
               <div className="field">
                 <span>Disponible</span>
-                <strong>{formatMoney(initial.available_ceiling)}</strong>
+                <strong>{initial.available_ceiling == null ? "Sans plafond" : formatMoney(initial.available_ceiling)}</strong>
               </div>
             </>
           )}
@@ -408,6 +416,7 @@ export function SuretyForm({
         />
       </Card>
 
+      {isMoral && <MandatesEditor title="Mandats de signature de la caution" mandates={mandates} onChange={setMandates} />}
       {error && <div className="form-error">{error}</div>}
       <div className="page-actions">
         <button type="button" className="btn btn-ghost" onClick={onCancel}>

@@ -23,7 +23,7 @@ from apps.corebanking.services import (
     RestAdapter, get_adapter, normalize_client_situation,
     normalize_cbs_credit_rows, resolve_active_connector,
 )
-from apps.corebanking.disbursement import disbursement_mode
+from apps.corebanking.disbursement import disbursement_mode, execution_mode
 from apps.tenants.models import Tenant
 
 
@@ -75,6 +75,7 @@ def main():
         'host': urlsplit(connector.base_url).hostname,
         'normal_adapter': type(get_adapter(connector)).__name__,
         'disbursement_mode': disbursement_mode(connector),
+        'disbursement_execution_mode': execution_mode(connector),
         'force_simulate': bool(rules.get('force_simulate')),
         'trust': 'System trust plus requests CA bundle; TLS verification enabled',
         'gap_after_each_response_seconds': 3, 'automatic_retries': 0,

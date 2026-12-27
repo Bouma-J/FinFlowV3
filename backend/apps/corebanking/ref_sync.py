@@ -167,9 +167,7 @@ def sync_cbs_referentials(
     - motifs de décision → ``DecisionMotif``
     - professions → ``CbsProfession``
     """
-    connector = connector or resolve_active_connector(tenant_id)
-    if connector is None:
-        raise CoreBankingError("Aucun connecteur CBS actif pour cette filiale.")
+    connector = resolve_active_connector(tenant_id, expected=connector)
 
     selected = {
         s.strip().lower()
@@ -229,12 +227,14 @@ def sync_cbs_referentials(
     return report
 
 
+@transaction.atomic
 def _ensure_ref_endpoints(connector: CoreBankingConnector) -> None:
+    connector = CoreBankingConnector.all_tenants.select_for_update().get(pk=connector.pk)
     rules = deepcopy(connector.mapping_rules or {})
     endpoints = dict(rules.get("endpoints") or {})
     changed = False
     for key, path in PERFECT_ENDPOINTS.items():
-        if key.startswith("ref_") and endpoints.get(key) != path:
+        if key.startswith("ref_") and key not in endpoints:
             endpoints[key] = path
             changed = True
     if not changed:
@@ -454,9 +454,11 @@ def _sync_financing_objects(
     return bucket
 
 
+@transaction.atomic
 def _merge_purpose_map(
     connector: CoreBankingConnector, updates: dict[str, str]
 ) -> None:
+    connector = CoreBankingConnector.all_tenants.select_for_update().get(pk=connector.pk)
     rules = deepcopy(connector.mapping_rules or {})
     disb = dict(rules.get("disbursement") or {})
     purpose_map = {

@@ -27,6 +27,13 @@ SHOCKS = {"purchase_stress_pct": "50", "receivable_delay_days": "6"}
 BASES = {"stress_monthly_purchases": "200", "stress_monthly_credit_sales": "300"}
 
 
+@pytest.mark.parametrize(("expenses", "income"), [(None, 250000), ("0", 320000), ("90000", 257000), ("110000", 240000)])
+def test_extra_activity_uses_documented_costs_and_keeps_losses(expenses, income):
+    row = {"label": "Commerce", "turnover": "100000", "expenses": expenses}
+    metrics = calculate("INDIVIDUAL", {"extra_activities": [row]}, salary_income=D("250000"), informal_income_weight=D(70))
+    assert metrics["weighted_income"] == income
+
+
 @pytest.mark.parametrize("kind", ["INDIVIDUAL", "PROFESSIONAL", "CORPORATE"])
 @pytest.mark.parametrize("details,fields", [(CAMPAIGN, {}), (CREATION, FORECAST)])
 def test_seasonal_and_creation_stress_use_the_expenses_of_the_selected_activity(kind, details, fields):

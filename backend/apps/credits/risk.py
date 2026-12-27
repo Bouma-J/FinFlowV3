@@ -26,14 +26,17 @@ def risk_level_from_analysis(analysis) -> int | None:
     from .scoring import scoring_grid
 
     policy = get_instruction_policy(analysis.tenant_id, application=analysis.application)
-    rec = (getattr(analysis, "recommendation", None) or "").upper()
-    recommendation_risk = {"UNFAVORABLE": 5, "CONDITIONAL": 3, "FAVORABLE": 2}.get(rec)
     score = _dec(getattr(analysis, "internal_score", None))
     cutoffs = [Decimal(str(value)) for value in scoring_grid(analysis)["risk_cutoffs"]]
     score_risk = None if score is None else next((index + 1 for index, limit in enumerate(cutoffs) if score >= limit), 5)
-    if policy.risk_mode == "SCORE":
+    return decision_risk(getattr(analysis, "recommendation", ""), score_risk, policy.risk_mode)
+
+
+def decision_risk(recommendation, score_risk, mode):
+    recommendation_risk = {"UNFAVORABLE": 5, "CONDITIONAL": 3, "FAVORABLE": 2}.get((recommendation or "").upper())
+    if mode == "SCORE":
         return score_risk if score_risk is not None else recommendation_risk
-    if policy.risk_mode == "CONSERVATIVE":
+    if mode == "CONSERVATIVE":
         values = [value for value in (score_risk, recommendation_risk) if value is not None]
         return max(values) if values else None
     return recommendation_risk if recommendation_risk is not None else score_risk

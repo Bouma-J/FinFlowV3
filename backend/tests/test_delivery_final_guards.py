@@ -61,9 +61,9 @@ def test_monthly_effort_uses_preserved_frequency_after_referential_change(approv
 ])
 def test_production_setup_rejects_simulation_before_any_network_call(approved, settings, monkeypatch, protocol, url, rules):
     settings.ALLOW_SIMULATED_CBS_SETUP = False
-    connector = CoreBankingConnector(tenant=approved.tenant, name="Simulation interdite", protocol=protocol, base_url=url, mapping_rules=rules)
+    connector = CoreBankingConnector.all_tenants.create(tenant=approved.tenant, name="Simulation interdite", protocol=protocol, base_url=url, mapping_rules=rules)
     cbs = Mock(side_effect=AssertionError("Aucun réseau réel en test"))
-    monkeypatch.setattr("apps.corebanking.disbursement.send_operation", cbs)
+    monkeypatch.setattr("apps.corebanking.services.RestAdapter.send", cbs)
     with pytest.raises(CoreBankingError, match="réelle exige"):
         submit_credit_to_cbs(approved, connector=connector)
     cbs.assert_not_called()

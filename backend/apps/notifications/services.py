@@ -2,12 +2,13 @@
 Envoi des alertes e-mail liées aux circuits d'approbation.
 
 - Étape suivante : utilisateurs du rôle de l'étape qui vient d'être ouverte.
-  Pour le rôle Chef d'agence : limité à l'agence du dossier (sinon toute la filiale).
+  Pour le rôle Chef d'agence : limité à l'agence du dossier.
 - Fin de circuit : initiateur + tous les intervenants ayant agi.
 """
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -22,6 +23,14 @@ from .models import NotificationLog, TenantNotificationSettings
 
 logger = logging.getLogger("finflow")
 User = get_user_model()
+SLA_SUBJECT = "[FIN_FLOW] Délai dépassé"
+
+
+def recent_sla_alerts(now):
+    return NotificationLog.all_tenants.filter(
+        Q(subject__startswith=SLA_SUBJECT) | Q(subject__startswith="[FIN_FLOW][SLA]"),
+        kind=NotificationLog.Kind.STEP, created_at__gte=now - timedelta(hours=24),
+    )
 
 
 def _settings_for(tenant) -> TenantNotificationSettings | None:
@@ -227,15 +236,6 @@ def _describe_target(instance) -> dict:
     }
 
 
-def _group_role_name(group) -> str:
-    if group is None:
-        return ""
-    role = getattr(group, "tenant_role", None)
-    if role is not None and getattr(role, "name", None):
-        return str(role.name)
-    return str(getattr(group, "name", "") or "")
-
-
 def _group_is_chef_agence(group) -> bool:
     from apps.accounts.capabilities import AGENCY_MANAGER, group_has_capability
 
@@ -264,74 +264,46 @@ def _target_agency_id(instance):
     return None
 
 
-def _users_for_group(group, tenant_id, *, agency_id=None):
-    """Membres du rôle (+ délégataires). Optionnellement restreints à une agence.
+def _can_read_target(user, target):
+    from apps.common.access import apply_data_scope
 
-    Si ``agency_id`` est fourni mais qu'aucun membre n'y est rattaché, repli
-    sur l'ensemble du rôle filiale (évite un dossier sans alerte).
-    """
-    from apps.accounts.models import Delegation
-
-    if group is None:
-        return User.objects.none()
-    qs = User.objects.filter(
-        groups=group,
-        is_active=True,
-    ).exclude(email="")
-    if tenant_id:
-        qs = qs.filter(Q(tenant_id=tenant_id) | Q(is_group_level=True)).distinct()
-
-    if agency_id:
-        scoped = qs.filter(
-            Q(agency_id=agency_id) | Q(agencies=agency_id)
-        ).distinct()
-        if scoped.exists():
-            qs = scoped
-        else:
-            logger.info(
-                "Aucun destinataire du rôle « %s » pour l'agence %s — "
-                "repli sur tous les membres du rôle.",
-                _group_role_name(group) or getattr(group, "name", group),
-                agency_id,
-            )
-
-    member_ids = list(qs.values_list("id", flat=True))
-    today = timezone.now().date()
-    delegate_ids = list(
-        Delegation.objects.filter(
-            delegator_id__in=member_ids,
-            is_active=True,
-            start_date__lte=today,
-            end_date__gte=today,
-        ).values_list("delegate_id", flat=True)
-    )
-    if not delegate_ids:
-        return qs
-
-    delegates = User.objects.filter(
-        id__in=delegate_ids,
-        is_active=True,
-    ).exclude(email="")
-    if tenant_id:
-        delegates = delegates.filter(
-            Q(tenant_id=tenant_id) | Q(is_group_level=True)
-        )
-    return User.objects.filter(
-        Q(pk__in=member_ids) | Q(pk__in=delegates.values_list("id", flat=True))
-    ).distinct()
+    if target is None or not user.is_active:
+        return False
+    if not user.is_group_level and user.tenant_id != target.tenant_id:
+        return False
+    meta = target._meta
+    if not user.has_perm(f"{meta.app_label}.view_{meta.model_name}"):
+        return False
+    return apply_data_scope(type(target).all_tenants.filter(pk=target.pk, tenant_id=target.tenant_id), user).exists()
 
 
 def _users_for_step(instance, step):
-    """Destinataires d'une alerte d'étape (agence pour Chef d'agence)."""
-    group = getattr(step, "required_group", None)
-    agency_id = None
-    if _group_is_chef_agence(group):
-        agency_id = _target_agency_id(instance)
-    return _users_for_group(
-        group,
-        getattr(instance, "tenant_id", None),
-        agency_id=agency_id,
-    )
+    """Destinataires directs et suppléants pouvant consulter et traiter le dossier."""
+    from apps.credits.models import CreditApplication
+    from apps.workflow.services import applicable_delegations, user_can_act, _self_validation_error, step_requires_group_committee
+
+    group = step.required_group
+    if group is None:
+        return User.objects.none()
+    target = instance.target
+    application = target if isinstance(target, CreditApplication) else None
+    within_tenant = Q(tenant_id=instance.tenant_id) | Q(is_group_level=True)
+    members = User.objects.filter(within_tenant, groups=group, is_active=True)
+    agency_id = _target_agency_id(instance) if _group_is_chef_agence(group) else None
+    if agency_id:
+        members = members.filter(Q(agency_id=agency_id) | Q(agencies=agency_id)).distinct()
+
+    delegates = applicable_delegations(step, application, instance.amount).filter(delegator__in=members)
+    selected = Q(pk__in=members.values("pk")) | Q(pk__in=delegates.values("delegate_id"))
+    if step_requires_group_committee(step):
+        from apps.accounts.capabilities import GROUP_CREDIT_COMMITTEE, users_with_capability, user_has_capability
+        group_officers = users_with_capability(User.objects.filter(is_group_level=True, is_active=True), GROUP_CREDIT_COMMITTEE)
+        selected |= Q(pk__in=[user.pk for user in group_officers if user_has_capability(user, GROUP_CREDIT_COMMITTEE)])
+    candidates = User.objects.filter(within_tenant, selected, is_active=True).exclude(email="")
+    eligible = [user.pk for user in candidates if _can_read_target(user, target)
+                and not _self_validation_error(user, target)
+                and user_can_act(user, step, application, instance.amount)]
+    return User.objects.filter(pk__in=eligible)
 
 
 def _emails(users) -> list[str]:
@@ -476,9 +448,10 @@ def _send_email(
     html_body: str,
     workflow_instance_id=None,
     approval_task_id=None,
-) -> NotificationLog:
+    sla_reminder=False,
+) -> NotificationLog | None:
     # all_tenants : création hors requête HTTP (Celery / batchs).
-    log = NotificationLog.all_tenants.create(
+    log = NotificationLog(
         tenant=tenant,
         kind=kind,
         status=NotificationLog.Status.PENDING,
@@ -488,6 +461,21 @@ def _send_email(
         workflow_instance_id=workflow_instance_id,
         approval_task_id=approval_task_id,
     )
+    if sla_reminder:
+        from apps.workflow.models import ApprovalTask
+
+        # Réserver le rappel sous verrou, puis libérer la tâche avant le transport SMTP.
+        with transaction.atomic():
+            now = timezone.now()
+            overdue = ApprovalTask.all_tenants.select_for_update(of=("self",)).filter(
+                pk=approval_task_id, tenant=tenant, status=ApprovalTask.Status.PENDING,
+                instance__status="IN_PROGRESS", due_at__lt=now,
+            ).first()
+            if not overdue or recent_sla_alerts(now).filter(approval_task_id=approval_task_id).exists():
+                return None
+            log.save(force_insert=True)
+    else:
+        log.save(force_insert=True)
     if not recipients:
         log.status = NotificationLog.Status.SKIPPED
         log.error_message = "Aucun destinataire avec adresse e-mail."
@@ -496,7 +484,7 @@ def _send_email(
 
     from_email = None  # résolu dans send_email_for_tenant
     cc = []
-    if prefs.cc_tenant_email and tenant.email:
+    if prefs.cc_tenant_email and tenant.email and not workflow_instance_id:
         cc.append(tenant.email)
     reply_to = [prefs.reply_to] if prefs.reply_to else None
 
@@ -519,6 +507,24 @@ def _send_email(
         log.status = NotificationLog.Status.FAILED
         log.error_message = str(exc)
         log.save(update_fields=["status", "error_message", "updated_at"])
+    return log
+
+
+def _send_workflow_email(*, tenant, prefs, recipients, **message):
+    # Le journal d'origine garde le résultat de l'envoi aux acteurs habilités.
+    log = _send_email(tenant=tenant, prefs=prefs, recipients=recipients, **message)
+    if log and prefs.cc_tenant_email and tenant.email and tenant.email.lower() not in {addr.lower() for addr in recipients}:
+        text = (
+            "Une notification de circuit est disponible dans FinFlow."
+            if recipients else
+            "Aucun destinataire habilité avec une adresse e-mail pour cette notification. Vérifiez le rôle, ses affectations et les délégations dans FinFlow."
+        )
+        _send_email(
+            tenant=tenant, prefs=prefs, kind=message["kind"], recipients=[tenant.email],
+            subject="[FIN_FLOW] Suivi des notifications de circuit",
+            text_body=text, html_body=f"<p>{escape(text)}</p>",
+            workflow_instance_id=message["workflow_instance_id"],
+        )
     return log
 
 
@@ -558,7 +564,7 @@ def notify_step_opened(instance, step, task=None):
         tenant=tenant,
         extra=f"Étape à traiter : {step.name}",
     )
-    return _send_email(
+    return _send_workflow_email(
         tenant=tenant,
         prefs=prefs,
         kind=NotificationLog.Kind.STEP,
@@ -599,7 +605,7 @@ def notify_workflow_outcome(instance, outcome: str):
 
     is_credit = _is_credit_application(instance)
     # Initiateur en premier, puis les autres acteurs du circuit.
-    recipients = _emails(_initiator_users(instance) + _participant_users(instance))
+    recipients = _emails(user for user in _participant_users(instance) if _can_read_target(user, instance.target))
 
     meta = _describe_target(instance)
     client_bit = (
@@ -700,7 +706,7 @@ def notify_workflow_outcome(instance, outcome: str):
         extra=extra,
         cta_label=cta_label,
     )
-    return _send_email(
+    return _send_workflow_email(
         tenant=tenant,
         prefs=prefs,
         kind=kind,
@@ -759,7 +765,7 @@ def notify_sla_breach(task):
     meta = _describe_target(instance)
     due = _format_when(task.due_at)
     subject = _alert_subject(
-        "[FIN_FLOW] Délai dépassé",
+        SLA_SUBJECT,
         meta,
         fallback=f"{meta['process_label']} {meta['reference']}".strip(),
     )
@@ -774,7 +780,7 @@ def notify_sla_breach(task):
         tenant=tenant,
         extra=f"Étape : {step.name}",
     )
-    return _send_email(
+    return _send_workflow_email(
         tenant=tenant,
         prefs=prefs,
         kind=NotificationLog.Kind.STEP,
@@ -784,6 +790,7 @@ def notify_sla_breach(task):
         html_body=html,
         workflow_instance_id=instance.id,
         approval_task_id=task.id,
+        sla_reminder=True,
     )
 
 

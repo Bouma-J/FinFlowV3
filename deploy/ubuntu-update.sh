@@ -448,9 +448,11 @@ post_deploy() {
   compose exec -T backend python manage.py sync_role_packs
   ok "Packs RBAC synchronisés."
 
-  log "Bootstrap filiales (catalogue, Perfect, circuits ML/Dation/Formalisation)…"
+  log "Mise à jour des référentiels des filiales (catalogue, pièces et circuits d’après-vente)…"
   compose exec -T backend python manage.py bootstrap_all_tenants
   ok "Filiales bootstrapées."
+  log "Vérification des anciennes pièces de crédit et de la GED…"
+  compose exec -T backend python manage.py reconcile_credit_documents
 }
 
 refresh_helpers() {

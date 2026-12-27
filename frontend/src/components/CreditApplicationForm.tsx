@@ -354,13 +354,13 @@ function computeLastDueDate(
   if (!firstDue || !periodicity || !durationMonths) return "";
   const perYear = periodsPerYearMap[periodicity];
   if (!perYear) return "";
-  const count = Math.max(1, Math.ceil((durationMonths / 12) * perYear));
+  const count = Math.max(1, Math.ceil((durationMonths * perYear) / 12));
   const steps = count - 1;
   const d = new Date(firstDue);
   if (Number.isNaN(d.getTime())) return "";
-  if (periodicity === "DAILY") d.setDate(d.getDate() + steps);
-  else if (periodicity === "WEEKLY") d.setDate(d.getDate() + steps * 7);
-  else if (periodicity === "BIMONTHLY") d.setDate(d.getDate() + steps * 15);
+  if (periodicity === "DAILY") d.setUTCDate(d.getUTCDate() + steps);
+  else if (periodicity === "WEEKLY") d.setUTCDate(d.getUTCDate() + steps * 7);
+  else if (periodicity === "BIMONTHLY") d.setUTCDate(d.getUTCDate() + steps * 15);
   else {
     const monthsMap: Record<string, number> = {
       MONTHLY: 1,
@@ -369,7 +369,10 @@ function computeLastDueDate(
       ANNUAL: 12,
     };
     const months = monthsMap[periodicity] ?? Math.max(1, Math.round(12 / perYear));
-    d.setMonth(d.getMonth() + steps * months);
+    const requestedDay = d.getUTCDate();
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() + steps * months + 1, 0);
+    d.setUTCDate(Math.min(requestedDay, d.getUTCDate()));
   }
   return d.toISOString().slice(0, 10);
 }
@@ -424,6 +427,11 @@ function emptyAccount(): AccountDraft {
   };
 }
 
+function writeKey() {
+  // getRandomValues est aussi disponible sur les installations intranet HTTP.
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export function CreditApplicationForm({
   initial,
   defaultClientId,
@@ -461,6 +469,9 @@ export function CreditApplicationForm({
   const [stockPhotos, setStockPhotos] = useState<File[]>([]);
   // Scans en attente d'envoi, indexés par libellé de pièce.
   const [pendingFiles, setPendingFiles] = useState<Record<string, File>>({});
+  const [savedApplication, setSavedApplication] = useState<CreditApplication | null>(null);
+  const [submissionKey] = useState(writeKey);
+  const [uploadKeys] = useState(() => new Map<string, { file: File; key: string }>());
   // Pièces déjà scannées (mode édition), indexées par libellé.
   const [documents, setDocuments] = useState<CreditDocument[]>(
     initial?.documents ?? [],
@@ -749,8 +760,40 @@ export function CreditApplicationForm({
     [text.first_due_date, text.periodicity, text.duration_months, periodsPerYear],
   );
 
+  async function uploadDocuments(app: CreditApplication) {
+    for (const [label, file] of Object.entries(pendingFiles)) {
+      let attempt = uploadKeys.get(label);
+      if (!attempt || attempt.file !== file) {
+        attempt = { file, key: writeKey() };
+        uploadKeys.set(label, attempt);
+      }
+      const fd = new FormData();
+      fd.append("application", app.id);
+      fd.append("label", label);
+      fd.append("file", file);
+      const { data } = await api.post<CreditDocument>("/credit-documents/", fd, {
+        headers: { "Idempotency-Key": attempt.key },
+      });
+      setDocuments((previous) => [...previous.filter((doc) => doc.id !== data.id), data]);
+      setPendingFiles((previous) => {
+        const remaining = { ...previous };
+        delete remaining[label];
+        return remaining;
+      });
+    }
+    return app;
+  }
+
+  function openSavedApplication(app: CreditApplication) {
+    qc.invalidateQueries({ queryKey: ["credit-applications"] });
+    qc.invalidateQueries({ queryKey: ["credit-application", app.id] });
+    qc.invalidateQueries({ queryKey: ["client", client] });
+    onCreated(app);
+  }
+
   const mutation = useMutation({
     mutationFn: async () => {
+      if (savedApplication) return uploadDocuments(savedApplication);
       const fd = new FormData();
       fd.append("client", client);
       for (const key of TEXT_KEYS) {
@@ -817,32 +860,22 @@ export function CreditApplicationForm({
         });
       }
       for (const photo of stockPhotos) fd.append("stock_photos", photo);
+      const options = { headers: { "Idempotency-Key": submissionKey } };
       const app = isEdit
         ? (
             await api.patch<CreditApplication>(
               `/credit-applications/${initial!.id}/`,
               fd,
+              options,
             )
           ).data
-        : (await api.post<CreditApplication>("/credit-applications/", fd)).data;
-
-      // Envoi des scans joints à chaque pièce, une fois le dossier enregistré.
-      const entries = Object.entries(pendingFiles);
-      for (const [label, file] of entries) {
-        const docFd = new FormData();
-        docFd.append("application", app.id);
-        docFd.append("label", label);
-        docFd.append("file", file);
-        await api.post("/credit-documents/", docFd);
-      }
-      return app;
+        : (await api.post<CreditApplication>("/credit-applications/", fd, options)).data;
+      setSavedApplication(app);
+      return uploadDocuments(app);
     },
     onSuccess: (app) => {
       setPendingFiles({});
-      qc.invalidateQueries({ queryKey: ["credit-applications"] });
-      qc.invalidateQueries({ queryKey: ["credit-application", app.id] });
-      qc.invalidateQueries({ queryKey: ["client", client] });
-      onCreated(app);
+      openSavedApplication(app);
     },
     onError: (e: unknown) => {
       const resp = (
@@ -948,6 +981,31 @@ export function CreditApplicationForm({
     mutation.mutate();
   }
 
+  if (savedApplication) {
+    return (
+      <div className="card"><div className="card-body stack">
+        <strong>Dossier {savedApplication.reference} enregistré</strong>
+        {Object.entries(pendingFiles).map(([label, file]) => (
+          <label className="field" key={label}>
+            <span>{label} — {file.name}</span>
+            <input type="file" accept="image/*,application/pdf" disabled={mutation.isPending}
+              aria-label={`Remplacer le fichier pour ${label}`}
+              onChange={(e) => { if (e.target.files?.[0]) attachScan(label, e.target.files[0]); }} />
+          </label>
+        ))}
+        {error && <div className="form-error" role="alert">{error}</div>}
+        <div className="credit-form-actions">
+          <button type="button" className="btn btn-ghost" disabled={mutation.isPending}
+            onClick={() => openSavedApplication(savedApplication)}>Ouvrir le dossier</button>
+          <button type="button" className="btn btn-primary" disabled={mutation.isPending}
+            onClick={() => { setError(null); mutation.mutate(); }}>
+            {mutation.isPending ? "Dépôt en cours…" : "Reprendre le dépôt des pièces"}
+          </button>
+        </div>
+      </div></div>
+    );
+  }
+
   return (
     <form className="credit-form" onSubmit={submit} noValidate>
       <aside className="credit-form-nav">
@@ -984,6 +1042,7 @@ export function CreditApplicationForm({
               Client <em className="req"> *</em>
             </span>
             <ClientAutocomplete
+              activeOnly
               value={client}
               onChange={(id) => setClient(id)}
               required
@@ -1313,6 +1372,7 @@ export function CreditApplicationForm({
               <ReadOnly label="Prénom" value={selectedClient?.first_name} />
               <ReadOnly label="Date de naissance" value={showDate(selectedClient?.birth_date)} />
               <ReadOnly label="Pays de naissance" value={selectedClient?.birth_country} />
+              <ReadOnly label="Ville ou commune de naissance" value={selectedClient?.birth_city} />
               <ReadOnly label="Nationalité" value={selectedClient?.nationality} />
               <ReadOnly label="Profession" value={selectedClient?.profession} />
               <ReadOnly label="Téléphone" value={selectedClient?.phone} />

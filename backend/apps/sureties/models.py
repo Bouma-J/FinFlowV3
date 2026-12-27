@@ -46,6 +46,7 @@ class Surety(TenantScopedModel, AuthoredModel):
     last_name = models.CharField("nom", max_length=100, blank=True)
     birth_date = models.DateField("date de naissance", null=True, blank=True)
     birth_country = models.CharField("pays de naissance", max_length=100, blank=True)
+    birth_city = models.CharField("ville ou commune de naissance", max_length=100, blank=True)
     activity = models.CharField("activité de la caution", max_length=200, blank=True)
     marital_status = models.CharField(
         "situation matrimoniale", max_length=15,
@@ -109,6 +110,7 @@ class Surety(TenantScopedModel, AuthoredModel):
 
     # Gérant de l'entreprise de caution
     manager_last_name = models.CharField("nom du gérant", max_length=100, blank=True)
+    signing_mandates = models.JSONField("mandats de signature de la caution", default=list, blank=True)
     manager_first_name = models.CharField(
         "prénom du gérant", max_length=100, blank=True
     )
@@ -177,6 +179,10 @@ class Surety(TenantScopedModel, AuthoredModel):
         return self.display_name
 
     @property
+    def is_legal_entity(self):
+        return self.surety_type == self.SuretyType.MORAL
+
+    @property
     def display_name(self):
         if self.surety_type == self.SuretyType.MORAL:
             return (
@@ -215,6 +221,8 @@ class Surety(TenantScopedModel, AuthoredModel):
 
     @property
     def available_ceiling(self):
+        if not self.commitment_ceiling:
+            return None
         return self.commitment_ceiling - self.total_committed
 
 

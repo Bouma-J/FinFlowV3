@@ -75,7 +75,7 @@ Liste non exhaustive — le détail des champs est dans Swagger.
 
 ### GED
 - `GET /documents/{id}/download/` → `{ url, … }`
-- `POST /documents/upload_url/` → URL PUT S3
+- `POST /documents/upload_url/` fournit une URL de dépôt physique S3. Ce parcours technique ne crée pas de fiche GED. Pour verser une pièce consultable dans un dossier, utiliser le dépôt documentaire du formulaire ou de l’API GED.
 
 ### CBS
 - `POST /cbs-connectors/{id}/test_operation/`

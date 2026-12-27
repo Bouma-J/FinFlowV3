@@ -88,7 +88,7 @@ def test_import_is_idempotent(tenant_a, sim_connector):
 
 def test_is_live_cbs_connector_requires_url_and_cbs_mode(tenant_a):
     with tenant_context(tenant_a.id):
-        empty = CoreBankingConnector.objects.create(
+        empty = CoreBankingConnector(
             tenant=tenant_a,
             name="Empty",
             protocol="REST",
@@ -96,7 +96,7 @@ def test_is_live_cbs_connector_requires_url_and_cbs_mode(tenant_a):
             mapping_rules={"disbursement": {"mode": "CBS"}, "force_simulate": False},
             is_active=True,
         )
-        live = CoreBankingConnector.objects.create(
+        live = CoreBankingConnector(
             tenant=tenant_a,
             name="Live",
             protocol="REST",
@@ -104,7 +104,7 @@ def test_is_live_cbs_connector_requires_url_and_cbs_mode(tenant_a):
             mapping_rules={"disbursement": {"mode": "CBS"}, "force_simulate": False},
             is_active=True,
         )
-        local = CoreBankingConnector.objects.create(
+        local = CoreBankingConnector(
             tenant=tenant_a,
             name="Local",
             protocol="REST",

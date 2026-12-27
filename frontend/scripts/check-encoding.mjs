@@ -8,6 +8,7 @@ const root = resolve(process.argv[2] || fileURLToPath(new URL("..", import.meta.
 const excluded = new Set([
   ".git", ".venv", "venv", "node_modules", "dist", "__pycache__",
   ".pytest_cache", ".mypy_cache", ".ruff_cache", "htmlcov", "media", "staticfiles",
+  "test-results", "test-results-api", "playwright-report",
 ]);
 const extensions = new Set([
   ".py", ".tsx", ".ts", ".js", ".jsx", ".mjs", ".cjs", ".css", ".scss",

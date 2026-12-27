@@ -33,6 +33,7 @@ POLICY_LABELS = {
     "require_setup_authorizer_separation": "Autorisateur et exécutant distincts",
     "recheck_kyc_on_setup": "Revérifier le KYC avant mise en place",
     "require_verified_documents": "Exiger des documents vérifiés",
+    "require_independent_document_verifier": "Exiger un vérificateur indépendant pour les pièces du dossier",
 }
 ANALYSIS_FIELDS = {
     field.name: field for field in FinancialAnalysis._meta.fields

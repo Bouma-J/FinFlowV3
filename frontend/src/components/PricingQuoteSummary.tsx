@@ -10,6 +10,6 @@ export function PricingQuoteSummary({ quote }: { quote: PricingQuote }) {
     {quote.fees.lines.length > 0 && <table className="table"><thead><tr><th>Frais</th><th className="num">Base / hors taxe</th><th className="num">Taxe sur frais</th><th className="num">Total</th></tr></thead><tbody>
       {quote.fees.lines.map((line, index) => <tr key={index}><td>{line.label}</td><td className="num">{formatMoney(line.base_excluding_tax ?? line.amount, quote.currency)}</td><td className="num">{line.tax_amount == null ? "—" : formatMoney(line.tax_amount, quote.currency)}</td><td className="num">{formatMoney(line.amount, quote.currency)}</td></tr>)}
     </tbody><tfoot><tr><td colSpan={3}>Total des frais et taxes sur frais</td><td className="num">{formatMoney(quote.fees.total, quote.currency)}</td></tr></tfoot></table>}
-    <p className="muted small">Le détail couvre les frais renseignés et les taxes paramétrées sur ces frais. Les prélèvements sont réalisés dans le CBS ; les conditions doivent y être vérifiées avant mise en place. L'épargne est présentée séparément du coût du crédit.</p>
+    <p className="muted small">Le détail couvre les frais renseignés et les taxes paramétrées sur ces frais. Pour un décaissement via le CBS, vérifiez les conditions de prélèvement dans le CBS. L’épargne est présentée séparément du coût du crédit.</p>
   </div>;
 }

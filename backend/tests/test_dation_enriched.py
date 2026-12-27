@@ -160,6 +160,8 @@ def test_complete_realizes_source_guarantees(
             as_draft=True,
         )
         assert req.covers_claim() is True
+        req.status = DationRequest.Status.APPROVED
+        req.save(update_fields=["status"])
         complete_dation_request(req)
         req.refresh_from_db()
         g.refresh_from_db()

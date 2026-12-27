@@ -19,6 +19,7 @@ from apps.common.tenancy import get_current_tenant_id
 from apps.common.viewsets import TenantScopedViewSet
 
 from .list_filters import apply_document_list_filters
+from .access import visible_documents
 from .models import Document, DocumentCategory
 from .serializers import DocumentCategorySerializer, DocumentSerializer
 
@@ -56,19 +57,15 @@ class DocumentViewSet(TenantScopedViewSet):
     ordering = ["-created_at"]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = visible_documents(super().get_queryset(), get_current_tenant_id(), self.request.user)
         if getattr(self, "action", None) in (None, "list", "expiring_soon"):
             qs = apply_document_list_filters(qs, self.request)
         return qs
 
     def perform_create(self, serializer):
-        instance = serializer.save(uploaded_by=self.request.user)
-        instance.mime_type = getattr(instance.file.file, "content_type", "") or ""
-        instance.compute_hash()
-        instance.save(update_fields=["mime_type", "sha256", "size_bytes"])
-        from .quotas import bump_ged_usage
-
-        bump_ged_usage(instance.tenant_id, instance.size_bytes)
+        if not get_current_tenant_id():
+            raise ValidationError("Choisissez la filiale du document.")
+        serializer.save(uploaded_by=self.request.user, tenant_id=get_current_tenant_id())
 
     def _editable_evidence(self, pk):
         doc = Document.objects.select_for_update().get(pk=pk)
@@ -79,18 +76,23 @@ class DocumentViewSet(TenantScopedViewSet):
     @transaction.atomic
     def perform_destroy(self, instance):
         # Soft-delete : rétention fichier + quota jusqu'à purge hard.
-        self._editable_evidence(instance.pk).soft_delete(user=self.request.user)
+        doc = self._editable_evidence(instance.pk)
+        if doc.origin_key.startswith("credits.CreditDocument:"):
+            raise ValidationError("Retirez cette pièce depuis le dossier de crédit.")
+        doc.soft_delete(user=self.request.user)
 
     @transaction.atomic
     def perform_update(self, serializer):
         serializer.instance = self._editable_evidence(serializer.instance.pk)
-        doc = serializer.save()
-        doc.verification_status = "PENDING"
-        doc.verified_by = None
-        doc.verified_at = None
-        doc.verification_comment = ""
-        doc.compute_hash()
-        doc.save()
+        if (serializer.instance.origin_key.startswith("credits.CreditDocument:") and
+                {"file", "name", "category", "content_type", "object_id", "version"} & serializer.validated_data.keys()):
+            raise ValidationError("Modifiez le fichier et son libellé depuis le dossier de crédit.")
+        provenance = {}
+        if "file" in serializer.validated_data:
+            provenance["last_file_author"] = self.request.user
+            if not serializer.instance.uploaded_by_id:
+                provenance["uploaded_by"] = self.request.user
+        serializer.save(verification_status="PENDING", verified_by=None, verified_at=None, verification_comment="", **provenance)
 
     @action(detail=True, methods=["post"])
     def verify(self, request, pk=None):
@@ -98,13 +100,24 @@ class DocumentViewSet(TenantScopedViewSet):
 
         with transaction.atomic():
             doc = self.get_object()
-            doc = Document.objects.select_for_update().get(pk=doc.pk)
+            doc = self._editable_evidence(doc.pk)
             state = request.data.get("status")
             comment = str(request.data.get("comment") or "").strip()
             if state not in ("VERIFIED", "REJECTED") or not comment:
                 raise ValidationError("Choisissez vérifié ou rejeté et précisez les contrôles effectués.")
             if state == "VERIFIED" and (not doc.file or (doc.expiry_date and doc.expiry_date < timezone.now().date())):
                 raise ValidationError("Un document absent ou expiré ne peut être vérifié.")
+            if state == "VERIFIED" and doc.content_type and doc.content_type.natural_key() == ("credits", "creditapplication"):
+                from apps.credits.models import CreditApplication
+                from apps.credits.instruction_policy import get_instruction_policy
+                from .verification import independent_verifier
+
+                application = CreditApplication.all_tenants.filter(pk=doc.object_id, tenant_id=doc.tenant_id).first()
+                if not application:
+                    raise ValidationError("Le dossier de cette pièce est introuvable.")
+                policy = get_instruction_policy(doc.tenant_id, application=application)
+                if policy.require_independent_document_verifier and not independent_verifier(doc, request.user.pk):
+                    raise ValidationError("Un déposant identifié et un vérificateur distinct du déposant et du dernier remplaçant sont requis.")
             doc.verification_status = state
             doc.verified_by = request.user
             doc.verified_at = timezone.now()
@@ -113,17 +126,16 @@ class DocumentViewSet(TenantScopedViewSet):
             return Response(self.get_serializer(doc).data)
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def restore(self, request, pk=None):
         """Restaure un document soft-deleted (droit change_document)."""
-        doc = (
-            Document.including_deleted.filter(pk=pk)
-            .filter(tenant_id=get_current_tenant_id())
-            .first()
-        )
+        doc = visible_documents(Document.including_deleted.select_for_update().filter(pk=pk), get_current_tenant_id(), request.user).first()
         if doc is None:
             raise Http404()
         if not doc.is_deleted:
             return Response({"detail": "Document déjà actif."})
+        if doc.origin_key.startswith("credits.CreditDocument:"):
+            raise ValidationError("Cette version appartient à l’historique du dossier de crédit.")
         doc.restore(user=request.user)
         return Response(DocumentSerializer(doc, context={"request": request}).data)
 
@@ -166,15 +178,12 @@ class DocumentViewSet(TenantScopedViewSet):
         from apps.common.upload_validation import assert_upload_meta
 
         filename = assert_upload_meta(filename=filename, size=size_int)
-        tenant_id = get_current_tenant_id() or "group"
+        from apps.common.scoped import require_tenant_id
+        tenant_id = require_tenant_id()
         from apps.documents.quotas import assert_ged_quota
         from apps.tenants.models import Tenant
 
-        tenant = (
-            Tenant.objects.filter(pk=tenant_id).first()
-            if tenant_id != "group"
-            else None
-        )
+        tenant = Tenant.objects.get(pk=tenant_id)
         assert_ged_quota(tenant, size_int)
         content_type = (
             request.data.get("content_type") or "application/octet-stream"

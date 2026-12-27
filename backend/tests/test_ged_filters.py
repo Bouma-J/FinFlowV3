@@ -23,12 +23,13 @@ def _auth(user, tenant):
     return api, {"HTTP_X_TENANT_ID": str(tenant.id), "HTTP_HOST": "localhost"}
 
 
-def _viewer(tenant, username="ged_viewer"):
+def _viewer(tenant, username="ged_viewer", data_scope="TENANT"):
     user = User.objects.create_user(
         username=username,
         password="x",
         tenant=tenant,
         is_staff=True,
+        data_scope=data_scope,
     )
     perm = Permission.objects.filter(
         content_type__app_label="documents", codename="view_document"
@@ -57,6 +58,28 @@ def _doc(tenant, category, name, related=None, **kwargs):
         object_id=oid,
         **kwargs,
     )
+
+
+def test_agency_reader_needs_the_source_agency_even_for_own_upload(tenant_a, product_a, client_a):
+    from apps.tenants.models import Agency
+
+    with tenant_context(tenant_a.pk):
+        agency = Agency.objects.create(tenant=tenant_a, name="Agence de la pièce", code="GED-A")
+        other = Agency.objects.create(tenant=tenant_a, name="Autre agence", code="GED-B")
+        user = _viewer(tenant_a, data_scope="AGENCY")
+        user.agency = other
+        user.save(update_fields=["agency"])
+        app = CreditApplication.objects.create(
+            tenant=tenant_a, reference="DOS-GED-AGENCE", agency=agency, client=client_a,
+            product=product_a, amount_requested=10000, duration_months=6,
+        )
+        cat = DocumentCategory.objects.create(tenant=tenant_a, code="AGENCE", label="Agence")
+        doc = _doc(tenant_a, cat, "piece-agence.pdf", related=app, uploaded_by=user)
+
+    api, headers = _auth(user, tenant_a)
+    assert api.get(f"/api/v1/documents/{doc.pk}/", **headers).status_code == 404
+    user.agencies.add(agency)
+    assert api.get(f"/api/v1/documents/{doc.pk}/", **headers).status_code == 200
 
 
 def test_ged_filters_related_kind_client_expiry(

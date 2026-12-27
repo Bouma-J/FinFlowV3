@@ -12,6 +12,7 @@ import {
 import { useRef, useState, type FormEvent } from "react";
 
 import { api } from "@/api/client";
+import { allCbsReferences } from "@/api/cbs";
 import type { CbsConnector, IntegrationLog, Paginated } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
@@ -67,6 +68,7 @@ type ConnectorForm = {
   timeout_seconds: number;
   max_retries: number;
   is_active: boolean;
+  client_import_mode: CbsConnector["client_import_mode"];
   verify_ssl: boolean;
   auth_username: string;
   auth_password: string;
@@ -78,6 +80,8 @@ type ConnectorForm = {
   crd_situation_path: string;
   crd_impayes_path: string;
   disburse_mode: "LOCAL" | "CBS";
+  bullet_periods_confirmed: boolean;
+  execution_mode: "LOCAL" | "CBS" | "INHERIT";
   id_point_service: string;
   id_gestionnaire: string;
   id_produit_remb: string;
@@ -92,6 +96,7 @@ const EMPTY_FORM: ConnectorForm = {
   timeout_seconds: 30,
   max_retries: 3,
   is_active: true,
+  client_import_mode: "DISABLED",
   verify_ssl: true,
   auth_username: "",
   auth_password: "",
@@ -103,6 +108,8 @@ const EMPTY_FORM: ConnectorForm = {
   crd_situation_path: PERFECT.endpoints.crd_situation,
   crd_impayes_path: PERFECT.endpoints.crd_impayes,
   disburse_mode: "LOCAL",
+  bullet_periods_confirmed: false,
+  execution_mode: "INHERIT",
   id_point_service: PERFECT.defaults.idPointService,
   id_gestionnaire: PERFECT.defaults.idGestionnaire,
   id_produit_remb: PERFECT.defaults.idProduitRemb,
@@ -120,13 +127,17 @@ function str(value: unknown, fallback = ""): string {
   return typeof value === "string" && value.trim() ? value : fallback;
 }
 
+function executionMode(connector: CbsConnector): ConnectorForm["execution_mode"] {
+  const mode = asRecord(asRecord(connector.mapping_rules).disbursement).execution_mode;
+  return mode === "LOCAL" || mode === "CBS" ? mode : "INHERIT";
+}
+
 function formFromConnector(c: CbsConnector): ConnectorForm {
   const rules = asRecord(c.mapping_rules);
   const endpoints = asRecord(rules.endpoints);
   const disbursement = asRecord(rules.disbursement);
   const defaults = asRecord(disbursement.defaults);
   const simulate = asRecord(rules.simulate);
-  const mode = String(disbursement.mode || "").toUpperCase();
   return {
     name: c.name,
     protocol: c.protocol || "REST",
@@ -134,11 +145,12 @@ function formFromConnector(c: CbsConnector): ConnectorForm {
     timeout_seconds: c.timeout_seconds ?? 30,
     max_retries: c.max_retries ?? 3,
     is_active: c.is_active,
+    client_import_mode: c.client_import_mode ?? "INHERIT",
     verify_ssl: rules.verify_ssl !== false,
     auth_username: "",
     auth_password: "",
     auth_token: "",
-    auth_scope: PERFECT.scope,
+    auth_scope: "",
     auth_path: str(
       endpoints.authentification,
       PERFECT.endpoints.authentification,
@@ -156,7 +168,9 @@ function formFromConnector(c: CbsConnector): ConnectorForm {
       endpoints.crd_impayes,
       PERFECT.endpoints.crd_impayes,
     ),
-    disburse_mode: mode === "CBS" ? "CBS" : "LOCAL",
+    disburse_mode: connectorMode(c),
+    bullet_periods_confirmed: asRecord(asRecord(c.mapping_rules).disbursement).bullet_periods_confirmed === true,
+    execution_mode: executionMode(c),
     id_point_service: str(
       defaults.idPointService,
       PERFECT.defaults.idPointService,
@@ -180,17 +194,17 @@ function buildPayload(
   form: ConnectorForm,
   opts: { includeAuth: boolean; existing?: CbsConnector | null },
 ) {
+  const original = opts.existing ? formFromConnector(opts.existing) : null;
+  const changed = (...keys: (keyof ConnectorForm)[]) => !original || keys.some(key => form[key] !== original[key]);
   const existingRules = asRecord(opts.existing?.mapping_rules);
   const existingDisb = asRecord(existingRules.disbursement);
-  const existingPurpose = asRecord(existingDisb.purpose_map);
-  const existingPeriod = asRecord(existingDisb.periodicity_map);
   const existingEndpoints = asRecord(existingRules.endpoints);
 
-  const mapping_rules = {
-    provider: PERFECT.provider,
-    force_simulate: form.disburse_mode === "LOCAL",
-    verify_ssl: form.verify_ssl,
-    endpoints: {
+  const mapping_rules: Record<string, unknown> = {};
+  if (!original) mapping_rules.provider = PERFECT.provider;
+  if (changed("verify_ssl")) mapping_rules.verify_ssl = form.verify_ssl;
+  if (changed("auth_path", "adh_situation_path", "crd_simple_path", "crd_situation_path", "crd_impayes_path")) {
+    mapping_rules.endpoints = {
       ...existingEndpoints,
       authentification:
         form.auth_path.trim() || PERFECT.endpoints.authentification,
@@ -201,30 +215,38 @@ function buildPayload(
         form.crd_situation_path.trim() || PERFECT.endpoints.crd_situation,
       crd_impayes:
         form.crd_impayes_path.trim() || PERFECT.endpoints.crd_impayes,
-    },
-    disbursement: {
-      mode: form.disburse_mode,
-      defaults: {
-        idPointService: form.id_point_service.trim(),
-        idGestionnaire: form.id_gestionnaire.trim(),
-        idProduitRemb: form.id_produit_remb.trim(),
-      },
-      // Conserve les maps syncées CBS ; ne réinjecte Perfect strings qu'à la création
-      periodicity_map:
-        Object.keys(existingPeriod).length > 0
-          ? existingPeriod
-          : { ...PERFECT.periodicity_map },
-      purpose_map:
-        Object.keys(existingPurpose).length > 0
-          ? existingPurpose
-          : { ...PERFECT.purpose_map },
-    },
-    simulate: {
+    };
+  }
+  const disbursement: Record<string, unknown> = {};
+  if (changed("bullet_periods_confirmed")) disbursement.bullet_periods_confirmed = form.bullet_periods_confirmed;
+  if (changed("execution_mode") && form.execution_mode !== "INHERIT") {
+    disbursement.execution_mode = form.execution_mode;
+  }
+  if (changed("disburse_mode") || (!existingDisb.mode && changed("base_url"))) {
+    disbursement.mode = form.disburse_mode;
+    mapping_rules.force_simulate = form.disburse_mode === "LOCAL";
+  }
+  if (changed("id_point_service", "id_gestionnaire", "id_produit_remb")) {
+    disbursement.defaults = {
+      ...asRecord(existingDisb.defaults),
+      idPointService: form.id_point_service.trim(),
+      idGestionnaire: form.id_gestionnaire.trim(),
+      idProduitRemb: form.id_produit_remb.trim(),
+    };
+  }
+  if (!original) {
+    disbursement.periodicity_map = { ...PERFECT.periodicity_map };
+    disbursement.purpose_map = { ...PERFECT.purpose_map };
+  }
+  if (Object.keys(disbursement).length) mapping_rules.disbursement = disbursement;
+  if (changed("sim_loan_settled", "sim_client_outstanding")) {
+    mapping_rules.simulate = {
+      ...asRecord(existingRules.simulate),
       loan_settled_default: form.sim_loan_settled,
-      loan_outstanding_default: "0",
+      loan_outstanding_default: asRecord(existingRules.simulate).loan_outstanding_default ?? "0",
       client_outstanding_default: form.sim_client_outstanding,
-    },
-  };
+    };
+  }
 
   const payload: Record<string, unknown> = {
     name: form.name.trim(),
@@ -233,13 +255,16 @@ function buildPayload(
     timeout_seconds: form.timeout_seconds,
     max_retries: form.max_retries,
     is_active: form.is_active,
-    mapping_rules,
+    client_import_mode: form.client_import_mode,
   };
+  for (const key of ["name", "protocol", "base_url", "is_active", "max_retries", "timeout_seconds", "client_import_mode"] as const) {
+    if (!changed(key)) delete payload[key];
+  }
+  if (Object.keys(mapping_rules).length) payload.mapping_rules = mapping_rules;
 
   if (opts.includeAuth) {
-    const auth_config: Record<string, string> = {
-      scope: form.auth_scope.trim() || PERFECT.scope,
-    };
+    const auth_config: Record<string, string> = {};
+    if (form.auth_scope.trim()) auth_config.scope = form.auth_scope.trim();
     if (form.auth_username.trim()) {
       auth_config.username = form.auth_username.trim();
     }
@@ -257,7 +282,7 @@ function connectorProvider(c: CbsConnector): string {
   return str(asRecord(c.mapping_rules).provider, "—");
 }
 
-function connectorMode(c: CbsConnector): string {
+function connectorMode(c: CbsConnector): "CBS" | "LOCAL" {
   const rules = asRecord(c.mapping_rules);
   const mode = str(asRecord(rules.disbursement).mode).toUpperCase();
   if (mode === "CBS" || mode === "LOCAL") return mode;
@@ -265,7 +290,21 @@ function connectorMode(c: CbsConnector): string {
   return c.base_url ? "CBS" : "LOCAL";
 }
 
+function creationModeLabel(connector: CbsConnector) {
+  if (!connector.is_active || connector.client_import_mode === "DISABLED") return "Saisie manuelle";
+  if (connector.client_import_mode !== "CBS" && connectorMode(connector) === "LOCAL") {
+    return "Démonstration ou saisie manuelle";
+  }
+  return connector.protocol === "REST" && connector.base_url.trim()
+    ? "CBS ou saisie manuelle" : "Saisie manuelle";
+}
+
 export function AdminConnectorsPage() {
+  const { user, activeTenant } = useAuth();
+  return <TenantConnectorsPage key={activeTenant || user?.tenant || "group"} />;
+}
+
+function TenantConnectorsPage() {
   const { user, activeTenant } = useAuth();
   const qc = useQueryClient();
   const needsTenant = Boolean(user?.is_group_level && !activeTenant);
@@ -285,14 +324,12 @@ export function AdminConnectorsPage() {
 
   const connectors = useQuery({
     queryKey: ["cbs-connectors", activeTenant],
-    queryFn: async () =>
-      (
-        await api.get<Paginated<CbsConnector>>("/cbs-connectors/", {
-          params: { page_size: 100 },
-        })
-      ).data,
+    queryFn: () => allCbsReferences<CbsConnector>("/cbs-connectors/"),
     enabled: !needsTenant && canView,
   });
+
+  const activeConnectors = (connectors.data ?? []).filter(c => c.is_active);
+  const otherActive = activeConnectors.some(c => c.id !== editing?.id);
 
   const logs = useQuery({
     queryKey: ["integration-logs", activeTenant],
@@ -326,6 +363,11 @@ export function AdminConnectorsPage() {
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["cbs-connectors"] });
+    qc.invalidateQueries({ queryKey: ["client-creation-options"] });
+    qc.invalidateQueries({ queryKey: ["setup-review"] });
+    qc.invalidateQueries({ queryKey: ["credit-readiness"] });
+    qc.invalidateQueries({ queryKey: ["credit-application"] });
+    qc.invalidateQueries({ queryKey: ["credit-configuration-context"] });
     qc.invalidateQueries({ queryKey: ["integration-logs"] });
   };
 
@@ -355,6 +397,7 @@ export function AdminConnectorsPage() {
       const hasAuth =
         Boolean(form.auth_username.trim()) ||
         Boolean(form.auth_password) ||
+        Boolean(form.auth_scope.trim()) ||
         Boolean(form.auth_token.trim());
       return (
         await api.patch(
@@ -381,7 +424,8 @@ export function AdminConnectorsPage() {
           is_active: !c.is_active,
         })
       ).data,
-    onSuccess: () => invalidate(),
+    onSuccess: () => { setTestMsg(null); invalidate(); },
+    onError: (err) => { setTestMsg(apiErrorMessage(err, "Impossible de changer le connecteur actif.")); invalidate(); },
   });
 
   const testPing = useMutation({
@@ -439,7 +483,7 @@ export function AdminConnectorsPage() {
 
   function openCreate() {
     setEditing(null);
-    setForm({ ...EMPTY_FORM });
+    setForm({ ...EMPTY_FORM, is_active: connectors.isSuccess && activeConnectors.length === 0 });
     setShowForm(true);
     setError(null);
     setTestMsg(null);
@@ -462,6 +506,11 @@ export function AdminConnectorsPage() {
 
   function onSubmit(e: FormEvent) {
     e.preventDefault();
+    const usesRest = form.client_import_mode === "CBS" || form.execution_mode === "CBS";
+    if (form.is_active && usesRest && (form.protocol !== "REST" || !/^https?:\/\/[^\s/]+/i.test(form.base_url.trim()))) {
+      setError("Pour utiliser le CBS, choisissez REST et renseignez une URL HTTP ou HTTPS.");
+      return;
+    }
     if (editing ? canChange : canAdd) {
       if (editing) patch.mutate();
       else create.mutate();
@@ -503,7 +552,7 @@ export function AdminConnectorsPage() {
       <PageHeader
         icon={Cable}
         title="Connecteurs Core Banking"
-        subtitle="API Perfect : authentification, crédits existants, mise en place"
+        subtitle="Connexion Perfect, création des clients et décaissement des crédits"
         actions={
           (formOpen ? canChange || canAdd : canAdd) ? <button
             type="button"
@@ -523,6 +572,10 @@ export function AdminConnectorsPage() {
         </div>
       )}
 
+      {activeConnectors.length > 1 && (
+        <p className="form-hint" role="alert">Plusieurs connecteurs sont actifs. Désactivez les autres pour reprendre les opérations CBS avec le connecteur choisi.</p>
+      )}
+
       {formOpen && (editing ? canChange : canAdd) && (
         <form className="tenant-compose-form" onSubmit={onSubmit}>
           <div className="form-section-head">
@@ -536,10 +589,7 @@ export function AdminConnectorsPage() {
                   : "Nouveau connecteur Perfect"}
               </div>
               <div className="form-section-desc">
-                Prérempli avec les endpoints gateway-perfect. Renseignez l’URL
-                serveur et les identifiants API pour le mode CBS. À la première
-                connexion réelle, les crédits déjà ouverts dans le CBS sont
-                importés et classés en recouvrement.
+                Renseignez l’URL et les identifiants de Perfect pour les opérations transmises au CBS.
               </div>
             </div>
           </div>
@@ -633,12 +683,12 @@ export function AdminConnectorsPage() {
                   setForm({ ...form, is_active: e.target.value === "1" })
                 }
               >
-                <option value="1">Oui</option>
+                <option value="1" disabled={otherActive && !editing?.is_active}>Oui</option>
                 <option value="0">Non</option>
               </select>
             </label>
             <label className="field">
-              <span>Mode mise en place</span>
+              <span>Autres opérations du connecteur</span>
               <select
                 value={form.disburse_mode}
                 onChange={(e) =>
@@ -648,24 +698,46 @@ export function AdminConnectorsPage() {
                   })
                 }
               >
-                <option value="LOCAL">LOCAL — démo / hors CBS</option>
-                <option value="CBS">CBS — POST Perfect crd/simple</option>
+                <option value="LOCAL">Simuler les échanges</option>
+                <option value="CBS">Interroger le CBS</option>
               </select>
+              <small>Ce réglage pilote notamment la consultation des encours. En mode CBS, la première connexion active lance l’import du portefeuille.</small>
             </label>
           </div>
 
-          {form.disburse_mode === "LOCAL" && (
-            <div className="form-error" style={{ marginTop: 10 }}>
-              Mode LOCAL : aucun appel CBS. La recherche client renvoie une
-              fiche de démonstration. Réservé à la démo tant que le CBS
-              n’est pas disponible.
+          <div className="form-grid">
+            <label className="field">
+              <span>Création des clients</span>
+              <select value={form.client_import_mode}
+                onChange={e => setForm({ ...form, client_import_mode: e.target.value as ConnectorForm["client_import_mode"] })}>
+                <option value="DISABLED">Saisie manuelle uniquement</option>
+                <option value="CBS">Recherche par code dans le CBS ou saisie manuelle</option>
+                {editing && (editing.client_import_mode ?? "INHERIT") === "INHERIT" && (
+                  <option value="INHERIT">Réglage historique · {form.disburse_mode === "LOCAL" ? "données de démonstration" : "recherche dans le CBS"}</option>
+                )}
+              </select>
+              <small>La récupération des clients par code utilise l’unique connecteur actif de la filiale.</small>
+            </label>
+            <div className="field">
+              <label htmlFor="cbs-execution-mode">Mode de décaissement</label>
+              <select id="cbs-execution-mode" value={form.execution_mode}
+                onChange={e => setForm({ ...form, execution_mode: e.target.value as ConnectorForm["execution_mode"] })}>
+                {(!editing || executionMode(editing) === "INHERIT") && (
+                  <option value="INHERIT">Réglage historique · {form.disburse_mode === "LOCAL" ? "simulation de démonstration" : "transmission au CBS"}</option>
+                )}
+                <option value="LOCAL">Enregistrer le décaissement dans FinFlow uniquement</option>
+                <option value="CBS">Transmettre le décaissement au CBS</option>
+              </select>
+              {form.execution_mode === "LOCAL" && <small>FinFlow crée le prêt et son échéancier. La remise des fonds se traite séparément.</small>}
+              {form.execution_mode !== "LOCAL" && <label><input type="checkbox" checked={form.bullet_periods_confirmed}
+                onChange={e => setForm({ ...form, bullet_periods_confirmed: e.target.checked })} />
+                In fine : convention vérifiée avec Perfect (nombre de périodes jusqu’au paiement unique à maturité)</label>}
+              {form.execution_mode === "CBS" && <small>FinFlow crée le prêt après la confirmation de Perfect.</small>}
             </div>
-          )}
-          {form.disburse_mode === "CBS" && !form.base_url.trim() && (
+          </div>
+          {form.is_active && (form.disburse_mode === "CBS" || form.execution_mode === "CBS" || form.client_import_mode === "CBS") && !form.base_url.trim() && (
             <div className="form-error" style={{ marginTop: 10 }}>
-              Mode CBS sans adresse : la recherche client échoue. Elle ne
-              renvoie pas la fiche de démonstration. Renseignez l’URL du
-              core banking.
+              Renseignez l’URL du CBS pour utiliser la connexion réelle.
             </div>
           )}
 
@@ -709,10 +781,10 @@ export function AdminConnectorsPage() {
               <span>Scope</span>
               <input
                 value={form.auth_scope}
+                placeholder={editing ? "Conserver le scope configuré" : PERFECT.scope}
                 onChange={(e) =>
                   setForm({ ...form, auth_scope: e.target.value })
                 }
-                placeholder="perfect"
               />
             </label>
             <label className="field">
@@ -796,11 +868,10 @@ export function AdminConnectorsPage() {
           <div className="form-section-head" style={{ marginTop: 12 }}>
             <div className="form-section-heading">
               <div className="form-section-title">
-                Défauts mise en place Perfect
+                Valeurs par défaut pour la mise en place dans Perfect
               </div>
               <div className="form-section-desc">
-                Utilisés si agence / utilisateur / produit n’ont pas de code
-                CBS.
+                Le connecteur utilise ces valeurs lorsque le point de service ou le gestionnaire du dossier n’est pas renseigné.
               </div>
             </div>
           </div>
@@ -827,12 +898,12 @@ export function AdminConnectorsPage() {
               <span>idProduitRemb historique (simulation uniquement)</span>
               <input
                 value={form.id_produit_remb}
-                disabled={form.disburse_mode !== "LOCAL"}
+                disabled={form.execution_mode !== "INHERIT" || form.disburse_mode !== "LOCAL"}
                 onChange={(e) =>
                   setForm({ ...form, id_produit_remb: e.target.value })
                 }
               />
-              <small>En mode CBS réel, sélectionnez un produit de remboursement confirmé dans le paramétrage du produit de crédit.</small>
+              <small>Pour transmettre au CBS, FinFlow utilise l’identifiant CBS du mécanisme de remboursement choisi dans le dossier.</small>
             </label>
           </div>
 
@@ -841,7 +912,7 @@ export function AdminConnectorsPage() {
               <div className="form-section-head" style={{ marginTop: 12 }}>
                 <div className="form-section-heading">
                   <div className="form-section-title">
-                    Simulation (mode LOCAL)
+                    Simulation des encours
                   </div>
                 </div>
               </div>
@@ -913,23 +984,18 @@ export function AdminConnectorsPage() {
       <QueryStatus
         isLoading={connectors.isLoading}
         isError={connectors.isError}
-        isEmpty={!connectors.data?.results.length}
-        emptyMessage="Aucun connecteur. Créez un connecteur Perfect pour la filiale."
+        isEmpty={!connectors.data?.length}
+        emptyMessage="Aucun connecteur. Les clients sont saisis manuellement. Configurez un connecteur pour activer le décaissement."
         onRetry={() => connectors.refetch()}
       >
         <>
-          {(connectors.data?.results ?? []).some((c) => connectorMode(c) === "LOCAL") && (
-            <div className="form-error" style={{ marginBottom: 12 }}>
-              Au moins un connecteur est en mode LOCAL (démo / hors CBS) :
-              les mises en place ne partent pas vers le core banking.
-            </div>
-          )}
         <table className="table card">
           <thead>
             <tr>
               <th>Nom</th>
               <th>Provider</th>
-              <th>Mode</th>
+              <th>Décaissement</th>
+              <th>Création des clients</th>
               <th>URL</th>
               <th>Endpoints</th>
               <th>Actif</th>
@@ -937,11 +1003,14 @@ export function AdminConnectorsPage() {
             </tr>
           </thead>
           <tbody>
-            {(connectors.data?.results ?? []).map((c) => {
+            {(connectors.data ?? []).map((c) => {
               const endpoints = asRecord(asRecord(c.mapping_rules).endpoints);
               const authPath = str(endpoints.authentification, "—");
               const crdPath = str(endpoints.crd_simple, "—");
               const mode = connectorMode(c);
+              const execution = executionMode(c);
+              const executionLabel = execution === "LOCAL" ? "Local dans FinFlow" : execution === "CBS" ? "Transmission au CBS"
+                : mode === "LOCAL" ? "Simulation historique" : "CBS (réglage historique)";
               return (
                 <tr
                   key={c.id}
@@ -962,10 +1031,11 @@ export function AdminConnectorsPage() {
                   </td>
                   <td>
                     <Badge
-                      value={mode === "CBS" ? "ACTIVE" : "PENDING"}
-                      label={mode === "LOCAL" ? "LOCAL (démo)" : mode}
+                      value={c.is_active ? "ACTIVE" : "DRAFT"}
+                      label={executionLabel}
                     />
                   </td>
+                  <td>{creationModeLabel(c)}</td>
                   <td className="muted small" style={{ maxWidth: 220 }}>
                     {c.base_url || <em>URL à renseigner</em>}
                   </td>
@@ -995,7 +1065,8 @@ export function AdminConnectorsPage() {
                         type="button"
                         className="btn btn-ghost btn-sm"
                         onClick={() => toggleActive.mutate(c)}
-                        disabled={toggleActive.isPending}
+                        disabled={toggleActive.isPending || (!c.is_active && activeConnectors.length > 0)}
+                        title={!c.is_active && activeConnectors.length ? "Désactivez d’abord le connecteur actif." : undefined}
                       >
                         {c.is_active ? "Désactiver" : "Activer"}
                       </button>}
@@ -1008,7 +1079,7 @@ export function AdminConnectorsPage() {
                         }}
                         disabled={testPing.isPending}
                       >
-                        Test PING
+                        {mode === "LOCAL" ? "Test PING (démo)" : "Test PING"}
                       </button>}
                       {canImportCbs && (
                         <>
@@ -1019,7 +1090,7 @@ export function AdminConnectorsPage() {
                               setTestMsg(null);
                               importPortfolio.mutate({ id: c.id });
                             }}
-                            disabled={importPortfolio.isPending}
+                            disabled={importPortfolio.isPending || !c.is_active || activeConnectors.length !== 1}
                           >
                             Importer les crédits
                           </button>
@@ -1030,7 +1101,7 @@ export function AdminConnectorsPage() {
                               setDossierTargetId(c.id);
                               dossierFileRef.current?.click();
                             }}
-                            disabled={importPortfolio.isPending}
+                            disabled={importPortfolio.isPending || !c.is_active || activeConnectors.length !== 1}
                           >
                             Fichier de dossiers
                           </button>

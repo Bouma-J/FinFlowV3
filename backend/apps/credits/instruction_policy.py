@@ -95,9 +95,9 @@ def build_readiness(application) -> dict:
     client = application.client
     add(
         "client",
-        "Client rattaché",
-        client is not None,
-        message="" if client else "Sélectionnez un client.",
+        "Client actif rattaché",
+        client is not None and client.is_active,
+        message=("Sélectionnez un client." if client is None else "" if client.is_active else "Le client est inactif."),
     )
     if client is not None:
         from apps.clients.compliance import kyc_failures
@@ -293,13 +293,14 @@ def build_readiness(application) -> dict:
         cbs_msg = " ; ".join(cbs["warnings"][:3])
         if len(cbs["warnings"]) > 3:
             cbs_msg += f" (+{len(cbs['warnings']) - 3})"
-    add(
-        "cbs_mapping",
-        "Références CBS (périodicité, produit, devise, adhérent…)",
-        cbs_ok,
-        blocking=False,
-        message="" if cbs_ok else cbs_msg,
-    )
+    if cbs.get("execution_mode") != "LOCAL":
+        add(
+            "cbs_mapping",
+            "Références CBS (périodicité, produit, devise, adhérent…)",
+            cbs_ok,
+            blocking=False,
+            message="" if cbs_ok else cbs_msg,
+        )
 
     # Contrats de cautionnement — informatif avant mise en place
     active_sureties = SuretyEngagement.objects.filter(
@@ -441,6 +442,8 @@ def assert_policy_submit_gates(application):
 
 def assert_coverage_for_approval(application):
     """Bloque l'approbation finale si la politique l'exige."""
+    if not application.client.is_active:
+        raise WorkflowError("Le client est inactif. L’approbation du nouveau crédit est suspendue.")
     from .exposure import assert_exposure
     assert_exposure(application, "APPROVE")
     from .eligibility import assert_configured_rules

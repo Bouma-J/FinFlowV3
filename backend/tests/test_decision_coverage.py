@@ -336,3 +336,17 @@ def test_audit_command_passes_on_a_healthy_circuit(tenant_a, capsys):
     call_command("audit_decision_coverage")
 
     assert "décisionnelle" in capsys.readouterr().out
+
+def test_activation_refuses_competing_circuits_for_the_same_range(tenant_a):
+    with tenant_context(tenant_a.pk):
+        _seed_style_circuit(tenant_a, agency_kind=ApprovalStep.StepKind.DECISIONAL, code="CREDIT-A")
+        competing, *_ = _seed_style_circuit(tenant_a, agency_kind=ApprovalStep.StepKind.DECISIONAL, code="CREDIT-B")
+        competing.is_active = False
+        competing.save(update_fields=["is_active"])
+    result = _api(_admin(tenant_a)).patch(
+        f"/api/v1/workflow-definitions/{competing.pk}/", {"is_active": True}, format="json",
+        HTTP_X_TENANT_ID=str(tenant_a.pk),
+    )
+    assert result.status_code == 400 and "CREDIT-A" in str(result.data)
+    competing.refresh_from_db()
+    assert not competing.is_active

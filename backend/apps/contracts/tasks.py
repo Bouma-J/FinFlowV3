@@ -2,7 +2,7 @@
 import logging
 
 from celery import shared_task
-from django.db import transaction
+from django.core.exceptions import PermissionDenied
 
 from apps.common.tenancy import tenant_context
 
@@ -18,23 +18,31 @@ def generate_contract_task(
     extra_values: dict | None = None,
     tenant_id: str | None = None,
     surety_engagement_id: str | None = None,
+    replaces: str | None = None,
+    revision_reason: str = "",
+    signatory_ids: list | None = None,
+    surety_signatory_ids: list | None = None,
 ):
     """Génère un contrat hors requête HTTP."""
     from apps.accounts.models import User
+    from apps.contracts.access import visible_contract_applications
     from apps.contracts.context import build_context
-    from apps.contracts.models import ContractTemplate, GeneratedContract
+    from apps.contracts.models import ContractTemplate
     from apps.contracts.rendering import ContractRenderError, render_template
-    from apps.contracts.services import refresh_contract_status
-    from apps.credits.models import CreditApplication
+    from apps.contracts.versions import store_contract_version
 
     extra_values = extra_values or {}
     with tenant_context(tenant_id):
         try:
-            application = CreditApplication.all_tenants.select_related(
+            user = User.objects.get(pk=user_id)
+            if not user.has_perm("contracts.add_generatedcontract"):
+                raise PermissionDenied("Le droit de générer le contrat est requis.")
+            application = visible_contract_applications(user).select_related(
                 "client", "client__agency", "product", "agency", "tenant"
             ).prefetch_related("client__phones").get(pk=application_id)
-            template = ContractTemplate.all_tenants.get(pk=template_id)
-            user = User.objects.get(pk=user_id)
+            template = ContractTemplate.all_tenants.get(pk=template_id, tenant_id=application.tenant_id)
+            from apps.contracts.requirements import template_for_application
+            template = template_for_application(application, template)
             from apps.contracts.services import assert_surety_generation
 
             assert_surety_generation(template, surety_engagement_id)
@@ -49,7 +57,7 @@ def generate_contract_task(
             try:
                 primary_engagement = SuretyEngagement.all_tenants.select_related(
                     "surety"
-                ).get(pk=surety_engagement_id, application_id=application_id)
+                ).get(pk=surety_engagement_id, application=application, tenant_id=application.tenant_id)
             except SuretyEngagement.DoesNotExist:
                 logger.exception(
                     "generate_contract_task : engagement %s introuvable",
@@ -57,10 +65,18 @@ def generate_contract_task(
                 )
                 raise
 
+        if not template.applies_to_application(application, engagement=primary_engagement):
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError({"template": "Ce modèle ne s’applique pas à l’emprunteur ou à la caution de cet acte."})
+
         context = build_context(
             application,
             extra_values,
+            template=template,
             primary_engagement=primary_engagement,
+            signatory_ids=signatory_ids,
+            surety_signatory_ids=surety_signatory_ids,
         )
         try:
             rendered = render_template(template, context)
@@ -68,28 +84,9 @@ def generate_contract_task(
             logger.exception("Échec rendu contrat app=%s", application_id)
             raise
 
-        with transaction.atomic():
-            cancel_qs = application.generated_contracts.filter(
-                template=template
-            ).exclude(status=GeneratedContract.Status.CANCELLED)
-            if primary_engagement is not None:
-                cancel_qs = cancel_qs.filter(
-                    surety_engagement=primary_engagement
-                )
-            cancel_qs.update(status=GeneratedContract.Status.CANCELLED)
-            gc = GeneratedContract(
-                application=application,
-                template=template,
-                template_name=template.name,
-                category=template.category,
-                surety_engagement=primary_engagement,
-                context_snapshot=context,
-                extra_values=extra_values,
-                created_by=user,
-                updated_by=user,
-                tenant_id=application.tenant_id,
-            )
-            gc.file.save(rendered.name, rendered, save=False)
-            gc.save()
-            refresh_contract_status(application, user)
+        gc = store_contract_version(
+            application, template, rendered, engagement=primary_engagement,
+            context=context, extra_values=extra_values, user=user,
+            replaces=replaces, reason=revision_reason,
+        )
         return str(gc.id)

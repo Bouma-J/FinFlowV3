@@ -174,7 +174,7 @@ export function SuretyEngagementAddPage() {
               <dl className="def-list two" style={{ marginTop: 14 }}>
                 <div>
                   <dt>Plafond</dt>
-                  <dd>{formatMoney(selectedSurety.commitment_ceiling)}</dd>
+                  <dd>{Number(selectedSurety.commitment_ceiling) === 0 ? "Non fixé" : formatMoney(selectedSurety.commitment_ceiling)}</dd>
                 </div>
                 <div>
                   <dt>Déjà engagé</dt>
@@ -182,7 +182,7 @@ export function SuretyEngagementAddPage() {
                 </div>
                 <div>
                   <dt>Disponible</dt>
-                  <dd>{formatMoney(selectedSurety.available_ceiling)}</dd>
+                  <dd>{selectedSurety.available_ceiling == null ? "Sans plafond" : formatMoney(selectedSurety.available_ceiling)}</dd>
                 </div>
               </dl>
             )}

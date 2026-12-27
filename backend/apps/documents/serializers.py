@@ -46,6 +46,7 @@ class DocumentSerializer(serializers.ModelSerializer):
             "related_label",
             "related_path",
             "uploaded_by",
+            "last_file_author",
             "uploaded_by_name",
             "origin_key",
             "is_deleted",
@@ -53,12 +54,14 @@ class DocumentSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = [
+            "version",
             "verification_status", "verified_by", "verified_at", "verification_comment",
             "id",
             "mime_type",
             "size_bytes",
             "sha256",
             "uploaded_by",
+            "last_file_author",
             "created_at",
             "origin_key",
             "is_deleted",
@@ -94,6 +97,8 @@ class DocumentSerializer(serializers.ModelSerializer):
         return related_kind_for(ct.app_label, ct.model)
 
     def get_related_label(self, obj) -> str:
+        if self.get_related_kind(obj) == "OTHER":
+            return ""
         related = obj.related_object
         if related is None:
             return ""
@@ -155,13 +160,51 @@ class DocumentSerializer(serializers.ModelSerializer):
         )
 
     def validate_file(self, value):
-        from apps.common.upload_validation import (
-            resolve_tenant_from_context,
-            validate_uploaded_file,
-        )
+        from apps.common.upload_validation import validate_uploaded_file
 
-        return validate_uploaded_file(
-            value,
-            tenant=resolve_tenant_from_context(self.context),
-            check_quota=True,
-        )
+        # Le quota porte sur la variation réelle et est vérifié dans la transaction d’écriture.
+        return validate_uploaded_file(value, check_quota=False)
+
+    def validate(self, attrs):
+        from apps.common.tenancy import get_current_tenant_id
+        from .access import visible_targets
+        from .list_filters import related_kind_for
+
+        tenant_id = get_current_tenant_id()
+        category = attrs.get("category")
+        if category and str(category.tenant_id) != str(tenant_id):
+            raise serializers.ValidationError({"category": "Catégorie introuvable dans cette filiale."})
+        if self.instance is None or "object_id" in attrs or "content_type" in attrs:
+            ct = attrs.get("content_type", getattr(self.instance, "content_type", None))
+            pk = attrs.get("object_id", getattr(self.instance, "object_id", None))
+            if bool(ct) != bool(pk):
+                raise serializers.ValidationError({"object_id": "Le type et l'objet de rattachement doivent être renseignés ensemble."})
+            model = ct.model_class() if ct else None
+            if ct:
+                if model is None or related_kind_for(ct.app_label, ct.model) == "OTHER":
+                    raise serializers.ValidationError({"content_type": "Ce type de rattachement GED n'est pas pris en charge."})
+                if not visible_targets(model, tenant_id, self.context["request"].user).filter(pk=pk).exists():
+                    raise serializers.ValidationError({"object_id": "Objet introuvable dans votre périmètre."})
+        return attrs
+
+    def create(self, validated_data):
+        from .quotas import save_document_file
+
+        upload = validated_data["file"]
+        return save_document_file(Document(**validated_data, mime_type=getattr(upload, "content_type", "") or ""))
+
+    def update(self, instance, validated_data):
+        from .quotas import delete_unused_file_after_commit, save_document_file
+
+        upload = validated_data.get("file")
+        if upload is None:
+            return super().update(instance, validated_data)
+        previous_size = instance.size_bytes
+        previous_file = instance.file
+        instance.version += 1
+        for key, value in validated_data.items():
+            setattr(instance, key, value)
+        instance.mime_type = getattr(upload, "content_type", "") or ""
+        saved = save_document_file(instance, previous_size=previous_size)
+        delete_unused_file_after_commit(previous_file)
+        return saved

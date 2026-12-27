@@ -177,6 +177,8 @@ def test_completed_residual_unfreezes_and_logs_action(
             as_draft=True,
         )
         assert req.covers_claim() is False
+        req.status = DationRequest.Status.APPROVED
+        req.save(update_fields=["status"])
         complete_dation_request(req)
         req.refresh_from_db()
         case.refresh_from_db()
@@ -217,6 +219,8 @@ def test_completed_full_coverage_keeps_finance_frozen(
             as_draft=True,
         )
         assert req.covers_claim() is True
+        req.status = DationRequest.Status.APPROVED
+        req.save(update_fields=["status"])
         complete_dation_request(req)
         case.refresh_from_db()
         assert case.stage != case.Stage.CLOSED

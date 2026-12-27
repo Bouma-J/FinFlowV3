@@ -1,9 +1,12 @@
 import json
+from functools import cached_property
 
 from rest_framework import serializers
 
 from apps.clients.serializers import PhonesInputField
 from apps.common.storage_urls import file_download_url, presign_file_fields
+from apps.contracts.access import visible_contract_applications
+from apps.contracts.models import GeneratedContract
 
 from .models import Surety, SuretyDocument, SuretyEngagement, SuretyPhone
 
@@ -16,6 +19,11 @@ class EmptyAsNullDecimal(serializers.DecimalField):
 
 
 class SuretyEngagementSerializer(serializers.ModelSerializer):
+    def validate_amount(self, value):
+        if value <= 0:
+            raise serializers.ValidationError("Le montant de l’engagement doit être strictement positif.")
+        return value
+
     surety_display = serializers.CharField(
         source="surety.display_name", read_only=True
     )
@@ -43,10 +51,12 @@ class SuretyEngagementSerializer(serializers.ModelSerializer):
     client_display = serializers.SerializerMethodField()
     contract_id = serializers.SerializerMethodField()
     contract_status = serializers.SerializerMethodField()
+    contract_requires_rectification = serializers.SerializerMethodField()
     contract_status_display = serializers.SerializerMethodField()
     contract_file_url = serializers.SerializerMethodField()
     contract_signed_file_url = serializers.SerializerMethodField()
     contract_template_name = serializers.SerializerMethodField()
+    contract_template_id = serializers.SerializerMethodField()
 
     class Meta:
         model = SuretyEngagement
@@ -72,10 +82,12 @@ class SuretyEngagementSerializer(serializers.ModelSerializer):
             "called_at",
             "contract_id",
             "contract_status",
+            "contract_requires_rectification",
             "contract_status_display",
             "contract_file_url",
             "contract_signed_file_url",
             "contract_template_name",
+            "contract_template_id",
             "created_at",
         ]
         read_only_fields = [
@@ -92,38 +104,68 @@ class SuretyEngagementSerializer(serializers.ModelSerializer):
             return ""
         return getattr(client, "display_name", str(client))
 
-    def _contract(self, obj):
-        return obj.active_contract
+    @cached_property
+    def _can_view_contract_files(self):
+        user = getattr(self.context.get("request"), "user", None)
+        return bool(user and user.has_perm("contracts.view_generatedcontract"))
+
+    @cached_property
+    def _visible_contracts(self):
+        user = getattr(self.context.get("request"), "user", None)
+        if not user or not any(user.has_perm(perm) for perm in (
+            "contracts.view_generatedcontract", "contracts.add_generatedcontract",
+            "contracts.change_generatedcontract",
+        )):
+            return GeneratedContract.objects.none()
+        return GeneratedContract.objects.filter(
+            application__in=visible_contract_applications(user)
+        ).exclude(status=GeneratedContract.Status.CANCELLED)
 
     def get_contract_id(self, obj):
-        c = self._contract(obj)
-        return str(c.id) if c else None
+        return str(self._current_contract.pk) if self._current_contract else None
 
     def get_contract_status(self, obj):
-        c = self._contract(obj)
+        c = self._current_contract
         return c.status if c else None
 
+    def get_contract_requires_rectification(self, obj):
+        return self._requires_rectification
+
     def get_contract_status_display(self, obj):
-        c = self._contract(obj)
+        c = self._current_contract
         return c.get_status_display() if c else None
 
     def get_contract_file_url(self, obj):
-        c = self._contract(obj)
-        return file_download_url(c.file) if c and c.file else None
+        c = self._current_contract
+        return file_download_url(c.file, request=self.context.get("request")) if self._can_view_contract_files and c and c.file else None
 
     def get_contract_signed_file_url(self, obj):
-        c = self._contract(obj)
+        c = self._current_contract
         return (
-            file_download_url(c.signed_file)
-            if c and c.signed_file
+            file_download_url(c.signed_file, request=self.context.get("request"))
+            if self._can_view_contract_files and c and c.signed_file
             else None
         )
 
     def get_contract_template_name(self, obj):
-        c = self._contract(obj)
+        c = self._current_contract
         return c.template_name if c else None
 
+    def get_contract_template_id(self, obj):
+        c = self._current_contract
+        return str(c.template_id) if c and c.template_id else None
+
     def to_representation(self, instance):
+        versions = list(
+            self._visible_contracts.filter(
+                tenant_id=instance.tenant_id, application_id=instance.application_id,
+                surety_engagement=instance,
+            )
+            .only("id", "template_id", "template_name", "status", "file", "signed_file", "signed_at")
+            .order_by("-created_at", "-pk")
+        )
+        self._current_contract = versions[0] if versions else None
+        self._requires_rectification = any(c.has_signature for c in versions)
         data = super().to_representation(instance)
         surety = instance.surety
         data["surety_id_document_scan"] = (
@@ -185,25 +227,8 @@ class SuretyListSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def _open_engagements(self, obj):
-        cached = getattr(obj, "_prefetched_objects_cache", {}).get("engagements")
-        if cached is not None:
-            open_statuses = {
-                SuretyEngagement.Status.ACTIVE,
-                SuretyEngagement.Status.CALLED,
-            }
-            rows = [e for e in cached if e.status in open_statuses]
-            rows.sort(key=lambda e: e.created_at or e.pk, reverse=True)
-            return rows
-        return list(
-            obj.engagements.filter(
-                status__in=[
-                    SuretyEngagement.Status.ACTIVE,
-                    SuretyEngagement.Status.CALLED,
-                ]
-            )
-            .select_related("application", "application__client")
-            .order_by("-created_at")
-        )
+        open_statuses = {SuretyEngagement.Status.ACTIVE, SuretyEngagement.Status.CALLED}
+        return [e for e in getattr(obj, "visible_engagements", ()) if e.status in open_statuses]
 
     def get_client_display(self, obj):
         engagements = self._open_engagements(obj)
@@ -249,14 +274,24 @@ class SuretyListSerializer(serializers.ModelSerializer):
         engagements = self._open_engagements(obj)
         if not engagements:
             return None
-        if len(engagements) == 1:
-            return engagements[0].amount
-        return obj.total_committed
+        return sum(e.amount for e in engagements)
 
 
 class SuretySerializer(serializers.ModelSerializer):
+    def validate_commitment_ceiling(self, value):
+        if value < 0:
+            raise serializers.ValidationError("Le plafond doit être positif ou nul.")
+        return value
+
+    def validate_signing_mandates(self, value):
+        from apps.clients.mandates import validate_mandates
+
+        return validate_mandates(value, self.instance.signing_mandates if self.instance else [])
+
     display_name = serializers.CharField(read_only=True)
-    engagements = SuretyEngagementSerializer(many=True, read_only=True)
+    engagements = SuretyEngagementSerializer(
+        many=True, read_only=True, source="visible_engagements", default=list,
+    )
     phones = SuretyPhoneSerializer(many=True, read_only=True)
     documents = SuretyDocumentSerializer(many=True, read_only=True)
     additional_phones = PhonesInputField(write_only=True, required=False)
@@ -278,14 +313,14 @@ class SuretySerializer(serializers.ModelSerializer):
         fields = [
             "id", "surety_type", "display_name", "name", "agency",
             # Identité physique
-            "first_name", "last_name", "birth_date", "birth_country",
+            "first_name", "last_name", "birth_date", "birth_country", "birth_city",
             "activity", "marital_status", "matrimonial_regime", "estimated_income",
             "monthly_charges", "existing_monthly_payments",
             # Pièce d'identité
             "id_document_type", "national_id", "id_document_issue_date",
             "id_document_expiry_date", "id_document_scan", "photo",
             # Entreprise
-            "company_name", "legal_form", "ifu", "rccm",
+            "company_name", "legal_form", "ifu", "rccm", "signing_mandates",
             "ifu_scan", "rccm_scan", "city",
             # Gérant
             "manager_last_name", "manager_first_name", "manager_phone",
@@ -322,6 +357,8 @@ class SuretySerializer(serializers.ModelSerializer):
                     {"company_name": "La raison sociale de la caution est obligatoire."}
                 )
         else:
+            if attrs.get("signing_mandates", getattr(self.instance, "signing_mandates", [])):
+                raise serializers.ValidationError({"signing_mandates": "Les mandats de la caution morale doivent être retirés pour une caution physique."})
             last_name = attrs.get("last_name") or getattr(
                 self.instance, "last_name", ""
             )

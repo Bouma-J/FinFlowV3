@@ -13,9 +13,11 @@ Couvre :
 from __future__ import annotations
 
 from decimal import Decimal
+from io import StringIO
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.core.management import call_command
 from django.test import override_settings
 from rest_framework.test import APIClient
 
@@ -46,7 +48,7 @@ from apps.corebanking.services import (
 from apps.credits.models import CreditApplication
 from apps.credits.serializers import CreditApplicationSerializer
 from apps.credits.services import WorkflowError, disburse_application, period_count
-from apps.tenants.models import Agency
+from apps.tenants.models import Agency, Tenant
 from apps.tenants.services import bootstrap_tenant
 
 pytestmark = pytest.mark.django_db
@@ -188,7 +190,7 @@ def _approved_app(
 
 def test_disbursement_mode_matrix(tenant_a, catalog):
     with tenant_context(tenant_a.id):
-        local_forced = CoreBankingConnector.objects.create(
+        local_forced = CoreBankingConnector(
             tenant=tenant_a,
             name="mode-local",
             protocol="REST",
@@ -196,7 +198,7 @@ def test_disbursement_mode_matrix(tenant_a, catalog):
             mapping_rules={"disbursement": {"mode": "LOCAL"}},
             is_active=True,
         )
-        cbs_forced = CoreBankingConnector.objects.create(
+        cbs_forced = CoreBankingConnector(
             tenant=tenant_a,
             name="mode-cbs",
             protocol="REST",
@@ -204,7 +206,7 @@ def test_disbursement_mode_matrix(tenant_a, catalog):
             mapping_rules={"disbursement": {"mode": "CBS"}},
             is_active=True,
         )
-        simulate = CoreBankingConnector.objects.create(
+        simulate = CoreBankingConnector(
             tenant=tenant_a,
             name="mode-sim",
             protocol="REST",
@@ -212,7 +214,7 @@ def test_disbursement_mode_matrix(tenant_a, catalog):
             mapping_rules={"force_simulate": True},
             is_active=True,
         )
-        no_url = CoreBankingConnector.objects.create(
+        no_url = CoreBankingConnector(
             tenant=tenant_a,
             name="mode-nourl",
             protocol="REST",
@@ -358,6 +360,31 @@ def test_catalog_custom_codes_for_periodicity_and_currency(
     assert payload["idObjetFinancement"] == "EQUIPEMENT"
     assert payload["montantDemande"] == 700000.0  # montant approuvé
     assert payload["idPointService"] == "PS-AG01"  # agence > défaut
+
+
+def test_frozen_schedule_matches_cbs_after_catalog_change(
+    tenant_a, catalog, connector, agency, prepared_product, prepared_client, officer,
+):
+    from datetime import date
+    from apps.configuration.services import context_for, resolve_context
+    from apps.credits.simulation import prepare_setup_schedule
+
+    app = _approved_app(tenant_a, product=prepared_product, client=prepared_client, agency=agency,
+                        officer=officer, periodicity="BIMONTHLY", duration_months=2, interest_rate=None,
+                        first_due_date=date(2027, 2, 1))
+    with tenant_context(tenant_a.id):
+        snapshot = resolve_context(tenant_a.id, context_for(app))
+        snapshot["simulation"]["conventions"].update(engine="CONFIGURED", periods_per_year={"BIMONTHLY": 24})
+        snapshot["pricing"]["product_defaults"]["interest_rate"] = "9.5"
+        app.configuration_snapshot = snapshot
+        app.save(update_fields=["configuration_snapshot"])
+        LoanPeriodicity.objects.filter(code="BIMONTHLY").update(periods_per_year=12)
+        terms = prepare_setup_schedule(app, date(2027, 1, 17))
+        payload = build_credit_disbursement_payload(app, connector=connector)
+        assert payload["nombreEcheance"] == len(terms["schedule"]) == 4
+        assert Decimal(str(payload["taux"])) == terms["rate"] == Decimal("9.5")
+        app.save()
+        assert app.last_due_date == terms["schedule"][-1]["due_date"]
 
 
 def test_bimonthly_maps_to_bimensuel_in_api_payload(
@@ -1121,6 +1148,73 @@ def test_ensure_perfect_connector_upgrades_existing_endpoints(tenant_a):
     )
     assert conn.auth_config["scope"] == "perfect"
     assert conn.auth_config["username"] == "u"
+
+
+def test_post_deployment_keeps_connector_configuration(tenant_a):
+    from apps.corebanking.disbursement import execution_mode
+    from apps.corebanking.perfect_defaults import ensure_perfect_connector
+    from apps.corebanking.services import client_lookup_mode
+
+    cases = [
+        ("CBS Perfect", "REST", False, "", {}, "DISABLED"),
+        ("Partenaire", "REST", True, "https://cbs.test", {"provider": "partner"}, "CBS"),
+        ("Fichier", "SFTP", True, "", {}, "INHERIT"),
+        ("Ancien", "REST", True, "", {}, "INHERIT"),
+        ("Perfect local", "REST", True, "", {"provider": "perfect", "disbursement": {"execution_mode": "LOCAL"}}, "DISABLED"),
+    ]
+    connectors = CoreBankingConnector.all_tenants
+    for index, (name, protocol, active, url, rules, mode) in enumerate(cases):
+        tenant = Tenant.objects.create(code=f"PARAM{index}", name=name, country="Sénégal")
+        connector = connectors.create(tenant=tenant, name=name, protocol=protocol, is_active=active,
+            base_url=url, mapping_rules=rules, client_import_mode=mode, auth_config={"scope": "interne"})
+        if rules.get("provider") != "perfect":
+            ensured, created = ensure_perfect_connector(tenant)
+            assert not created and ensured.pk == connector.pk
+            assert ensured.updated_at == connector.updated_at
+
+    def snapshot():
+        return [(c.pk, c.updated_at, c.name, c.protocol, c.is_active, c.base_url, c.auth_config,
+                 c.mapping_rules, c.client_import_mode, client_lookup_mode(c), execution_mode(c))
+                for c in connectors.order_by("pk")]
+
+    before = snapshot()
+    for _ in range(2):
+        call_command("bootstrap_all_tenants", stdout=StringIO())
+        assert snapshot() == before
+        assert not connectors.filter(tenant=tenant_a).exists()
+
+
+def test_explicit_perfect_seed_preserves_inherited_and_independent_modes(tenant_a):
+    from apps.corebanking.disbursement import execution_mode
+    from apps.corebanking.perfect_defaults import ensure_perfect_connector
+    from apps.corebanking.services import client_lookup_mode
+
+    connector = CoreBankingConnector.all_tenants.create(
+        tenant=tenant_a, name="Démo existante", protocol="REST", base_url="", client_import_mode="DISABLED",
+        mapping_rules={"provider": "perfect", "disbursement": {"execution_mode": "LOCAL"}},
+    )
+    ensured, created = ensure_perfect_connector(tenant_a, demo=True, name=connector.name)
+    assert not created and ensured.pk == connector.pk
+    assert ensured.base_url == "" and "force_simulate" not in ensured.mapping_rules
+    assert "mode" not in ensured.mapping_rules["disbursement"]
+    assert (disbursement_mode(ensured), execution_mode(ensured), client_lookup_mode(ensured)) == (
+        disbursement_mode(connector), execution_mode(connector), client_lookup_mode(connector))
+    demo, created = ensure_perfect_connector(tenant_a, demo=True, name="Démo dédiée")
+    assert created and not demo.is_active and demo.pk != connector.pk
+
+
+def test_explicit_demo_seed_creates_one_active_simulated_connector(tenant_a):
+    from apps.corebanking.perfect_defaults import ensure_perfect_connector
+
+    placeholder, _ = ensure_perfect_connector(tenant_a)
+    demo, created = ensure_perfect_connector(tenant_a, demo=True, name="Démo dédiée", base_url="https://demo.test")
+    assert created and demo.base_url == "https://demo.test" and demo.mapping_rules["force_simulate"]
+    assert disbursement_mode(demo) == "LOCAL"
+    placeholder.refresh_from_db()
+    assert not placeholder.is_active
+    again, created = ensure_perfect_connector(tenant_a, demo=True, name=demo.name)
+    assert not created and again.pk == demo.pk
+    assert list(CoreBankingConnector.all_tenants.filter(tenant=tenant_a, is_active=True)) == [demo]
 
 
 def test_resolve_helpers_fallback_when_catalog_empty(tenant_a):

@@ -58,6 +58,11 @@ def get_fresh_snapshot(*, scope: str, tenant_id, kind: str, params) -> dict | No
     if age > snapshot_max_age_seconds():
         return None
     data = dict(snap.payload)
+    # Les instantanés antérieurs totalisaient ensemble les devises de crédit.
+    if kind == "dashboard" and "amounts_by_currency" not in data.get("credits", {}):
+        return None
+    if kind.startswith("breakdown:") and any("currency" not in row for row in data.get("rows", [])):
+        return None
     data["_snapshot"] = {
         "computed_at": snap.computed_at.isoformat(),
         "age_seconds": int(age),

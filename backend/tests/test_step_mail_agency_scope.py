@@ -56,6 +56,32 @@ def _app(tenant, client, product, agency, *, ref):
     )
 
 
+def test_step_mail_delegates_follow_the_approved_mandate(tenant_a, product_a, client_a):
+    from datetime import timedelta
+    from django.utils import timezone
+    from apps.accounts.models import Delegation
+
+    today = timezone.localdate()
+    with tenant_context(tenant_a.id):
+        agency = Agency.objects.create(tenant=tenant_a, code="ACT", name="Agence active")
+        chef, role = _chef(tenant_a, "chef-mandat", "chef@example.test", agency)
+        app = _app(tenant_a, client_a, product_a, agency, ref="MANDAT")
+        definition = WorkflowDefinition.objects.create(tenant=tenant_a, code="MANDAT", version=1)
+        step = ApprovalStep.objects.create(tenant=tenant_a, definition=definition, name="Décision",
+            order=1, required_group=role, step_kind="DECISIONAL")
+        instance = WorkflowInstance.objects.create(tenant=tenant_a, definition=definition,
+            content_type=ContentType.objects.get_for_model(app), object_id=app.pk, amount=app.amount_requested)
+        for name, limits in (
+            ("autorise", {"max_amount": app.amount_requested}), ("trop-bas", {"max_amount": 100}),
+            ("en-attente", {"approval_required": True}), ("avis", {"step_kind": "CONSULTATIVE"}),
+        ):
+            user = User.objects.create(username=name, email=f"{name}@example.test", tenant=tenant_a, agency=agency)
+            from django.contrib.auth.models import Permission
+            user.user_permissions.add(Permission.objects.get(codename="view_creditapplication"))
+            Delegation.objects.create(delegator=chef, delegate=user, start_date=today, end_date=today + timedelta(days=2), **limits)
+        assert set(_emails(_users_for_step(instance, step))) == {"chef@example.test", "autorise@example.test"}
+
+
 def test_step_mail_only_chef_of_dossier_agency(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         ag_a = Agency.objects.create(tenant=tenant_a, code="AGA", name="Agence A")
@@ -111,7 +137,7 @@ def test_step_mail_only_chef_of_dossier_agency(tenant_a, product_a, client_a):
         assert send.call_args.kwargs["recipients"] == ["chef.a@example.com"]
 
 
-def test_committee_step_not_filtered_by_agency(tenant_a, product_a, client_a):
+def test_committee_step_respects_each_members_credit_scope(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         ag_a = Agency.objects.create(tenant=tenant_a, code="AGA2", name="Agence A2")
         ag_b = Agency.objects.create(tenant=tenant_a, code="AGB2", name="Agence B2")
@@ -163,10 +189,20 @@ def test_committee_step_not_filtered_by_agency(tenant_a, product_a, client_a):
             status=WorkflowInstance.Status.IN_PROGRESS,
         )
         emails = set(_emails(_users_for_step(instance, step)))
-        assert emails == {"com1@example.com", "com2@example.com"}
+        assert emails == {"com1@example.com"}
+        u2.data_scope = "TENANT"
+        u2.save(update_fields=["data_scope"])
+        assert set(_emails(_users_for_step(instance, step))) == {"com1@example.com", "com2@example.com"}
+        from apps.accounts.services import CREDIT_COMMITTEE_GROUP_ROLE_NAME, ensure_group_credit_committee_role
+        local_group, _ = get_or_create_tenant_role(tenant_a, CREDIT_COMMITTEE_GROUP_ROLE_NAME)
+        step.required_group = local_group
+        step.save(update_fields=["required_group"])
+        transverse = User.objects.create_user(username="comite-groupe", is_group_level=True, email="groupe@example.test")
+        transverse.groups.add(ensure_group_credit_committee_role())
+        assert set(_emails(_users_for_step(instance, step))) == {transverse.email}
 
 
-def test_chef_agency_fallback_when_none_match(tenant_a, product_a, client_a):
+def test_no_out_of_scope_fallback_when_agency_has_no_recipient(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         ag_a = Agency.objects.create(tenant=tenant_a, code="AGA3", name="Agence A3")
         ag_b = Agency.objects.create(tenant=tenant_a, code="AGB3", name="Agence B3")
@@ -201,4 +237,17 @@ def test_chef_agency_fallback_when_none_match(tenant_a, product_a, client_a):
             status=WorkflowInstance.Status.IN_PROGRESS,
         )
         emails = _emails(_users_for_step(instance, step))
-        assert emails == [chef_b.email]
+        assert emails == []
+        tenant_a.email = "suivi@example.test"
+        tenant_a.save(update_fields=["email"])
+        prefs = TenantNotificationSettings.for_tenant(tenant_a)
+        prefs.notify_on_step = prefs.enabled = prefs.cc_tenant_email = True
+        prefs.save()
+        with patch("apps.notifications.services.send_email_for_tenant") as send:
+            result = notify_step_opened(instance, step)
+        assert result.status == "SKIPPED"
+        send.assert_called_once()
+        notice = send.call_args.kwargs
+        assert notice["recipients"] == [tenant_a.email] and not notice["cc"]
+        assert "Aucun destinataire" in notice["text_body"]
+        assert app.reference not in str(notice["subject"]) + notice["text_body"] + notice["html_body"]

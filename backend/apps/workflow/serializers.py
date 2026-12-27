@@ -221,6 +221,15 @@ class ApprovalTaskSerializer(serializers.ModelSerializer):
     sla_mode = serializers.CharField(source="step.sla_mode", read_only=True)
     is_committee = serializers.SerializerMethodField()
 
+    authority_exception = serializers.SerializerMethodField()
+
+    def get_authority_exception(self, obj):
+        request = self.context.get("request")
+        if not request or obj.status != ApprovalTask.Status.PENDING:
+            return ""
+        from .services import credit_authority_exception, _get_credit_application
+        return credit_authority_exception(request.user, obj, _get_credit_application(obj.instance), obj.instance.amount)
+
     def get_is_committee(self, obj):
         from .services import is_credit_committee_step
         return is_credit_committee_step(obj.step)
@@ -242,7 +251,7 @@ class ApprovalTaskSerializer(serializers.ModelSerializer):
         model = ApprovalTask
         fields = [
             "id", "instance", "step", "step_name", "step_order", "step_kind",
-            "allow_return", "status", "opinion", "opinion_display",
+            "allow_return", "authority_exception", "status", "opinion", "opinion_display",
             "decision_comment", "reject_reason", "proposed_amount",
             "acted_by", "acted_by_display", "acted_at", "due_at", "application",
             "target_meta", "decision_snapshot", "committee_record", "committee_quorum", "is_committee",
@@ -329,6 +338,12 @@ class ApprovalConditionSerializer(serializers.ModelSerializer):
     can_lift = serializers.SerializerMethodField()
     can_validate = serializers.SerializerMethodField()
 
+    def to_representation(self, instance):
+        result = super().to_representation(instance)
+        if not getattr(instance, "evidence_visible", False):
+            result.update(evidence_document=None, evidence_document_display="", evidence_version=None)
+        return result
+
     def get_issued_by_display(self, obj):
         return str(obj.issued_by) if obj.issued_by_id else ""
 
@@ -347,7 +362,7 @@ class ApprovalConditionSerializer(serializers.ModelSerializer):
         fields = [
             "id", "application", "task", "step_name", "description", "status", "cycle_status", "is_current_cycle",
             "issued_by", "issued_by_display", "issued_at", "stage", "due_date",
-            "responsible", "responsible_display", "expected_evidence", "evidence_document", "evidence_document_display",
+            "responsible", "responsible_display", "expected_evidence", "evidence_required", "evidence_version", "evidence_document", "evidence_document_display",
             "lifted_by", "lifted_by_display", "lifted_at", "lift_comment",
             "validated_by", "validated_by_display", "validated_at",
             "validation_comment", "can_lift", "can_validate", "created_at",
@@ -360,7 +375,7 @@ class ApprovalConditionSerializer(serializers.ModelSerializer):
             return False
         user = request.user
         app = obj.application
-        if user.is_superuser or getattr(user, "is_group_level", False):
+        if user.is_superuser or (user.is_group_level and user.is_staff):
             return obj.status == ApprovalCondition.Status.PENDING
         return (
             obj.status == ApprovalCondition.Status.PENDING
@@ -396,6 +411,7 @@ class ReserveInputSerializer(serializers.Serializer):
     description = serializers.CharField(max_length=2000)
     stage = serializers.ChoiceField(choices=ApprovalCondition.Stage.choices, required=False)
     due_date = serializers.DateField(required=False, allow_null=True)
+    evidence_required = serializers.BooleanField(required=False)
     expected_evidence = serializers.CharField(max_length=500, required=False, allow_blank=True)
 
     def to_internal_value(self, data):
@@ -405,6 +421,7 @@ class ReserveInputSerializer(serializers.Serializer):
 
 
 class DecisionSerializer(serializers.Serializer):
+    opinion_divergence_reason = serializers.CharField(required=False, allow_blank=True, max_length=2000)
     committee_record = serializers.JSONField(required=False)
     committee_minutes_id = serializers.UUIDField(required=False)
     decision = serializers.ChoiceField(

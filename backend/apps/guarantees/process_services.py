@@ -113,8 +113,18 @@ def _resolve_loan_ref(guarantee, loan=None, cbs_loan_reference="") -> tuple:
             resolved_loan = Loan.objects.filter(
                 application_id=guarantee.application_id
             ).first()
-    if not ref:
-        ref = _loan_cbs_ref(resolved_loan)
+    if resolved_loan:
+        if (resolved_loan.tenant_id != guarantee.tenant_id or resolved_loan.application.client_id != guarantee.client_id
+                or (guarantee.application_id and resolved_loan.application_id != guarantee.application_id)):
+            raise ProcessError("Le prêt choisi ne correspond pas au dossier et au client de la garantie.")
+        if resolved_loan.cbs_disbursement_status == "LOCAL":
+            raise ProcessError("Ce prêt enregistré dans FinFlow ne dispose pas d’un solde confirmé par le CBS.")
+        known = {str(getattr(resolved_loan, field) or "").strip() for field in (
+            "cbs_demande_ref", "core_banking_reference", "cbs_contract_number", "cbs_demande_number", "cbs_external_id",
+        )} - {""}
+        if known and ref and ref not in known:
+            raise ProcessError("La référence CBS ne correspond pas au prêt choisi.")
+        ref = ref or _loan_cbs_ref(resolved_loan)
     return resolved_loan, ref
 
 
@@ -126,6 +136,16 @@ def _assert_release_editable(request: GuaranteeReleaseRequest):
         raise ProcessError(
             "Seuls les dossiers brouillon ou retournés peuvent être modifiés."
         )
+
+
+def _release_client_ids(request):
+    _resolve_loan_ref(request.guarantee, request.loan, request.cbs_loan_reference)
+    ids = _client_cbs_ids(request.guarantee.client)
+    if request.cbs_client_id:
+        if ids.get("code_adherent") and ids["code_adherent"] != request.cbs_client_id.strip():
+            raise ProcessError("Le matricule du dossier ne correspond plus au client de la garantie.")
+        ids["code_adherent"] = request.cbs_client_id.strip()
+    return ids
 
 
 def _parse_release_date(request_date):
@@ -245,6 +265,8 @@ def initiate_release_request(
 
     client_ids = _client_cbs_ids(guarantee.client)
     if cbs_client_id:
+        if client_ids.get("code_adherent") and client_ids["code_adherent"] != cbs_client_id.strip():
+            raise ProcessError("Le matricule CBS ne correspond pas au client de la garantie.")
         client_ids["code_adherent"] = cbs_client_id.strip()
 
     try:
@@ -309,10 +331,13 @@ def update_release_request(request: GuaranteeReleaseRequest, *, user=None, **fie
         request.comment = fields["comment"]
     if "request_date" in fields and fields["request_date"] is not None:
         request.request_date = _parse_release_date(fields["request_date"])
-    if "cbs_loan_reference" in fields and fields["cbs_loan_reference"] is not None:
-        request.cbs_loan_reference = (fields["cbs_loan_reference"] or "").strip()
-    if "loan" in fields:
-        request.loan = fields["loan"]
+    if fields.get("cbs_loan_reference") is not None or "loan" in fields:
+        loan = fields.get("loan", request.loan)
+        ref = fields.get("cbs_loan_reference")
+        if ref is None:
+            ref = request.cbs_loan_reference if loan == request.loan else ""
+        request.loan, request.cbs_loan_reference = _resolve_loan_ref(request.guarantee, loan, ref)
+        request.application_id = request.guarantee.application_id or getattr(request.loan, "application_id", None)
     if user is not None:
         request.updated_by = user
     request.save()
@@ -354,10 +379,7 @@ def refresh_release_cbs(request: GuaranteeReleaseRequest, *, user=None):
     ):
         raise ProcessError("Impossible de rafraîchir le CBS sur ce statut.")
     currency = request.cbs_currency or tenant_currency(request.tenant_id)
-    client = getattr(request.guarantee, "client", None)
-    client_ids = _client_cbs_ids(client)
-    if request.cbs_client_id:
-        client_ids["code_adherent"] = request.cbs_client_id.strip()
+    client_ids = _release_client_ids(request)
     try:
         cbs = get_loan_status(
             request.tenant_id,
@@ -597,7 +619,7 @@ def upload_release_acte_signed(request: GuaranteeReleaseRequest, upload, *, user
     from django.contrib.contenttypes.models import ContentType
 
     from apps.documents.models import Document, DocumentCategory
-    from apps.documents.quotas import bump_ged_usage
+    from apps.documents.quotas import save_document_file
 
     ensure_release_document_categories(request.tenant)
     category = DocumentCategory.objects.filter(
@@ -616,16 +638,9 @@ def upload_release_acte_signed(request: GuaranteeReleaseRequest, upload, *, user
         )
         doc.mime_type = getattr(upload, "content_type", "") or ""
         if request.acte_signed:
-            doc.file.save(
-                name,
-                ContentFile(request.acte_signed.read()),
-                save=False,
-            )
+            doc.file = ContentFile(request.acte_signed.read(), name=name)
             request.acte_signed.seek(0)
-        doc.save()
-        doc.compute_hash()
-        doc.save(update_fields=["mime_type", "sha256", "size_bytes"])
-        bump_ged_usage(doc.tenant_id, doc.size_bytes)
+        save_document_file(doc)
 
     # Si déjà approuvée, clôturer automatiquement (acte signé obligatoire).
     if request.status == GuaranteeReleaseRequest.Status.APPROVED:
@@ -633,7 +648,7 @@ def upload_release_acte_signed(request: GuaranteeReleaseRequest, upload, *, user
     return request
 
 
-def release_client_context(*, client, tenant_id=None) -> dict:
+def release_client_context(*, client, tenant_id=None, user=None) -> dict:
     """
     Contexte pour composer une main levée :
     - matricule CBS (fiche client) ;
@@ -656,16 +671,21 @@ def release_client_context(*, client, tenant_id=None) -> dict:
         .select_related("application", "agency")
         .order_by("-created_at")
     )
-    occupied = busy_map(list(guarantees_qs.values_list("id", flat=True)))
 
     apps = (
         CreditApplication.objects.filter(client_id=client.pk)
         .select_related("product")
         .order_by("-created_at")
     )
+    if user is not None:
+        from apps.common.access import apply_data_scope
+        from django.db.models import Q
+        apps = apply_data_scope(apps, user)
+        guarantees_qs = apply_data_scope(guarantees_qs, user).filter(Q(application__isnull=True) | Q(application__in=apps))
+    occupied = busy_map(guarantees_qs.values_list("id", flat=True))
     loans_by_app = {
         loan.application_id: loan
-        for loan in Loan.objects.filter(application__client_id=client.pk)
+        for loan in Loan.objects.filter(application__in=apps)
     }
 
     credits = []
@@ -674,7 +694,8 @@ def release_client_context(*, client, tenant_id=None) -> dict:
         loan = loans_by_app.get(app.pk)
         currency = getattr(app, "currency", None) or tenant_currency(tid)
         loan_ref = _loan_cbs_ref(loan)
-        if not loan_ref and getattr(app, "client_account_number", None):
+        local_loan = loan and loan.cbs_disbursement_status == "LOCAL"
+        if not local_loan and not loan_ref and getattr(app, "client_account_number", None):
             # Dernier recours legacy (hors Perfect refDemande).
             loan_ref = (app.client_account_number or "").strip()
 
@@ -684,9 +705,9 @@ def release_client_context(*, client, tenant_id=None) -> dict:
             "cbs_outstanding": None,
             "cbs_currency": currency,
             "cbs_error": None,
-            "cbs_status_label": "Non vérifié",
+            "cbs_status_label": "Prêt enregistré localement" if local_loan else "Non vérifié",
         }
-        if loan_ref:
+        if loan_ref and not local_loan:
             try:
                 cbs = get_loan_status(
                     tid, loan_ref, currency=currency, **client_ids
@@ -770,12 +791,9 @@ def complete_release_request(request: GuaranteeReleaseRequest):
     """
     Re-vérifie CBS, exige l'acte signé (règle A), puis libère la garantie.
     """
-    if request.status in (
-        GuaranteeReleaseRequest.Status.COMPLETED,
-        GuaranteeReleaseRequest.Status.CANCELLED,
-        GuaranteeReleaseRequest.Status.REJECTED,
-    ):
-        raise ProcessError("Cette main levée est déjà clôturée.")
+    request.refresh_from_db(from_queryset=GuaranteeReleaseRequest.all_tenants.select_for_update())
+    if request.status not in (GuaranteeReleaseRequest.Status.APPROVED, GuaranteeReleaseRequest.Status.BLOCKED):
+        raise ProcessError("Une main levée doit être approuvée avant sa clôture.")
     if not request.has_signed_acte():
         raise ProcessError(
             "L'acte de main levée signé doit être déposé avant la clôture."
@@ -783,9 +801,7 @@ def complete_release_request(request: GuaranteeReleaseRequest):
 
     guarantee = request.guarantee
     currency = request.cbs_currency or tenant_currency(request.tenant_id)
-    client_ids = _client_cbs_ids(getattr(guarantee, "client", None))
-    if request.cbs_client_id:
-        client_ids["code_adherent"] = request.cbs_client_id.strip()
+    client_ids = _release_client_ids(request)
     try:
         cbs = assert_loan_settled(
             request.tenant_id,
@@ -1065,6 +1081,10 @@ def initiate_dation_request(
     démarre immédiatement le circuit DATION.
     """
     cbs_id = (cbs_client_id or getattr(client, "cbs_client_id", "") or "").strip()
+    if client.cbs_client_id.strip() and cbs_id != client.cbs_client_id.strip():
+        raise ProcessError("Le matricule CBS ne correspond pas au client de la dation.")
+    if application and (application.client_id != client.pk or application.tenant_id != client.tenant_id):
+        raise ProcessError("Le dossier n'appartient pas à ce client.")
     currency = tenant_currency(client.tenant_id)
     if application is not None and getattr(application, "currency", None):
         currency = application.currency
@@ -1097,7 +1117,7 @@ def initiate_dation_request(
     req = DationRequest(
         client=client,
         application=application,
-        agency_id=getattr(application, "agency_id", None) if application else None,
+        agency_id=getattr(application, "agency_id", None) or client.agency_id,
         cbs_client_id=cbs_id,
         cbs_total_outstanding=cbs["total_outstanding"],
         cbs_currency=cbs["currency"],
@@ -1247,11 +1267,7 @@ def update_dation_request(request: DationRequest, *, user=None, **fields):
         ):
             raise ProcessError("Le dossier n'appartient pas à ce client.")
         request.application = application
-        request.agency_id = (
-            getattr(application, "agency_id", None)
-            if application
-            else request.agency_id
-        )
+        request.agency_id = getattr(application, "agency_id", None) or request.client.agency_id
     if user is not None:
         request.updated_by = user
     request.save()
@@ -1408,12 +1424,9 @@ def complete_dation_request(request: DationRequest):
     Re-vérifie l'encours CBS, réalise les garanties sources, puis enregistre
     la garantie type DATION résultante.
     """
-    if request.status in (
-        DationRequest.Status.COMPLETED,
-        DationRequest.Status.CANCELLED,
-        DationRequest.Status.REJECTED,
-    ):
-        raise ProcessError("Ce dossier est déjà clôturé.")
+    request.refresh_from_db(from_queryset=DationRequest.all_tenants.select_for_update())
+    if request.status not in (DationRequest.Status.APPROVED, DationRequest.Status.BLOCKED):
+        raise ProcessError("La dation doit être approuvée avant sa clôture.")
     if getattr(request, "resulting_guarantee_id", None):
         raise ProcessError("Cette dation a déjà produit une garantie.")
     currency = request.cbs_currency or tenant_currency(request.tenant_id)
@@ -1439,10 +1452,27 @@ def complete_dation_request(request: DationRequest):
     request.cbs_raw = cbs.get("raw") or {}
     settlement = request.apply_settlement_snapshot(persist=False)
 
-    # Sort des garanties sources : réalisation + mouvement.
-    for asset in request.assets.select_related("guarantee"):
-        guarantee = asset.guarantee
-        if guarantee is None or guarantee.status != Guarantee.Status.ACTIVE:
+    assets = list(request.assets.order_by("pk"))
+    guarantees = Guarantee.objects.select_for_update().filter(
+        tenant_id=request.tenant_id, pk__in=[asset.guarantee_id for asset in assets if asset.guarantee_id]
+    ).order_by("pk").in_bulk()
+    reason = ""
+    if not assets or settlement["assets_total"] <= 0:
+        reason = "Le dossier ne contient aucun bien valorisé."
+    elif request.require_full_coverage and not settlement["covers_claim"]:
+        reason = "L’encours actualisé du CBS dépasse la valeur des biens alors que la couverture intégrale est exigée."
+    elif (any(asset.source == DationAsset.Source.EXISTING_GUARANTEE and asset.guarantee_id not in guarantees for asset in assets)
+          or any(g.status != Guarantee.Status.ACTIVE or g.client_id != request.client_id for g in guarantees.values())):
+        reason = "Une garantie de la dation ne correspond plus à un bien actif du client."
+    if reason:
+        request.status = DationRequest.Status.BLOCKED
+        request.comment = ((request.comment or "") + "\n[CBS] " + reason).strip()
+        request.save()
+        return request
+
+    for asset in assets:
+        guarantee = guarantees.get(asset.guarantee_id)
+        if guarantee is None:
             continue
         GuaranteeMovement.objects.create(
             tenant_id=guarantee.tenant_id,
@@ -1455,7 +1485,7 @@ def complete_dation_request(request: DationRequest):
         guarantee.status = Guarantee.Status.REALIZED
         guarantee.save(update_fields=["status", "updated_at"])
 
-    value = settlement["assets_total"] or cbs["total_outstanding"]
+    value = settlement["assets_total"]
     description = request.asset_description or (
         f"Dation en paiement {request.reference}"
     )

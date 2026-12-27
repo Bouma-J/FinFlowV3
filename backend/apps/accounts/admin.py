@@ -8,7 +8,7 @@ from apps.common.permissions import is_configuration_administrator
 
 from .models import Delegation, MfaMethod, TenantRole, User
 from .capabilities import CAPABILITIES, group_capabilities, validate_capability_combination
-from .services import validate_groups_for_tenant, validate_sod_role_assignment
+from .services import validate_account_roles
 
 
 class UserRoleValidationMixin:
@@ -17,11 +17,7 @@ class UserRoleValidationMixin:
         groups = data.get("groups", [])
         tenant = data.get("tenant", self.instance.tenant if self.instance else None)
         try:
-            if tenant:
-                validate_groups_for_tenant(tenant.pk, groups)
-            elif groups and any(getattr(group, "tenant_role", None) for group in groups):
-                raise ValueError("Un compte Groupe ne peut recevoir un rôle de filiale.")
-            validate_sod_role_assignment(groups)
+            validate_account_roles(tenant.pk if tenant else None, groups)
         except ValueError as exc:
             raise forms.ValidationError(str(exc)) from exc
         return data
@@ -89,6 +85,16 @@ class TenantRoleAdmin(admin.ModelAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         return ["pack_code", "tenant", "group"] if obj else ["pack_code"]
+
+    def get_deleted_objects(self, objs, request):
+        # La confirmation doit inclure les circuits qui protègent le groupe.
+        return super().get_deleted_objects([obj.group for obj in objs], request)
+
+    def delete_model(self, request, obj):
+        obj.group.delete()
+
+    def delete_queryset(self, request, queryset):
+        Group.objects.filter(pk__in=queryset.values("group_id")).delete()
 
 
 @admin.register(User)

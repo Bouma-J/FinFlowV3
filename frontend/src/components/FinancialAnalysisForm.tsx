@@ -299,7 +299,8 @@ function buildInitialNumeric(initial?: FinancialAnalysis): NumericState {
 
   if (initial) {
     for (const key of NUMERIC_KEYS) {
-      state[key] = num((initial as unknown as Record<string, string>)[key]);
+      const value = (initial as unknown as Record<string, string | null>)[key];
+      state[key] = key === "activity_expenses" && value != null ? String(value) : num(value);
     }
   }
   return state;
@@ -814,13 +815,15 @@ export function FinancialAnalysisForm({
     const countedExpenses = serviceWithoutGoods
       ? (operatingOnly != null ? operatingOnly : Math.max(0, val("activity_expenses") - val("activity_purchases")))
       : val("activity_expenses");
+    const expensesKnown = numbers.activity_expenses.trim() !== "" || operatingOnly != null;
+    const activityPeriodNet = expensesKnown ? val("activity_turnover") - countedExpenses : 0;
     let income = householdIncome;
     if (
       individualProfile === "INDEPENDANT" ||
       individualProfile === "MIXTE" ||
       hasSideActivity
     ) {
-      income += val("activity_turnover") - countedExpenses;
+      income += activityPeriodNet;
     }
     const charges =
       val("rent_expense") + val("food_expense") + val("utilities_expense") +
@@ -855,7 +858,7 @@ export function FinancialAnalysisForm({
       + completeLineTotal(readMoneyLines(details, "extra_income"))
     ) * monthlyFactor;
     let retained = stableMonthly + informalMonthly * weight / 100;
-    const activityNet = activityCounted ? (val("activity_turnover") - countedExpenses) * monthlyFactor : 0;
+    const activityNet = activityCounted ? activityPeriodNet * monthlyFactor : 0;
     const activityHaircut = activityCounted && !activityFormal && activityNet > 0;
     const mainActivityRetained = activityCounted ? (activityHaircut ? activityNet * weight / 100 : activityNet) : 0;
     if (activityCounted) retained += mainActivityRetained;
@@ -869,8 +872,8 @@ export function FinancialAnalysisForm({
     const activityMonthlyTurnover = val("activity_turnover") * monthlyFactor;
     const activityMonthlyPurchases = countedPurchases * monthlyFactor;
     const activityMonthlyExpenses = countedExpenses * monthlyFactor;
-    const activityMonthlyNet = activityMonthlyTurnover - activityMonthlyExpenses;
-    const activityMargin = activityMonthlyTurnover !== 0 ? (activityMonthlyNet / activityMonthlyTurnover) * 100 : null;
+    const activityMonthlyNet = activityPeriodNet * monthlyFactor;
+    const activityMargin = expensesKnown && activityMonthlyTurnover !== 0 ? (activityMonthlyNet / activityMonthlyTurnover) * 100 : null;
     const campaignReplacesActivity = campaignOpen && campaignMonthly != null;
     if (campaignReplacesActivity) {
       retained = retained - mainActivityRetained + (campaignMonthly ?? 0);
@@ -895,8 +898,9 @@ export function FinancialAnalysisForm({
       activityMonthlyTurnover,
       activityMonthlyPurchases,
       activityMonthlyExpenses,
-      activityMonthlyNet,
-      activityPeriodNet: val("activity_turnover") - countedExpenses,
+      activityMonthlyNet: expensesKnown ? activityMonthlyNet : null,
+      expensesKnown,
+      activityPeriodNet,
       activityMargin,
       weight,
       mainActivityRetained,
@@ -982,7 +986,7 @@ export function FinancialAnalysisForm({
       for (const key of NUMERIC_KEYS) {
         const v = (applied.numbers[key] ?? numbers[key]).trim();
         const nullable = ["employment_seniority_months", "informal_income_weight", "max_days_late", "prior_repayment_rate", "prior_max_delay_days", "jobs_created", "jobs_maintained", "jobs_women", "jobs_youth", "workforce_count", "members_count", "active_contributing_members", "bank_statement_months", "activity_business_age_months", "activity_sales_days", "group_age_months", "members_with_arrears"].includes(key);
-        fd.append(key, v || (nullable ? "" : "0"));
+        fd.append(key, v || (nullable || key === "activity_expenses" ? "" : "0"));
       }
       if (path === "SALARY" && !showForecastPlan) {
         const factor = period === "ANNUAL" ? 1 / 12 : period === "QUARTERLY" ? 1 / 3 : 1;
@@ -2005,7 +2009,7 @@ export function FinancialAnalysisForm({
                 currentLabel={analysisWindow ? `${formatDate(analysisStart)} – ${formatDate(analysisEnd)}` : "Période analysée"}
                 previousLabel={historyPrev?.period.trim() || "N-1"}
                 currentTurnover={numbers.activity_turnover}
-                currentResult={numbers.activity_turnover.trim() === "" && recap.activityMonthlyExpenses === 0 ? "" : String(recap.activityPeriodNet)}
+                currentResult={!recap.expensesKnown || (numbers.activity_turnover.trim() === "" && recap.activityMonthlyExpenses === 0) ? "" : String(recap.activityPeriodNet)}
                 previousTurnover={historyPrev ? (historyPrev.turnover ?? "") : numbers.turnover_prev}
                 previousResult={historyPrev ? (historyPrev.result ?? "") : numbers.net_result_prev}
                 rows={readHistoryRows(details)}
@@ -3550,9 +3554,9 @@ function readActivityLines(details: AnalysisDetails): ActivityLine[] {
 
 function completeActivityNet(rows: ActivityLine[], positiveWeight = 100) {
   return rows.reduce((sum, row) => {
-    if (!row.label.trim() || (row.turnover.trim() === "" && row.expenses.trim() === "")) return sum;
-    const turnover = row.turnover.trim() === "" ? 0 : Number(row.turnover);
-    const expenses = row.expenses.trim() === "" ? 0 : Number(row.expenses);
+    if (!row.label.trim() || row.turnover.trim() === "" || row.expenses.trim() === "") return sum;
+    const turnover = Number(row.turnover);
+    const expenses = Number(row.expenses);
     if (!Number.isFinite(turnover) || !Number.isFinite(expenses)) return sum;
     const net = turnover - expenses;
     return sum + (net > 0 ? net * positiveWeight / 100 : net);
@@ -3574,6 +3578,7 @@ function ActivityLines({
   return (
     <div className="stack" style={{ marginTop: "0.75rem" }}>
       <p className="subsection-label">Autre activité</p>
+      {rows.length > 0 && <p className="muted small">Indiquez les recettes et les charges de chaque activité. Saisissez zéro si le montant est nul.</p>}
       {rows.map((row, index) => (
         <div
           key={index}

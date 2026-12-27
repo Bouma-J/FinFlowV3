@@ -1149,12 +1149,9 @@ class LitigationFileViewSet(TenantScopedViewSet):
             uploaded_by=request.user,
         )
         doc.mime_type = getattr(upload, "content_type", "") or ""
-        doc.save()
-        doc.compute_hash()
-        doc.save(update_fields=["mime_type", "sha256", "size_bytes"])
-        from apps.documents.quotas import bump_ged_usage
+        from apps.documents.quotas import save_document_file
 
-        bump_ged_usage(doc.tenant_id, doc.size_bytes)
+        save_document_file(doc)
         return Response(
             DocumentSerializer(doc).data,
             status=status.HTTP_201_CREATED,

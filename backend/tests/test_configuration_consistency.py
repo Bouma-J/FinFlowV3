@@ -301,10 +301,21 @@ def test_reduced_surety_invalidates_approval_and_final_review(configuration):
 def test_audit_command_is_read_only(configuration):
     import json
 
+    admin, agency, *_ = configuration
+    permission = Permission.objects.get(content_type__app_label="catalog", codename="add_creditproduct")
+    admin.user_permissions.add(permission)
+    reader, _ = get_or_create_tenant_role(agency.tenant, LECTEUR_ROLE_NAME)
+    reader.permissions.add(permission)
     before = (User.objects.count(), CreditInstructionPolicy.all_tenants.count())
     output = StringIO()
     call_command("audit_business_configuration", stdout=output)
-    assert json.loads(output.getvalue())["tenants"]
+    report = json.loads(output.getvalue())
+    assert report["tenants"]
+    assert any(row["user"] == admin.username and "catalog.add_creditproduct" in row["permissions"]
+               for row in report["direct_grants"])
+    assert any(row["pack_code"] == "reader" and "catalog.add_creditproduct" in row["permissions"]
+               for row in report["role_extensions"])
+    assert reader.permissions.filter(pk=permission.pk).exists()
     assert before == (User.objects.count(), CreditInstructionPolicy.all_tenants.count())
 
 
@@ -421,6 +432,7 @@ def test_named_cbs_configuration_is_applied_to_requested_connector(configuration
         )
         assert created and target.pk != live.pk
         assert target.name == "Demo ciblée"
+        assert not target.is_active
         assert target.mapping_rules["force_simulate"] is True
         live.refresh_from_db()
         assert live.mapping_rules == {}

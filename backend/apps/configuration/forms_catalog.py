@@ -69,12 +69,15 @@ def protect_required_sections(configuration):
             section["visible"] = True
 
 
-def _definitions(value):
+def _definitions(value, *, client_fields=False):
     if not isinstance(value, list) or len(value) > 50:
         raise ValidationError("Un formulaire accepte au plus 50 champs additionnels.")
     result, ids = [], set()
     for field in value:
-        if not isinstance(field, dict) or set(field) - {"id", "label", "type", "required", "choices"}:
+        allowed = {"id", "label", "type", "required", "choices"}
+        if client_fields:
+            allowed.add("contract_variable")
+        if not isinstance(field, dict) or set(field) - allowed:
             raise ValidationError("Définition de champ additionnel invalide.")
         code, label, kind = field.get("id"), field.get("label"), field.get("type")
         if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", code) or code in ids:
@@ -90,15 +93,20 @@ def _definitions(value):
             raise ValidationError("Les choix sont réservés aux champs de type choix et doivent être renseignés.")
         if len(set(choices)) != len(choices):
             raise ValidationError("Un choix ne peut pas être répété.")
+        if type(field.get("contract_variable", False)) is not bool:
+            raise ValidationError("L’autorisation de publication dans les contrats doit être un booléen.")
         ids.add(code)
         result.append({"id": code, "label": label.strip(), "type": kind, "required": field.get("required", False), "choices": choices})
+        if field.get("contract_variable"):
+            result[-1]["contract_variable"] = True
     return result
 
 
 def validate_forms(value):
     if not isinstance(value, dict) or set(value) - {"client_fields", "analysis_fields", "analysis_sections"}:
         raise ValidationError("Rubrique formulaires invalide.")
-    result = {key: _definitions(value[key]) for key in ("client_fields", "analysis_fields") if key in value}
+    result = {key: _definitions(value[key], client_fields=key == "client_fields")
+              for key in ("client_fields", "analysis_fields") if key in value}
     if "analysis_sections" in value:
         sections, ids = value["analysis_sections"], set()
         if not isinstance(sections, list) or len(sections) > len(ANALYSIS_SECTIONS):

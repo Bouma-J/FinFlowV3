@@ -362,6 +362,7 @@ export function AdminProductsPage() {
                 <span>Montant min</span>
                 <input
                   type="number"
+                  min="0" step="0.01"
                   value={prod.amount_min}
                   onChange={(e) =>
                     setProd({ ...prod, amount_min: e.target.value })
@@ -372,6 +373,7 @@ export function AdminProductsPage() {
                 <span>Montant max</span>
                 <input
                   type="number"
+                  min={prod.amount_min || 0} step="0.01"
                   value={prod.amount_max}
                   onChange={(e) =>
                     setProd({ ...prod, amount_max: e.target.value })
@@ -382,6 +384,7 @@ export function AdminProductsPage() {
                 <span>Durée min (mois)</span>
                 <input
                   type="number"
+                  min="1"
                   value={prod.duration_min_months}
                   onChange={(e) =>
                     setProd({
@@ -395,6 +398,7 @@ export function AdminProductsPage() {
                 <span>Durée max (mois)</span>
                 <input
                   type="number"
+                  min={prod.duration_min_months || 1}
                   value={prod.duration_max_months}
                   onChange={(e) =>
                     setProd({
@@ -409,6 +413,7 @@ export function AdminProductsPage() {
                 <input
                   type="number"
                   step="0.001"
+                  min="0"
                   value={prod.interest_rate}
                   onChange={(e) =>
                     setProd({ ...prod, interest_rate: e.target.value })
@@ -420,6 +425,7 @@ export function AdminProductsPage() {
                 <input
                   type="number"
                   step="0.001"
+                  min="0"
                   value={prod.processing_fee_rate}
                   onChange={(e) =>
                     setProd({ ...prod, processing_fee_rate: e.target.value })

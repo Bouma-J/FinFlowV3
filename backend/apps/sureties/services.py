@@ -8,14 +8,16 @@ from rest_framework.exceptions import ValidationError
 from apps.contracts.context import build_context
 from apps.contracts.models import ContractCategory, ContractTemplate, GeneratedContract
 from apps.contracts.rendering import ContractRenderError, render_template
-from apps.contracts.services import refresh_contract_status
+from apps.contracts.versions import record_signature, store_contract_version
 
 from .models import SuretyEngagement
 
 
+@transaction.atomic
 def release_engagement(
     engagement: SuretyEngagement, *, user=None, comment: str = ""
 ) -> SuretyEngagement:
+    engagement.refresh_from_db(from_queryset=SuretyEngagement.all_tenants.select_for_update())
     if engagement.status == SuretyEngagement.Status.RELEASED:
         raise ValidationError("Cet engagement est déjà libéré.")
     engagement.status = SuretyEngagement.Status.RELEASED
@@ -30,9 +32,11 @@ def release_engagement(
     return engagement
 
 
+@transaction.atomic
 def call_engagement(
     engagement: SuretyEngagement, *, user=None, comment: str = ""
 ) -> SuretyEngagement:
+    engagement.refresh_from_db(from_queryset=SuretyEngagement.all_tenants.select_for_update())
     if engagement.status == SuretyEngagement.Status.RELEASED:
         raise ValidationError("Impossible d'appeler une caution déjà libérée.")
     if engagement.status == SuretyEngagement.Status.CALLED:
@@ -49,26 +53,22 @@ def call_engagement(
     return engagement
 
 
-def _pick_surety_template(application, template_id: str | None = None) -> ContractTemplate:
-    qs = ContractTemplate.objects.filter(is_active=True)
-    if template_id:
-        try:
-            tpl = qs.get(id=template_id)
-        except (ContractTemplate.DoesNotExist, ValueError, TypeError):
-            raise ValidationError({"template": "Modèle introuvable."})
-        if not tpl.applies_to_application(application):
-            raise ValidationError(
-                {"template": "Ce modèle ne s'applique pas à ce dossier."}
-            )
-        return tpl
+def active_surety_templates(engagement):
+    application = engagement.application
+    templates = ContractTemplate.objects.filter(
+        tenant_id=application.tenant_id, category=ContractCategory.SURETY, is_active=True,
+        surety_type__in=["ANY", engagement.surety.surety_type],
+    ).order_by("ordering", "name", "pk")
+    return [tpl for tpl in templates if tpl.applies_to_application(application, engagement=engagement)]
 
-    surety_tpls = [
-        t
-        for t in qs.filter(category=ContractCategory.SURETY).order_by(
-            "ordering", "name"
-        )
-        if t.applies_to_application(application)
-    ]
+
+def _pick_surety_template(engagement, template_id: str | None = None) -> ContractTemplate:
+    surety_tpls = active_surety_templates(engagement)
+    if template_id:
+        for tpl in surety_tpls:
+            if str(tpl.pk) == str(template_id):
+                return tpl
+        raise ValidationError({"template": "Modèle de cautionnement introuvable ou inapplicable à cet engagement."})
     if not surety_tpls:
         raise ValidationError(
             "Aucun modèle de contrat de cautionnement (catégorie SURETY) "
@@ -84,15 +84,22 @@ def generate_engagement_contract(
     user,
     template_id: str | None = None,
     extra_values: dict | None = None,
+    replaces=None,
+    revision_reason: str = "",
+    signatory_ids=None,
+    surety_signatory_ids=None,
 ) -> GeneratedContract:
     """Génère (ou régénère) le contrat de cautionnement lié à un engagement."""
     application = engagement.application
-    template = _pick_surety_template(application, template_id)
+    template = _pick_surety_template(engagement, template_id)
     extra_values = extra_values or {}
     context = build_context(
         application,
         extra_values,
+        template=template,
         primary_engagement=engagement,
+        signatory_ids=signatory_ids,
+        surety_signatory_ids=surety_signatory_ids,
     )
 
     try:
@@ -100,30 +107,11 @@ def generate_engagement_contract(
     except ContractRenderError as exc:
         raise ValidationError({"detail": str(exc)}) from exc
 
-    # Annuler l'ancien contrat actif de cet engagement (même modèle).
-    GeneratedContract.objects.filter(
-        surety_engagement=engagement,
-        template=template,
-    ).exclude(status=GeneratedContract.Status.CANCELLED).update(
-        status=GeneratedContract.Status.CANCELLED
+    return store_contract_version(
+        application, template, rendered, engagement=engagement,
+        context=context, extra_values=extra_values, user=user,
+        replaces=replaces, reason=revision_reason,
     )
-
-    gc = GeneratedContract(
-        tenant_id=application.tenant_id,
-        application=application,
-        template=template,
-        template_name=template.name,
-        category=template.category or ContractCategory.SURETY,
-        surety_engagement=engagement,
-        context_snapshot=context,
-        extra_values=extra_values,
-        created_by=user,
-        updated_by=user,
-    )
-    gc.file.save(rendered.name, rendered, save=False)
-    gc.save()
-    refresh_contract_status(application, user)
-    return gc
 
 
 @transaction.atomic
@@ -132,24 +120,15 @@ def upload_engagement_signed_contract(
     *,
     signed_file,
     user,
-    notes: str = "",
+    notes: str | None = None,
+    contract_id=None,
 ) -> GeneratedContract:
     gc = engagement.active_contract
-    if gc is None or gc.status == GeneratedContract.Status.CANCELLED:
+    if gc is None or gc.application_id != engagement.application_id or gc.tenant_id != engagement.tenant_id:
         raise ValidationError(
             "Générez d'abord le contrat de cautionnement avant de déposer "
             "le scan signé."
         )
-    from apps.contracts.services import assert_surety_contract_current
-    assert_surety_contract_current(gc, engagement)
-    gc.signed_file = signed_file
-    if notes:
-        gc.notes = notes
-    gc.status = GeneratedContract.Status.SIGNED
-    gc.signed_at = timezone.now()
-    gc.updated_by = user
-    gc.save()
-    if not engagement.signed_date:
-        engagement.signed_date = timezone.localdate()
-        engagement.save(update_fields=["signed_date"])
-    return gc
+    if contract_id is None and gc.replaces_id:
+        raise ValidationError("Précisez la version du cautionnement à signer.")
+    return record_signature(gc, signed_file=signed_file, user=user, notes=notes, contract_id=contract_id)

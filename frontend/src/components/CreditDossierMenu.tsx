@@ -1,7 +1,21 @@
+import { isAxiosError } from "axios";
 import { Download, MoreVertical } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { api } from "@/api/client";
+import { apiErrorMessage } from "@/utils/apiError";
+
+async function exportErrorMessage(error: unknown) {
+  const fallback = "Le dossier n’a pas pu être exporté. Réessayez.";
+  if (!isAxiosError(error)) return fallback;
+  const message = error.response?.status === 403
+    ? "Vous n’avez pas l’autorisation d’exporter ce dossier."
+    : fallback;
+  const body = error.response?.data;
+  if (!(body instanceof Blob) || !body.type.includes("json")) return message;
+  const data = await body.text().then(JSON.parse).catch(() => null);
+  return apiErrorMessage({ response: { data } }, message);
+}
 
 export function CreditDossierMenu({
   applicationId,
@@ -47,24 +61,24 @@ export function CreditDossierMenu({
     setPending(true);
     setError(null);
     try {
-      const response = await api.get(
+      const { data: blob } = await api.get<Blob>(
         `/credit-applications/${applicationId}/export-pdf/`,
         { responseType: "blob" },
       );
-      const blob = response.data as Blob;
-      if (blob.type.includes("json") || blob.type.includes("text")) {
-        throw new Error("L'export PDF a échoué.");
+      if ((await blob.slice(0, 5).text()) !== "%PDF-") {
+        setError("Le serveur n’a pas renvoyé un fichier PDF. Réessayez l’export.");
+        return;
       }
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      const safe = (reference || applicationId.slice(0, 8)).replace(/[^\w.-]+/g, "-");
+      const safe = (reference || applicationId.slice(0, 8)).normalize().replace(/[^\p{L}\p{N}._-]+/gu, "-");
       link.href = url;
       link.download = `dossier-${safe}.pdf`;
       link.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setOpen(false);
-    } catch {
-      setError("L'export PDF a échoué.");
+    } catch (error) {
+      setError(await exportErrorMessage(error));
     } finally {
       setPending(false);
     }
@@ -98,7 +112,7 @@ export function CreditDossierMenu({
             <Download size={14} />
             {pending ? "Préparation du PDF…" : "Exporter le dossier en PDF"}
           </button>
-          {error && <p className="dossier-menu-error">{error}</p>}
+          {error && <p className="dossier-menu-error" role="alert">{error}</p>}
         </div>
       )}
     </div>

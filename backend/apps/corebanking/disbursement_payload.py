@@ -23,6 +23,8 @@ def external_id(application, *, connector, requires_real):
 
 def build_payload(application, *, connector=None):
     from apps.credits.amounts import reference_amount
+    from apps.configuration.services import application_configuration
+    from apps.credits.pricing import quote_pricing
     from apps.credits.services import period_count
     from .disbursement import build_callback_url
     from .perfect_defaults import PERIODICITY_CBS
@@ -46,9 +48,12 @@ def build_payload(application, *, connector=None):
         if not str(values.get(key) or "").strip():
             raise CoreBankingError(f"Correspondance CBS requise : {key}.")
     amount = reference_amount(application) or application.amount_requested
-    rate = application.interest_rate
-    if rate is None:
-        rate = application.product.interest_rate
+    configuration = application_configuration(application)
+    quote = quote_pricing(application, configuration=configuration)
+    if quote["failures"]:
+        raise CoreBankingError("Tarification incompatible : " + " ".join(quote["failures"]))
+    rate = quote["rates"]["interest_rate"]
+    configured = configuration["simulation"]["conventions"]["engine"] == "CONFIGURED"
     if amount is None or rate is None:
         raise CoreBankingError("Montant et taux approuvés requis pour la mise en place CBS.")
     return {
@@ -56,6 +61,7 @@ def build_payload(application, *, connector=None):
         "callbackUrl": build_callback_url(application),
         **{k: v for k, v in values.items() if k not in {"codeAdherent", "numManuel", "numPieceIdentite"} or v},
         "taux": float(Decimal(rate)),
-        "nombreEcheance": int(period_count(application.duration_months or 1, application.periodicity or "MONTHLY", tenant_id=application.tenant_id)),
+        "nombreEcheance": period_count(application.duration_months or 1, application.periodicity or "MONTHLY",
+                                       tenant_id=None if configured else application.tenant_id),
         "montantDemande": float(Decimal(amount)),
     }

@@ -158,6 +158,7 @@ OP_PING = "PING"
 OP_GET_LOAN_STATUS = "GET_LOAN_STATUS"
 OP_GET_CLIENT_OUTSTANDING = "GET_CLIENT_OUTSTANDING"
 OP_GET_CLIENT_SITUATION = "GET_CLIENT_SITUATION"
+OP_LOOKUP_ONBOARDING_CLIENT = "LOOKUP_ONBOARDING_CLIENT"
 OP_SUBMIT_CREDIT = "SUBMIT_CREDIT"
 OP_LIST_OVERDUE_CREDITS = "LIST_OVERDUE_CREDITS"
 
@@ -167,6 +168,10 @@ DEFAULT_ADH_SITUATION_PATH = PERFECT_ENDPOINTS["adh_situation"]
 DEFAULT_CRD_SIMPLE_PATH = PERFECT_ENDPOINTS["crd_simple"]
 DEFAULT_CRD_SITUATION_PATH = PERFECT_ENDPOINTS["crd_situation"]
 DEFAULT_CRD_IMPAYES_PATH = PERFECT_ENDPOINTS["crd_impayes"]
+
+
+class CreditSubmissionRefused(CoreBankingError):
+    """Refus métier explicite émis par Perfect, distinct d'une liaison incertaine."""
 
 
 class BaseAdapter:
@@ -868,7 +873,9 @@ class RestAdapter(BaseAdapter):
             raise CoreBankingError("Réponse CBS mise en place invalide.")
 
         code_http = int(data.get("responseCode") or resp.status_code or 0)
-        if resp.status_code >= 400 or code_http >= 400:
+        if not (200 <= resp.status_code < 300 and 200 <= code_http < 300):
+            if code_http == 422 and data.get("responseCode"):
+                raise CreditSubmissionRefused(str(data.get("message") or "Décaissement refusé par Perfect."))
             raise CoreBankingError(
                 str(
                     data.get("message")
@@ -876,11 +883,13 @@ class RestAdapter(BaseAdapter):
                 )
             )
 
+        if not any(str(data.get(key) or "").strip() for key in ("numContrat", "numDemande", "refDemande")):
+            raise CoreBankingError("La réponse du CBS ne confirme aucune référence de demande ou de contrat.")
         num_contrat = str(data.get("numContrat") or "").strip()
         return {
             "status": "ACK",
             "external_reference": num_contrat
-            or str(data.get("refDemande") or payload.get("externalId") or ""),
+            or str(data.get("refDemande") or data.get("numDemande") or ""),
             "num_demande": str(data.get("numDemande") or ""),
             "ref_demande": str(data.get("refDemande") or ""),
             "num_contrat": num_contrat,
@@ -1149,25 +1158,62 @@ def get_adapter(connector: CoreBankingConnector) -> BaseAdapter:
     return RestAdapter(connector)
 
 
-def resolve_active_connector(tenant_id) -> CoreBankingConnector:
+def resolve_active_connector(tenant_id, *, expected=None) -> CoreBankingConnector:
     """Renvoie le connecteur actif de la filiale, ou lève CoreBankingError."""
     if not tenant_id:
         raise CoreBankingError(
             "Aucune filiale active : impossible d'interroger le Core Banking."
         )
-    connector = (
+    connectors = list(
         CoreBankingConnector.all_tenants.filter(
             tenant_id=tenant_id, is_active=True
-        )
-        .order_by("-updated_at")
-        .first()
+        ).order_by("pk")[:2]
     )
-    if connector is None:
+    if not connectors:
         raise CoreBankingError(
             "Aucun connecteur Core Banking actif pour cette filiale. "
             "Configurez-en un dans Administration → Connecteurs CBS."
         )
-    return connector
+    if len(connectors) > 1:
+        raise CoreBankingError("Plusieurs connecteurs CBS sont actifs dans cette filiale. Conservez un seul connecteur actif dans Administration → Connecteurs CBS.")
+    if expected is not None and connectors[0].pk != expected.pk:
+        raise CoreBankingError("Le connecteur actif de la filiale a changé. Vérifiez le canal avant de relancer l'opération.")
+    return connectors[0]
+
+
+def valid_lookup_url(url):
+    # Les noms d'hôte du réseau interne sont des adresses CBS valides.
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        return (parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+                and not any(char.isspace() for char in url) and (port is None or port > 0))
+    except ValueError:
+        return False
+
+
+def client_lookup_mode(connector):
+    """Mode effectif des lectures d'identité lors d'une création de client."""
+    from .disbursement import disbursement_mode
+
+    if not connector.is_active or connector.client_import_mode == connector.ClientImportMode.DISABLED:
+        return None
+    mode = connector.client_import_mode
+    if mode == connector.ClientImportMode.INHERIT:
+        mode = disbursement_mode(connector)
+    if mode == "CBS" and (connector.protocol != connector.Protocol.REST or not valid_lookup_url(connector.base_url)):
+        return None
+    return mode
+
+
+def _lookup_source(connector):
+    """Identifiant opaque de la configuration utilisée, sans transmettre les paramètres de connexion."""
+    from django.utils.crypto import salted_hmac
+
+    version = f"{connector.pk}|{connector.updated_at.isoformat()}|{client_lookup_mode(connector)}"
+    return salted_hmac("clients.cbs.lookup_source", version, algorithm="sha256").hexdigest()
 
 
 def _to_decimal(value, field_name="montant") -> Decimal:
@@ -1179,32 +1225,23 @@ def _to_decimal(value, field_name="montant") -> Decimal:
         ) from exc
 
 
-@transaction.atomic
 def send_operation(connector, operation, payload, idempotency_key="", *, authorized_application=None):
-    """
-    Envoie une opération au Core Banking de manière idempotente et journalisée.
-
-    Si une opération avec la même clé d'idempotence a déjà réussi, elle est
-    renvoyée sans nouvel envoi (évite les doublons, ex. doubla mise en place).
-
-    Les lignes RETRY / FAILED / PENDING existantes sont **réutilisées** (pas de
-    second INSERT) pour respecter ``unique_idempotency_per_connector``.
-    """
     if operation == OP_SUBMIT_CREDIT:
-        from .disbursement import disbursement_mode, build_credit_disbursement_payload
-        from apps.catalog.cbs_mapping import cbs_mapping_snapshot, lock_application_cbs_mapping
+        from .disbursement import execution_mode, send_authorized_credit
 
-        if disbursement_mode(connector) == "CBS":
+        mode = execution_mode(connector)
+        if mode in {"LOCAL", "UNCONFIGURED"}:
+            raise CoreBankingError("Le paramétrage du décaissement ne permet pas cette transmission au CBS.")
+        if mode == "CBS":
             if authorized_application is None:
                 raise CoreBankingError("La création d'un crédit doit passer par le dossier et son autorisation de mise en place ; le rejeu générique est interdit.")
-            app = authorized_application.__class__.all_tenants.get(pk=authorized_application.pk)
-            lock_application_cbs_mapping(app)
-            authorization = app.setup_authorization or {}
-            if (app.tenant_id != connector.tenant_id or idempotency_key != f"disburse:{app.pk}"
-                    or authorization.get("status") != "AUTHORIZED"
-                    or authorization.get("cbs_mapping") != cbs_mapping_snapshot(app)
-                    or payload != build_credit_disbursement_payload(app, connector=connector)):
-                raise CoreBankingError("La requête CBS ne correspond pas au dossier et aux références autorisés. Reprenez le contrôle final du dossier.")
+            return send_authorized_credit(authorized_application, connector, expected_payload=payload, expected_key=idempotency_key)
+    return _send_standard_operation(connector, operation, payload, idempotency_key)
+
+
+@transaction.atomic
+def _send_standard_operation(connector, operation, payload, idempotency_key):
+    """Exécute et journalise une opération ordinaire ou simulée."""
     log = None
     if idempotency_key:
         existing = (
@@ -1234,10 +1271,20 @@ def send_operation(connector, operation, payload, idempotency_key="", *, authori
             status=IntegrationLog.Status.PENDING,
         )
 
-    adapter = get_adapter(connector)
+    adapter_operation = operation
+    if operation == OP_LOOKUP_ONBOARDING_CLIENT:
+        mode = client_lookup_mode(connector)
+        if not mode:
+            raise CoreBankingError("La récupération des clients dans le CBS est désactivée ou indisponible pour cette filiale. Utilisez la saisie manuelle.")
+        adapter = RestAdapter(connector) if mode == "CBS" else SimulatedAdapter(connector)
+        adapter_operation = OP_GET_CLIENT_SITUATION
+    elif operation == OP_SUBMIT_CREDIT:
+        adapter = SimulatedAdapter(connector)
+    else:
+        adapter = get_adapter(connector)
     try:
         log.attempts += 1
-        response = adapter.send(operation, payload)
+        response = adapter.send(adapter_operation, payload)
         log.response_payload = response if isinstance(response, dict) else {}
         log.external_reference = (log.response_payload or {}).get(
             "external_reference", ""
@@ -1790,7 +1837,7 @@ def list_cbs_outstanding_credits(
     tenant_id, *, overdue_only=True, connector=None
 ) -> dict:
     """Liste les crédits / impayés CBS (portefeuille initial)."""
-    connector = connector or resolve_active_connector(tenant_id)
+    connector = resolve_active_connector(tenant_id, expected=connector)
     extra = ((connector.mapping_rules or {}).get("portfolio") or {}).get(
         "loan_refs"
     ) or []
@@ -1853,7 +1900,7 @@ def get_loan_status(
     if num_piece_identite:
         op_payload["numPieceIdentite"] = str(num_piece_identite).strip()
 
-    connector = connector or resolve_active_connector(tenant_id)
+    connector = resolve_active_connector(tenant_id, expected=connector)
     log = send_operation(connector, OP_GET_LOAN_STATUS, op_payload)
     payload = _require_success(log, OP_GET_LOAN_STATUS)
     raw = payload.get("raw") or payload
@@ -2139,6 +2186,8 @@ def normalize_client_situation(raw: dict) -> dict:
         "num_ordre": _raw_str(raw, "numOrdre"),
         "birth_date": _raw_str(raw, "dateNaissance"),
         "birth_place": _raw_str(raw, "lieuNaissance"),
+        "birth_country": _raw_str(raw, "paysNaissance"),
+        "birth_city": _raw_str(raw, "villeNaissance", "communeNaissance"),
         "civility": _raw_str(raw, "civilite"),
         "marital_status": _raw_str(raw, "statutMatrimonial"),
         "spouse_name": _raw_str(raw, "nomConjoint"),
@@ -2176,6 +2225,8 @@ def normalize_client_situation(raw: dict) -> dict:
 def get_client_situation(
     tenant_id,
     *,
+    for_client_creation=False,
+    expected_lookup_source=None,
     code_adherent: str = "",
     num_manuel: str = "",
     num_piece_identite: str = "",
@@ -2208,9 +2259,13 @@ def get_client_situation(
         )
 
     connector = resolve_active_connector(tenant_id)
+    operation = OP_LOOKUP_ONBOARDING_CLIENT if for_client_creation else OP_GET_CLIENT_SITUATION
+    lookup_source = _lookup_source(connector) if for_client_creation else None
+    if expected_lookup_source is not None and expected_lookup_source != lookup_source:
+        raise CoreBankingError("La configuration CBS a changé depuis l’aperçu. Relancez la recherche du client.")
     log = send_operation(
         connector,
-        OP_GET_CLIENT_SITUATION,
+        operation,
         {
             "codeAdherent": code_adherent,
             "numManuel": num_manuel,
@@ -2220,13 +2275,17 @@ def get_client_situation(
             "clientType": client_type,
         },
     )
-    payload = _require_success(log, OP_GET_CLIENT_SITUATION)
+    payload = _require_success(log, operation)
     raw = payload.get("raw") or payload
     normalized = normalize_client_situation(raw)
+    if for_client_creation and code_adherent and normalized["code_adherent"] and normalized["code_adherent"] != code_adherent:
+        raise CoreBankingError("La réponse CBS correspond à un autre adhérent. Vérifiez le code et relancez la recherche.")
     if not normalized["full_name"]:
         raise CoreBankingError(
             "Réponse CBS incomplète : nom de l'adhérent manquant."
         )
     normalized["log_id"] = str(log.id)
     normalized["external_reference"] = log.external_reference
+    if for_client_creation:
+        normalized["lookup_source"] = lookup_source
     return normalized

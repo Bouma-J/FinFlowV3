@@ -9,6 +9,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.credits.models import CreditApplication
+from apps.common.access import apply_data_scope
 
 from .models import (
     Guarantee,
@@ -27,6 +28,8 @@ _COPY_FIELDS = [
     "pledge_category",
     "description",
     "owners",
+    "belongs_to_applicant",
+    "surety_id",
     "expertise_value",
     "current_value",
     "is_insured",
@@ -76,7 +79,6 @@ _COPY_FIELDS = [
     "latitude",
     "longitude",
     "last_valuation_date",
-    "agency_id",
 ]
 
 # Fichiers : on reprend la référence (même fichier stocké).
@@ -95,7 +97,7 @@ _COPY_FILE_FIELDS = [
     "pledge_deed_scan",
 ]
 
-def renewable_guarantees_for_application(application: CreditApplication):
+def renewable_guarantees_for_application(application: CreditApplication, *, user=None):
     """
     Détection automatique des garanties reconductibles pour un dossier.
 
@@ -116,37 +118,18 @@ def renewable_guarantees_for_application(application: CreditApplication):
     )
     from .busy import busy_map
 
-    candidate_ids = list(
-        Guarantee.objects.filter(
-            client_id=application.client_id,
+    candidates = (
+        Guarantee.objects.filter(client_id=application.client_id, tenant_id=application.tenant_id,
             status=Guarantee.Status.ACTIVE,
         )
         .exclude(application_id=application.pk)
         .exclude(id__in=already_renewed_ids)
-        .values_list("id", flat=True)
+        .filter(Q(application__isnull=True) | Q(application__client_id=application.client_id))
     )
-    blocked_by_process = set(busy_map(candidate_ids).keys())
-
-    qs = (
-        Guarantee.objects.filter(
-            client_id=application.client_id,
-            status=Guarantee.Status.ACTIVE,
-        )
-        .exclude(application_id=application.pk)
-        .exclude(id__in=already_renewed_ids)
-        .exclude(id__in=blocked_by_process)
-        .filter(
-            Q(application__isnull=True)
-            | Q(
-                application__client_id=application.client_id,
-            )
-            & ~Q(application_id=application.pk)
-        )
-        .select_related("application")
-        .order_by("-created_at")
-        .distinct()
-    )
-    return qs
+    if user is not None:
+        candidates = apply_data_scope(candidates, user)
+    busy_ids = busy_map(candidates.values_list("pk", flat=True)).keys()
+    return candidates.exclude(pk__in=busy_ids).select_related("application").order_by("-created_at")
 
 
 def _next_reference(tenant_id) -> str:
@@ -180,6 +163,15 @@ def renew_guarantee(
     - revaluate=False : copie des valeurs actuelles
     - revaluate=True  : applique les champs fournis dans `valuation`
     """
+    from apps.credits.access import can_attach_collateral
+    sources = Guarantee.all_tenants.select_for_update().filter(pk=source.pk, tenant_id=application.tenant_id)
+    source = apply_data_scope(sources, user).first()
+    if not source:
+        raise RenewalError("Garantie introuvable dans votre périmètre.")
+    if not can_attach_collateral(application, user):
+        raise RenewalError("Le dossier ne permet plus de rattacher une garantie.")
+    if source.application_id == application.pk:
+        raise RenewalError("La garantie est déjà rattachée à ce dossier.")
     if source.client_id != application.client_id:
         raise RenewalError(
             "La garantie n'appartient pas au client de ce dossier."
@@ -210,6 +202,7 @@ def renew_guarantee(
         tenant_id=application.tenant_id,
         client_id=application.client_id,
         application=application,
+        agency_id=application.agency_id or source.agency_id,
         renewed_from=source,
         status=Guarantee.Status.PENDING,
         created_by=user,
@@ -243,6 +236,8 @@ def renew_guarantee(
             if key in decimal_fields:
                 try:
                     value = Decimal(str(value))
+                    if not value.is_finite() or value < 0:
+                        raise InvalidOperation
                 except (InvalidOperation, TypeError) as exc:
                     raise RenewalError(
                         f"Valeur numérique invalide pour « {key} »."

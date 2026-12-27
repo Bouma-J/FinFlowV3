@@ -22,6 +22,19 @@ from apps.tenants.models import Agency
 pytestmark = pytest.mark.django_db
 
 
+@pytest.mark.parametrize("client_type,identity", [
+    ("INDIVIDUAL", "last_name"), ("CORPORATE", "company_name"), ("PROFESSIONAL", "company_name"),
+])
+def test_patch_cannot_erase_required_client_identity(client_type, identity, client_api, client_a):
+    client_a.client_type = client_type
+    setattr(client_a, identity, "Identité à conserver")
+    client_a.save()
+    response = client_api.patch(f"/api/v1/clients/{client_a.pk}/", {identity: ""}, format="json")
+    assert response.status_code == 400, response.data
+    client_a.refresh_from_db()
+    assert getattr(client_a, identity) == "Identité à conserver"
+
+
 def definition(code="custom", kind="text", required=False, choices=None):
     return {"id": code, "label": code, "type": kind, "required": required, "choices": choices or []}
 

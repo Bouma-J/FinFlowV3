@@ -1,148 +1,90 @@
-"""Pont pièces métier → index GED (Document GFK) sans supprimer les silos."""
-from __future__ import annotations
-
-import logging
+"""Indexation de la pièce dossier et de ses versions dans la GED."""
 import os
 
 from django.contrib.contenttypes.models import ContentType
-from django.core.files.base import ContentFile
 from django.db import transaction
+from rest_framework.exceptions import ValidationError
 
-logger = logging.getLogger("finflow")
+from apps.documents.models import Document, DocumentCategory
+from apps.documents.quotas import assert_ged_quota, bump_ged_usage, delete_unused_file_after_commit
 
 
-def credit_document_origin_key(credit_doc) -> str:
+def credit_document_origin_key(credit_doc):
     return f"credits.CreditDocument:{credit_doc.pk}"
 
 
+def archive_mirror(document):
+    if hasattr(document, "committee_task") or document.credit_conditions.exists():
+        raise ValidationError("Cette version justifie une décision. Déposez une nouvelle pièce pour la compléter.")
+    document.origin_key = f"{document.origin_key}:v{document.version}"
+    document.save(update_fields=["origin_key"])
+    document.soft_delete()
+
+
 @transaction.atomic
-def mirror_credit_document_to_ged(credit_doc, *, user=None) -> None:
-    """
-    Duplique une ``CreditDocument`` dans l'index GED rattaché au dossier.
-
-    Le silo ``CreditDocument`` reste la source d'upload du formulaire dossier ;
-    la GED offre la consultation unifiée. ``origin_key`` lie les deux pour
-    purge / anti-doublon.
-    """
-    if not credit_doc or not credit_doc.file:
-        return
-
+def mirror_credit_document_to_ged(credit_doc, *, user=None):
     from apps.credits.models import CreditApplication, CreditDocument
     from apps.documents.category_seed import ensure_core_document_categories
-    from apps.documents.models import Document, DocumentCategory
-    from apps.documents.quotas import bump_ged_usage
 
-    if not isinstance(credit_doc, CreditDocument):
-        return
-
-    application = credit_doc.application
-    tenant = application.tenant
-    ensure_core_document_categories(tenant)
-
-    category = DocumentCategory.all_tenants.filter(
-        tenant=tenant, code="CREDIT_PIECE"
-    ).first()
-    if category is None:
-        category = DocumentCategory.all_tenants.filter(
-            tenant=tenant, code="CREDIT_OTHER"
-        ).first()
-    if category is None:
-        logger.warning(
-            "mirror_credit_document_to_ged: catégorie CREDIT_PIECE absente "
-            "tenant=%s",
-            tenant.pk,
-        )
-        return
-
+    credit_doc = CreditDocument.all_tenants.select_for_update().get(pk=credit_doc.pk)
+    tenant = credit_doc.application.tenant
     origin = credit_document_origin_key(credit_doc)
-    existing = Document.all_tenants.filter(
-        tenant_id=tenant.pk, origin_key=origin
-    ).first()
-    if existing:
-        return
+    existing = Document.including_deleted.select_for_update().filter(tenant=tenant, origin_key=origin).first()
+    name = (credit_doc.label or "").strip() or os.path.basename(credit_doc.file.name)
+    if existing and not existing.is_deleted and existing.file.name == credit_doc.file.name and existing.name == name:
+        return existing
 
-    ct = ContentType.objects.get_for_model(CreditApplication)
-    name = (credit_doc.label or "").strip() or os.path.basename(
-        credit_doc.file.name
-    )
-    # Ancien miroir sans origin_key : évite un second doublon.
-    legacy = Document.objects.filter(
-        tenant_id=tenant.pk,
-        content_type=ct,
-        object_id=application.id,
-        name=name,
-        category=category,
-        origin_key="",
-    ).first()
-    if legacy:
-        legacy.origin_key = origin
-        legacy.save(update_fields=["origin_key", "updated_at"])
-        return
-
-    try:
-        credit_doc.file.open("rb")
-        raw = credit_doc.file.read()
-    except Exception:
-        logger.exception(
-            "mirror_credit_document_to_ged: lecture fichier impossible id=%s",
-            credit_doc.pk,
-        )
-        return
-    finally:
-        try:
-            credit_doc.file.close()
-        except Exception:
-            pass
-
-    if not raw:
-        return
-
-    filename = os.path.basename(credit_doc.file.name) or "piece.bin"
+    ensure_core_document_categories(tenant)
+    category = DocumentCategory.all_tenants.get(tenant=tenant, code="CREDIT_PIECE")
     doc = Document(
-        tenant_id=tenant.pk,
-        category=category,
-        name=name[:255],
-        content_type=ct,
-        object_id=application.id,
-        uploaded_by=user,
-        origin_key=origin,
+        tenant=tenant, category=category, name=name, origin_key=origin, uploaded_by=user,
+        content_type=ContentType.objects.get_for_model(CreditApplication), object_id=credit_doc.application_id,
+        file=credit_doc.file.name,
     )
-    doc.file.save(filename, ContentFile(raw), save=False)
-    doc.mime_type = getattr(credit_doc.file.file, "content_type", "") or ""
-    doc.compute_hash()
+    # Les deux accès référencent la même clé de stockage. Une ancienne entrée
+    # conserve ses octets et son historique jusqu'au terme de la rétention GED.
+    try:
+        doc.compute_hash()
+    finally:
+        doc.file.close()
+    if not existing:
+        existing = Document.all_tenants.select_for_update().filter(
+            tenant=tenant, category=category, name=name, content_type=doc.content_type,
+            object_id=doc.object_id, origin_key="", sha256=doc.sha256,
+        ).first()
+    if existing:
+        if existing.sha256 == doc.sha256 and existing.name == name and not existing.is_deleted:
+            old_file = existing.file
+            existing.file = doc.file.name
+            existing.origin_key = origin
+            existing.save(update_fields=["file", "origin_key", "updated_at"])
+            if old_file.name != existing.file.name:
+                delete_unused_file_after_commit(old_file)
+            return existing
+        doc.version = existing.version + 1
+        doc.uploaded_by_id = existing.uploaded_by_id or doc.uploaded_by_id
+        doc.last_file_author = user
+        archive_mirror(existing)
+    assert_ged_quota(tenant, doc.size_bytes)
     doc.save()
     bump_ged_usage(tenant.pk, doc.size_bytes)
+    return doc
 
 
 @transaction.atomic
-def unmirror_credit_document_from_ged(credit_doc) -> None:
-    """Supprime l'entrée GED liée à une ``CreditDocument`` (et le fichier)."""
-    if not credit_doc:
-        return
+def unmirror_credit_document_from_ged(credit_doc):
+    current = Document.including_deleted.select_for_update().filter(
+        tenant_id=credit_doc.tenant_id, origin_key=credit_document_origin_key(credit_doc),
+    ).first()
+    if current:
+        archive_mirror(current)
 
-    from apps.documents.models import Document
-    from apps.documents.quotas import bump_ged_usage
 
-    origin = credit_document_origin_key(credit_doc)
-    qs = Document.including_deleted.filter(origin_key=origin)
-    for doc in qs:
-        size = doc.size_bytes or 0
-        file_name = ""
-        storage = None
-        if doc.file and getattr(doc.file, "name", None):
-            file_name = doc.file.name
-            storage = doc.file.storage
-        tenant_id = doc.tenant_id
-        doc.delete()
-        if file_name and storage is not None:
-            try:
-                storage.delete(file_name)
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "Échec suppression miroir GED key=%s", file_name
-                )
-        if size:
-            try:
-                bump_ged_usage(tenant_id, -size)
-            except Exception:  # noqa: BLE001
-                logger.exception("Échec ajustement quota après unmirror")
+def index_saved_credit_document(instance, *, user, previous_file=None):
+    """Le stockage de fichiers ne participe pas au rollback de la base."""
+    try:
+        return mirror_credit_document_to_ged(instance, user=user)
+    except Exception:
+        if instance.file and instance.file.name != getattr(previous_file, "name", None):
+            instance.file.storage.delete(instance.file.name)
+        raise

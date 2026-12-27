@@ -36,6 +36,7 @@ import {
   TenantScopeNotice,
 } from "@/components/ui";
 import { apiErrorMessage } from "@/utils/apiError";
+import { ContractVariableCatalog } from "@/components/ContractVariableCatalog";
 
 const CATEGORIES: [string, string][] = [
   ["NOTIFICATION", "Notification de crédit"],
@@ -54,12 +55,15 @@ const APPLIES_TO: [string, string][] = [
   ["ANY", "Tous les clients"],
   ["INDIVIDUAL", "Particuliers uniquement"],
   ["CORPORATE", "Entreprises et groupements"],
+  ["COMPANY", "Personnes morales uniquement"],
+  ["GROUP", "Groupements uniquement"],
 ];
 
 const emptyForm = {
   name: "",
   category: "OTHER",
   applies_to: "ANY",
+  surety_type: "ANY",
   product: "",
   amount_min: "",
   amount_max: "",
@@ -106,6 +110,8 @@ export function AdminContractsPage() {
 
   const [form, setForm] = useState({ ...emptyForm });
   const [file, setFile] = useState<File | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [requiredText, setRequiredText] = useState("");
   const [extras, setExtras] = useState<ContractExtraField[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -150,11 +156,11 @@ export function AdminContractsPage() {
           params: { page_size: 200, is_active: true },
         })
       ).data,
-    enabled: !needsTenant && canAdd,
+    enabled: !needsTenant && (canAdd || canChange),
   });
 
   const variables = useQuery({
-    queryKey: ["contract-variables"],
+    queryKey: ["contract-variables", activeTenant || user?.tenant],
     queryFn: async () =>
       (await api.get<VariableCatalog>("/contract-templates/variables/")).data,
     enabled: !needsTenant,
@@ -166,15 +172,20 @@ export function AdminContractsPage() {
       fd.append("name", form.name);
       fd.append("category", form.category);
       fd.append("applies_to", form.applies_to);
-      if (form.product) fd.append("product", form.product);
-      if (form.amount_min) fd.append("amount_min", form.amount_min);
-      if (form.amount_max) fd.append("amount_max", form.amount_max);
+      fd.append("surety_type", form.category === "SURETY" ? form.surety_type : "ANY");
+      fd.append("product", form.product);
+      fd.append("amount_min", form.amount_min);
+      fd.append("amount_max", form.amount_max);
       fd.append("is_required", String(form.is_required));
       fd.append("description", form.description);
       fd.append("extra_fields", JSON.stringify(extras));
+      fd.append("required_variables", JSON.stringify(requiredText.trim().split(/[\s,]+/).filter(Boolean)));
       if (file) fd.append("file", file);
       return (
-        await api.post("/contract-templates/", fd, {
+        await api.request({
+          method: editing ? "patch" : "post",
+          url: editing ? `/contract-templates/${editing}/` : "/contract-templates/",
+          data: fd,
           headers: { "Content-Type": "multipart/form-data" },
         })
       ).data;
@@ -184,6 +195,8 @@ export function AdminContractsPage() {
       setForm({ ...emptyForm });
       setFile(null);
       setExtras([]);
+      setRequiredText("");
+      setEditing(null);
       setError(null);
       setShowForm(false);
     },
@@ -191,7 +204,7 @@ export function AdminContractsPage() {
       setError(
         apiErrorMessage(
           e,
-          "Création impossible. Vérifiez les champs et le fichier (.docx/.xlsx).",
+          "Enregistrement impossible. Vérifiez les champs et le fichier (.docx/.xlsx).",
         ),
       ),
   });
@@ -213,8 +226,8 @@ export function AdminContractsPage() {
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    if (!canAdd) return;
-    if (!file) {
+    if (editing ? !canChange : !canAdd) return;
+    if (!editing && !file) {
       setError("Veuillez joindre le modèle (.docx ou .xlsx).");
       return;
     }
@@ -223,6 +236,22 @@ export function AdminContractsPage() {
       return;
     }
     create.mutate();
+  }
+
+  function openForm(template?: ContractTemplate) {
+    setEditing(template?.id ?? null);
+    setForm(template ? {
+      name: template.name, description: template.description, category: template.category,
+      applies_to: template.applies_to, surety_type: template.surety_type ?? "ANY",
+      product: template.product ?? "", amount_min: template.amount_min ?? "",
+      amount_max: template.amount_max ?? "", is_required: template.is_required,
+    } : { ...emptyForm });
+    setExtras(template?.extra_fields ?? []);
+    setRequiredText((template?.required_variables ?? []).join("\n"));
+    setFile(null);
+    setError(null);
+    setShowForm(true);
+    window.scrollTo({ top: 0 });
   }
 
   if (needsTenant) {
@@ -249,8 +278,8 @@ export function AdminContractsPage() {
             type="button"
             className="btn btn-primary"
             onClick={() => {
-              setShowForm((s) => !s);
-              setError(null);
+              if (showForm) setShowForm(false);
+              else openForm();
             }}
           >
             {showForm ? <X /> : <Plus />}
@@ -260,10 +289,10 @@ export function AdminContractsPage() {
         }
       />
 
-      {showForm && canAdd && (
+      {showForm && (editing ? canChange : canAdd) && (
         <form className="tenant-compose-form" onSubmit={submit}>
           <div className="tenant-compose-head">
-            <h2>Nouveau modèle</h2>
+            <h2>{editing ? "Modifier le modèle" : "Nouveau modèle"}</h2>
             <p className="muted">
               Joignez un fichier Word ou Excel avec des balises{" "}
               <code>{"{{ variable }}"}</code>.
@@ -301,7 +330,7 @@ export function AdminContractsPage() {
                 </select>
               </label>
               <label className="field">
-                <span>S&apos;applique à</span>
+                <span>Profil de l’emprunteur</span>
                 <select
                   value={form.applies_to}
                   onChange={(e) =>
@@ -331,8 +360,14 @@ export function AdminContractsPage() {
                   ))}
                 </select>
               </label>
+              {form.category === "SURETY" && <label className="field">
+                <span>Profil de la caution</span>
+                <select value={form.surety_type} onChange={e => setForm({ ...form, surety_type: e.target.value })}>
+                  <option value="ANY">Toutes les cautions</option><option value="PHYSICAL">Personne physique</option><option value="MORAL">Personne morale</option>
+                </select>
+              </label>}
               <label className="field">
-                <span>Fichier modèle *</span>
+                <span>{editing ? "Remplacer le fichier modèle" : "Fichier modèle *"}</span>
                 <input
                   type="file"
                   accept=".docx,.xlsx"
@@ -445,6 +480,11 @@ export function AdminContractsPage() {
               Ajouter une variable
             </button>
           </FormBlock>
+          <label className="field">
+            <span>Balises obligatoires avant génération</span>
+            <textarea value={requiredText} onChange={e => setRequiredText(e.target.value)} placeholder={"societe_nom\nsociete_siege"} />
+            <small className="muted">Saisissez les noms utilisés par cet acte, sans accolades, un par ligne.</small>
+          </label>
 
           {error && <div className="form-error">{error}</div>}
           <div className="tenant-compose-actions">
@@ -460,7 +500,7 @@ export function AdminContractsPage() {
             </button>
             <button className="btn btn-primary" disabled={create.isPending}>
               <Plus size={15} />
-              {create.isPending ? "Ajout…" : "Ajouter le modèle"}
+              {create.isPending ? "Enregistrement…" : editing ? "Enregistrer" : "Ajouter le modèle"}
             </button>
           </div>
         </form>
@@ -485,19 +525,11 @@ export function AdminContractsPage() {
             {variables.data.loop_help}
           </div>
         )}
-        {showVars &&
-          variables.data?.groups.map((grp) => (
-            <div key={grp.group} style={{ marginTop: 12 }}>
-              <strong className="small">{grp.group}</strong>
-              <div className="var-catalog">
-                {grp.items.map(([key, label]) => (
-                  <span key={key} className="chip chip-muted" title={label}>
-                    <code>{`{{ ${key} }}`}</code>
-                  </span>
-                ))}
-              </div>
-            </div>
-          ))}
+        {showVars && <QueryStatus isLoading={variables.isLoading} isError={variables.isError}
+          isEmpty={!variables.data?.groups.length} emptyMessage="Aucune variable disponible."
+          onRetry={() => variables.refetch()}>
+          {variables.data && <ContractVariableCatalog catalog={variables.data} />}
+        </QueryStatus>}
       </Card>
 
       <ListFilters
@@ -598,7 +630,9 @@ export function AdminContractsPage() {
                     )}
                   </td>
                   <td>{t.category_display}</td>
-                  <td>{t.applies_to_display}</td>
+                  <td>{t.applies_to_display}{t.category === "SURETY" && <div className="muted small">
+                    {t.surety_type === "PHYSICAL" ? "Caution physique" : t.surety_type === "MORAL" ? "Caution morale" : "Toutes les cautions"}
+                  </div>}</td>
                   <td>{t.product_label || "Tous"}</td>
                   <td>
                     {t.is_required ? (
@@ -628,6 +662,7 @@ export function AdminContractsPage() {
                           Modèle
                         </a>
                       )}
+                      {canChange && <button type="button" className="btn btn-ghost btn-sm" onClick={() => openForm(t)}>Modifier</button>}
                       {canChange && <button
                         type="button"
                         className="btn btn-ghost btn-sm"

@@ -52,6 +52,7 @@ type LoanRow = {
 
 const STATUS_LABELS: Record<string, string> = {
   ACTIVE: "En cours",
+  CBS_REVIEW: "Décaissement à rapprocher",
   CLOSED: "Soldé",
   DEFAULTED: "Défaut",
 };
@@ -164,6 +165,7 @@ export function LoansPage() {
             <FilterSelect value={status} onChange={setFilter(setStatus)}>
               <option value="">Tous statuts</option>
               <option value="ACTIVE">En cours</option>
+              <option value="CBS_REVIEW">Décaissement à rapprocher</option>
               <option value="CLOSED">Soldé</option>
               <option value="DEFAULTED">Défaut</option>
             </FilterSelect>
@@ -207,7 +209,7 @@ export function LoansPage() {
                     <th>Durée</th>
                     <th>Mis en place</th>
                     <th>Statut</th>
-                    <th>CBS</th>
+                    <th>Décaissement</th>
                     <th>Recouvrement</th>
                   </tr>
                 </thead>
@@ -242,7 +244,7 @@ export function LoansPage() {
                         />
                       </td>
                       <td className="muted small">
-                        {loan.cbs_contract_number ||
+                        {loan.cbs_disbursement_status === "LOCAL" ? "Enregistré dans FinFlow" : loan.cbs_contract_number ||
                           loan.core_banking_reference ||
                           loan.cbs_disbursement_status ||
                           "—"}

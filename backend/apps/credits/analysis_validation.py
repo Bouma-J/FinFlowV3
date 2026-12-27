@@ -56,6 +56,13 @@ def assert_analysis_ready_for_submission(application):
 
     creation = reference.uses_creation
     campaign_instead = _campaign_replaces_turnover(reference)
+    if ctype == "INDIVIDUAL":
+        from .analysis_details import incomplete_activity
+        issue = incomplete_activity(reference.analysis_details)
+        if issue:
+            raise WorkflowError(issue)
+        if _dec(reference.activity_turnover) > 0 and reference.activity_expenses is None and not (creation or campaign_instead):
+            raise WorkflowError("Renseignez les charges de l’activité, y compris zéro, avant de soumettre le dossier.")
     if reference.uses_campaign and any(
         (reference.analysis_details or {}).get(key) in (None, "") for key in ("campaign_revenue", "campaign_charges")
     ):
@@ -116,6 +123,8 @@ def assert_analysis_ready_for_submission(application):
             )
 
         if reference.total_income <= 0 and not creation and not campaign_instead:
+            if has_activity_ca:
+                raise WorkflowError("Les recettes sont documentées, mais le revenu net du ménage après charges d’activité est nul ou déficitaire.")
             raise WorkflowError(
                 "Analyse personne physique incomplète : les revenus du ménage "
                 "(ou de l'activité) doivent être renseignés."
@@ -241,9 +250,9 @@ def _campaign_replaces_turnover(reference):
 
 
 def _extra_activity_turnover(reference):
-    from .analysis_details import extra_activity_net
+    from .analysis_details import iter_complete_extra_activities
 
-    return extra_activity_net(reference.analysis_details)
+    return sum(turnover for turnover, _ in iter_complete_extra_activities(reference.analysis_details))
 
 
 def _detail_text(reference, key):

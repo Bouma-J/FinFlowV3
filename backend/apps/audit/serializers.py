@@ -5,6 +5,7 @@ from .models import AuditLog
 
 class AuditLogSerializer(serializers.ModelSerializer):
     user_display = serializers.SerializerMethodField()
+    changes = serializers.ReadOnlyField(source="visible_changes")
 
     def get_user_display(self, obj):
         return str(obj.user) if obj.user_id else ""

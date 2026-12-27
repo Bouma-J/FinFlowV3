@@ -4,6 +4,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.http import FileResponse
 from django.db.models.deletion import ProtectedError
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -56,7 +57,10 @@ from .services import (
 )
 
 
-class CreditApplicationViewSet(AgencyScopedViewSet):
+from .write_receipts import CreditWriteReceiptMixin
+
+
+class CreditApplicationViewSet(CreditWriteReceiptMixin, AgencyScopedViewSet):
     queryset = CreditApplication.objects.select_related(
         "client", "product", "agency", "loan", "loan__collection_case"
     ).all()
@@ -71,6 +75,7 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
         # Initiateur ou valideur (contrôle OR dans l'action).
         "cancel_disburse_request": [],
         "disburse": ["credits.disburse_creditapplication"],
+        "reconcile_cbs": ["credits.authorize_setup_creditapplication", "documents.view_document"],
         "setup_review": ["credits.view_creditapplication"],
         "authorize_setup": ["credits.authorize_setup_creditapplication"],
         "revoke_setup_authorization": ["credits.authorize_setup_creditapplication"],
@@ -79,14 +84,16 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
         "timeline": ["credits.view_creditapplication"],
         "collateral_summary": ["credits.view_creditapplication"],
         "forecast_calendar": ["credits.view_creditapplication"],
+        "schedule": ["credits.view_creditapplication"],
         "readiness": ["credits.view_creditapplication"],
         "configuration": ["credits.view_creditapplication"],
         "configuration_context": ["credits.view_creditapplication"],
         "cancel": ["credits.change_creditapplication"],
-        "renewable_guarantees": ["credits.view_creditapplication"],
+        "renewable_guarantees": ["credits.view_creditapplication", "guarantees.view_guarantee"],
         "renew_guarantee": [
             "credits.change_creditapplication",
             "guarantees.add_guarantee",
+            "guarantees.view_guarantee",
         ],
         "cbs_situation": ["credits.view_creditapplication"],
         "exposure": ["credits.view_creditapplication", "credits.view_creditexposureobservation"],
@@ -153,20 +160,29 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
 
     def destroy(self, request, *args, **kwargs):
         application = self.get_object()
-        self._assert_is_creator(application, request.user, "le supprimer")
-        # Suppression réservée aux brouillons jamais soumis.
-        if application.status != CreditApplication.Status.DRAFT:
-            raise ValidationError(
-                "Seul un dossier en brouillon (non soumis) peut être supprimé. "
-                "Annulez d'abord la soumission si nécessaire."
-            )
         try:
             with transaction.atomic():
+                # Même ordre de verrouillage que le dépôt d'un acte signé.
+                application = get_object_or_404(
+                    CreditApplication.objects.select_for_update(), pk=application.pk
+                )
+                self._assert_is_creator(application, request.user, "le supprimer")
+                if application.status != CreditApplication.Status.DRAFT:
+                    raise ValidationError(
+                        "Seul un dossier en brouillon (non soumis) peut être supprimé. "
+                        "Annulez d'abord la soumission si nécessaire."
+                    )
                 # Les engagements de caution saisis dans le brouillon lui
                 # appartiennent : ils sont supprimés en même temps que le dossier.
                 application.surety_engagements.all().delete()
                 application.delete()
         except ProtectedError as exc:
+            from apps.contracts.models import GeneratedContract
+
+            if any(isinstance(obj, GeneratedContract) for obj in exc.protected_objects):
+                raise ValidationError(
+                    "Ce dossier conserve un acte signé ou historisé. Sa suppression est impossible."
+                ) from exc
             # Filet de sécurité : si un objet protégé subsiste (p. ex. un prêt),
             # on renvoie un message explicite plutôt qu'une erreur 500.
             labels = sorted(
@@ -243,6 +259,16 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
 
         application = self.get_object()
         return Response(build_collateral_summary(application))
+
+    @action(detail=True, methods=["get"])
+    def schedule(self, request, pk=None):
+        from .governance import plain
+        from .simulation import dossier_schedule
+
+        schedule = dossier_schedule(self.get_object())
+        for row in schedule["rows"]:
+            row.pop("status", None)
+        return Response(plain(schedule))
 
     @action(detail=True, methods=["get"], url_path="forecast-calendar")
     def forecast_calendar(self, request, pk=None):
@@ -451,6 +477,8 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
                 "event": task.status,
                 "actor": str(task.acted_by) if task.acted_by else None,
                 "comment": task.decision_comment or "",
+                "authority_exception": (task.decision_snapshot or {}).get("authority_exception"),
+                "opinion_divergence": (task.decision_snapshot or {}).get("opinion_divergence"),
                 "step": task.step.name if task.step_id else None,
                 "opinion": task.opinion or None,
             })
@@ -489,7 +517,7 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
 
     @action(detail=True, methods=["post"])
     def disburse(self, request, pk=None):
-        """Valide / exécute la mise en place (push CBS Perfect + prêt local).
+        """Valide et exécute la mise en place selon le paramétrage de la filiale.
 
         Réservé aux utilisateurs disposant du droit
         ``credits.disburse_creditapplication`` (Responsable des opérations,
@@ -501,18 +529,46 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
         application = self.get_object()
         cbs_ref = (request.data.get("core_banking_reference") or "").strip()
         if request.data.get("skip_cbs"):
-            raise ValidationError("La mise en place exige un retour positif du CBS ; le contournement est interdit.")
+            raise ValidationError("Le canal est fixé par la filiale ; le contournement est interdit.")
         try:
-            loan = disburse_application(application, user=request.user)
+            loan = disburse_application(application, user=request.user, expected_mode=request.data.get("expected_mode"), reference_override=cbs_ref)
         except WorkflowError as exc:
             raise ValidationError(str(exc))
-        if cbs_ref:
-            loan.core_banking_reference = cbs_ref
-            loan.save(update_fields=["core_banking_reference"])
+        if isinstance(loan, CreditApplication):
+            return Response({"application_id": str(loan.pk), "status": loan.status,
+                             "detail": loan.cbs_settlement.get("reason") or loan.get_status_display()},
+                            status=409 if loan.status == "CBS_DECLINED" else 202)
         return Response(LoanSerializer(loan).data)
+
+    @action(detail=True, methods=["post"], url_path="reconcile-cbs")
+    def reconcile_cbs(self, request, pk=None):
+        from rest_framework import serializers
+        from apps.corebanking.settlement import reconcile
+
+        class ReconciliationSerializer(serializers.Serializer):
+            document = serializers.UUIDField()
+            funded = serializers.BooleanField()
+            reference = serializers.CharField(max_length=100)
+            operation_date = serializers.DateField()
+            principal = serializers.DecimalField(max_digits=18, decimal_places=2, required=False)
+            currency = serializers.CharField(max_length=10, required=False)
+            first_due = serializers.DateField(required=False)
+            maturity = serializers.DateField(required=False)
+            payments = serializers.IntegerField(min_value=1, required=False)
+            bank_loan_reference = serializers.CharField(max_length=100, required=False, allow_blank=True)
+            comment = serializers.CharField(max_length=2000)
+
+        data = ReconciliationSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        try:
+            application = reconcile(self.get_object(), request.user, **data.validated_data)
+        except (WorkflowError, ValueError) as exc:
+            raise ValidationError(str(exc)) from exc
+        return Response({"status": application.status, "detail": application.get_status_display()})
 
     @action(detail=True, methods=["get", "post"], url_path="setup-review")
     def setup_review(self, request, pk=None):
+        from apps.contracts.access import credit_evidence_for_reader
         from django.db import transaction
         from .governance import snapshot, fingerprint, setup_checks, evidence_fingerprint
         from .setup_authorization import invalidate_authorization, policy_fingerprint, setup_state
@@ -573,14 +629,20 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
                 log_workflow_event(application, "SETUP_REVIEWED", user=request.user, detail=comment)
             state = setup_state(application, request.user)
             state["can_transmit"] = state["can_transmit"] and not failures
-            return Response({"failures": failures, "review": application.setup_review, "approval": application.approval_snapshot, "approved_at": application.decision_date, "approval_captured_at": (application.approval_snapshot or {}).get("captured_at"), **state})
+            approval, review = credit_evidence_for_reader(application, request.user)
+            return Response({
+                "failures": failures, "review": review, "approval": approval,
+                "approved_at": application.decision_date,
+                "approval_captured_at": approval.get("captured_at"), **state,
+            })
 
     @action(detail=True, methods=["post"], url_path="authorize-setup")
     def authorize_setup(self, request, pk=None):
         from .setup_authorization import authorize_setup
 
         try:
-            application = authorize_setup(self.get_object(), request.user, str(request.data.get("comment") or ""))
+            application = authorize_setup(self.get_object(), request.user, str(request.data.get("comment") or ""),
+                                          schedule_token=request.data.get("schedule_token"))
         except WorkflowError as exc:
             raise ValidationError(str(exc))
         return Response(self.get_serializer(application).data)
@@ -717,8 +779,8 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
         from apps.guarantees.serializers import GuaranteeSerializer
 
         application = self.get_object()
-        qs = renewable_guarantees_for_application(application)
-        return Response({"results": GuaranteeSerializer(qs, many=True).data})
+        qs = renewable_guarantees_for_application(application, user=request.user)
+        return Response({"results": GuaranteeSerializer(qs, many=True, context=self.get_serializer_context()).data})
 
     @action(detail=True, methods=["post"], url_path="renew-guarantee")
     def renew_guarantee(self, request, pk=None):
@@ -743,7 +805,8 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
             Guarantee, source_id, error_field="source_guarantee"
         )
 
-        revaluate = bool(request.data.get("revaluate"))
+        from rest_framework.fields import BooleanField
+        revaluate = BooleanField().run_validation(request.data.get("revaluate", False))
         valuation = request.data.get("valuation") or {}
         if not isinstance(valuation, dict):
             raise ValidationError({"valuation": "Objet attendu."})
@@ -811,7 +874,7 @@ class CreditApplicationViewSet(AgencyScopedViewSet):
         })
 
 
-class CreditDocumentViewSet(TenantScopedViewSet):
+class CreditDocumentViewSet(CreditWriteReceiptMixin, TenantScopedViewSet):
     queryset = CreditDocument.objects.select_related("application").all()
     serializer_class = CreditDocumentSerializer
     permission_classes = [IsAuthenticated, MustChangePasswordGate, HasModelPermission]
@@ -827,6 +890,7 @@ class CreditDocumentViewSet(TenantScopedViewSet):
             qs = apply_related_data_scope(qs, user, "application__agency")
         return qs
 
+    @transaction.atomic
     def perform_create(self, serializer):
         from rest_framework.exceptions import PermissionDenied, ValidationError
 
@@ -843,71 +907,60 @@ class CreditDocumentViewSet(TenantScopedViewSet):
             self.request.user,
             "agency",
         )
-        if not scoped.exists():
+        application = scoped.select_for_update().first()
+        if application is None:
             raise PermissionDenied("Dossier hors de votre périmètre.")
         if not can_contribute(application, self.request.user):
             raise PermissionDenied(
                 "Ce dossier n'accepte plus de pièces (hors fenêtre de contribution)."
             )
         instance = serializer.save()
-        from apps.documents.ged_bridge import mirror_credit_document_to_ged
+        from apps.documents.ged_bridge import index_saved_credit_document
 
-        try:
-            mirror_credit_document_to_ged(instance, user=self.request.user)
-        except Exception:
-            # Ne bloque pas l'upload dossier si le miroir GED échoue.
-            import logging
+        index_saved_credit_document(instance, user=self.request.user)
 
-            logging.getLogger("finflow").exception(
-                "Miroir GED CreditDocument échoué id=%s", instance.pk
-            )
-
+    @transaction.atomic
     def perform_destroy(self, instance):
         from rest_framework.exceptions import PermissionDenied
 
         from .access import can_contribute
 
-        if not can_contribute(instance.application, self.request.user):
+        application = CreditApplication.all_tenants.select_for_update().get(pk=instance.application_id)
+        instance = CreditDocument.all_tenants.select_for_update().get(pk=instance.pk)
+        if not can_contribute(application, self.request.user):
             raise PermissionDenied(
                 "Ce dossier n'accepte plus de suppression de pièces."
             )
         from apps.documents.ged_bridge import unmirror_credit_document_from_ged
+        from apps.documents.quotas import delete_unused_file_after_commit
 
-        try:
-            unmirror_credit_document_from_ged(instance)
-        except Exception:  # noqa: BLE001
-            import logging
-
-            logging.getLogger("finflow").exception(
-                "Unmirror GED CreditDocument échoué id=%s", instance.pk
-            )
-        file_name = ""
-        storage = None
-        if instance.file and getattr(instance.file, "name", None):
-            file_name = instance.file.name
-            storage = instance.file.storage
+        unmirror_credit_document_from_ged(instance)
+        file = instance.file
         super().perform_destroy(instance)
-        if file_name and storage is not None:
-            try:
-                storage.delete(file_name)
-            except Exception:  # noqa: BLE001
-                import logging
+        delete_unused_file_after_commit(file)
 
-                logging.getLogger("finflow").exception(
-                    "Échec suppression CreditDocument key=%s", file_name
-                )
-
+    @transaction.atomic
     def perform_update(self, serializer):
         from rest_framework.exceptions import PermissionDenied
 
         from .access import can_contribute
 
-        instance = serializer.instance
-        if not can_contribute(instance.application, self.request.user):
+        application = CreditApplication.all_tenants.select_for_update().get(pk=serializer.instance.application_id)
+        instance = CreditDocument.all_tenants.select_for_update().get(pk=serializer.instance.pk)
+        serializer.instance = instance
+        if not can_contribute(application, self.request.user):
             raise PermissionDenied(
                 "Ce dossier n'accepte plus de modification de pièces."
             )
+        from apps.documents.ged_bridge import index_saved_credit_document
+        from apps.documents.quotas import delete_unused_file_after_commit
+
+        old_file = instance.file
         super().perform_update(serializer)
+        index_saved_credit_document(instance, user=self.request.user, previous_file=old_file)
+        if old_file.name != instance.file.name:
+            delete_unused_file_after_commit(old_file)
+
 
 
 class FinancialAnalysisViewSet(TenantScopedViewSet):

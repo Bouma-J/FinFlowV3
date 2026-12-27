@@ -16,7 +16,11 @@ spec:
         - name: migrate
           image: registry.example.com/finflow/backend@sha256:REPLACE_WITH_64_HEX_DIGEST
           imagePullPolicy: IfNotPresent
-          command: ["python", "manage.py", "migrate", "--noinput"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              python manage.py migrate --noinput
+              python manage.py sync_role_packs
           envFrom:
             - configMapRef:
                 name: finflow-config

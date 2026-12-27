@@ -129,7 +129,7 @@ def presigned_get_url(key: str, *, expires: int = 3600) -> str | None:
     return url
 
 
-def file_download_url(file_field, *, expires: int = 3600) -> str | None:
+def file_download_url(file_field, *, expires: int = 3600, request=None) -> str | None:
     """URL de téléchargement (présignée navigateur si S3, sinon storage.url)."""
     if not file_field or not getattr(file_field, "name", None):
         return None
@@ -137,6 +137,11 @@ def file_download_url(file_field, *, expires: int = 3600) -> str | None:
         url = presigned_get_url(file_field.name, expires=expires)
         if url:
             return url
+    model = getattr(getattr(file_field, "instance", None), "_meta", None)
+    if model and model.label_lower == "contracts.generatedcontract":
+        from apps.contracts.downloads import local_contract_file_url
+        path = local_contract_file_url(file_field, expires)
+        return request.build_absolute_uri(path) if request is not None else path
     storage = file_field.storage
     name = file_field.name
     try:
@@ -145,12 +150,12 @@ def file_download_url(file_field, *, expires: int = 3600) -> str | None:
         return storage.url(name)
 
 
-def presign_file_fields(data, instance, *fields, expires: int = 3600):
+def presign_file_fields(data, instance, *fields, expires: int = 3600, request=None):
     """Remplace les URL django-storages (sans bucket) par des GET présignés."""
     for name in fields:
         field = getattr(instance, name, None)
         if field and getattr(field, "name", None):
-            url = file_download_url(field, expires=expires)
+            url = file_download_url(field, expires=expires, request=request)
             if url:
                 data[name] = url
     return data

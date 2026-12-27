@@ -37,6 +37,7 @@ def select_definition(
     amount,
     risk_level=None,
     product=None,
+    currency=None,
 ):
     """Choisit le circuit adapté au dossier parmi les circuits actifs.
 
@@ -47,18 +48,20 @@ def select_definition(
 
     Priorité si plusieurs circuits matchent :
     1. spécificité (montant+produit > produit > famille > montant > générique)
-    2. version la plus récente
+    2. dernière version du même code ; les codes concurrents sont signalés
     """
     definitions = list(
         WorkflowDefinition.all_tenants.filter(
             tenant_id=tenant_id, target_type=target_type, is_active=True
         )
-        .select_related("product", "product_category")
+        .select_related("product", "product_category", "tenant")
         .prefetch_related("steps")
         .order_by("-version")
     )
     candidates = []
     for definition in definitions:
+        if target_type == WorkflowDefinition.TargetType.CREDIT and not definition.matches_credit_currency(currency or getattr(product, "currency", None)):
+            continue
         if not definition.matches(amount, product=product):
             continue
         if not _applicable_steps(definition, amount, risk_level):
@@ -66,11 +69,29 @@ def select_definition(
         candidates.append(definition)
     if not candidates:
         return None
-    candidates.sort(
-        key=lambda d: (d.specificity_score(), d.version),
-        reverse=True,
-    )
-    return candidates[0]
+    rank = max(d.specificity_score() for d in candidates)
+    finalists = [d for d in candidates if d.specificity_score() == rank]
+    codes = sorted({d.code for d in finalists})
+    if len(codes) > 1:
+        raise WorkflowError(f"Circuits de même priorité pour ce dossier ({', '.join(codes)}). Précisez leurs critères.")
+    return max(finalists, key=lambda d: d.version)
+
+
+def assert_distinct_routing(definition):
+    """Deux codes actifs de même priorité ne peuvent couvrir la même tranche."""
+    overlaps = WorkflowDefinition.all_tenants.filter(
+        tenant_id=definition.tenant_id, target_type=definition.target_type, is_active=True,
+        product_id=definition.product_id,
+    ).exclude(code=definition.code)
+    if not definition.product_id:
+        overlaps = overlaps.filter(product_category_id=definition.product_category_id)
+    if definition.min_amount is not None:
+        overlaps = overlaps.filter(models.Q(max_amount__isnull=True) | models.Q(max_amount__gte=definition.min_amount))
+    if definition.max_amount is not None:
+        overlaps = overlaps.filter(models.Q(min_amount__isnull=True) | models.Q(min_amount__lte=definition.max_amount))
+    for other in overlaps:
+        if other.specificity_score() == definition.specificity_score():
+            raise WorkflowError(f"Le circuit actif {other} couvre la même cible avec la même priorité. Ajustez les bornes ou le produit.")
 
 
 def definition_is_used(definition):
@@ -271,6 +292,7 @@ def _create_conditions(task, application, user, reserves):
             responsible_id=application.submitted_by_id or application.created_by_id,
             due_date=reserve.get("due_date"),
             expected_evidence=reserve.get("expected_evidence", ""),
+            evidence_required=reserve.get("evidence_required", bool(reserve.get("expected_evidence"))),
             issued_by=user,
             issued_at=now,
         )
@@ -295,6 +317,7 @@ def start_workflow(target, amount, risk_level=None, definition=None, target_type
             amount,
             risk_level,
             product=product,
+            currency=getattr(target, "currency", None),
         )
     if definition is None:
         # On distingue « aucun circuit actif » de « aucun circuit ne couvre le
@@ -313,12 +336,14 @@ def start_workflow(target, amount, risk_level=None, definition=None, target_type
             )
         raise WorkflowError(
             f"Aucun circuit d'approbation ({label}) ne couvre ce dossier "
-            "(montant et/ou produit). Vérifiez les critères des circuits "
+            "(montant, devise ou produit). Vérifiez les critères des circuits "
             "configurés."
         )
 
     # Le même verrou protège l'édition structurelle et le premier démarrage.
     definition = WorkflowDefinition.all_tenants.select_for_update().get(pk=definition.pk, tenant_id=tenant_id)
+    if target_type == WorkflowDefinition.TargetType.CREDIT and not definition.matches_credit_currency(target.currency):
+        raise WorkflowError("La devise du dossier ne correspond pas à celle du circuit de crédit.")
     if definition.target_type != target_type or not definition.is_active or not definition.matches(amount, product):
         raise WorkflowError("Ce circuit n'est plus applicable. Relancez la soumission.")
     assert_workflow_structure(definition)
@@ -495,7 +520,7 @@ def _apply_proposed_amount(instance, proposed_amount):
         refresh_reference_analysis(target)
 
 
-def _revise_credit_decision(task, application, amount, user, comment, opinion, reserves):
+def _revise_credit_decision(task, application, amount, user, comment, opinion, reserves, authority_exception):
     """Rejoue les contrôles sur le montant révisé avant de compter un vote."""
     from apps.credits.analysis_validation import assert_analysis_ready_for_submission
     from apps.credits.eligibility import assert_configured_rules
@@ -517,7 +542,7 @@ def _revise_credit_decision(task, application, amount, user, comment, opinion, r
     assert_policy_submit_gates(application)
     risk = risk_level_from_analysis(reference) or instance.risk_level
     selected = select_definition(
-        application.tenant_id, WorkflowDefinition.TargetType.CREDIT, amount, risk, product=product,
+        application.tenant_id, WorkflowDefinition.TargetType.CREDIT, amount, risk, product=product, currency=application.currency,
     )
     if selected is None:
         raise WorkflowError("Aucun circuit de crédit ne couvre le montant proposé.")
@@ -549,6 +574,8 @@ def _revise_credit_decision(task, application, amount, user, comment, opinion, r
     if opinion == ApprovalTask.Opinion.FAVORABLE_SOUS_RESERVE:
         _create_conditions(task, application, user, reserves)
     task.decision_snapshot = snapshot(application)
+    if authority_exception:
+        task.decision_snapshot["authority_exception"] = authority_exception
     task.save()
     instance.tasks.filter(status=ApprovalTask.Status.PENDING).update(status=ApprovalTask.Status.SKIPPED)
     instance.status = WorkflowInstance.Status.RETURNED
@@ -558,6 +585,46 @@ def _revise_credit_decision(task, application, amount, user, comment, opinion, r
     from apps.audit.events import log_workflow_event
     log_workflow_event(application, "REROUTED", detail=task.decision_comment, user=user)
     return replacement
+
+
+def step_requires_group_committee(step):
+    """Une étape réservée au comité Groupe ne peut pas être assurée au titre de l'administration locale."""
+    from apps.accounts.capabilities import GROUP_CREDIT_COMMITTEE, group_has_capability
+    from apps.accounts.services import GROUP_CREDIT_COMMITTEE_DJANGO_GROUP
+
+    group = step.required_group
+    return group is not None and (
+        group.name == GROUP_CREDIT_COMMITTEE_DJANGO_GROUP
+        or getattr(getattr(group, "tenant_role", None), "pack_code", None) == GROUP_CREDIT_COMMITTEE
+        or group_has_capability(group, GROUP_CREDIT_COMMITTEE)
+    )
+
+
+def applicable_delegations(step, application, amount):
+    """Mandats actifs pour la tâche, son périmètre et sa devise."""
+    from django.db.models import Q
+    from apps.accounts.models import Delegation
+
+    today = timezone.localdate()
+
+    grants = Delegation.objects.filter(
+        is_active=True, delegator__is_active=True, delegator__groups=step.required_group_id,
+        start_date__lte=today, end_date__gte=today,
+    ).filter(Q(approval_required=False) | Q(approved_by__isnull=False)).filter(
+        Q(step_kind="") | Q(step_kind=step.step_kind)
+    )
+    if application is None:
+        grants = grants.filter(product__isnull=True, agency__isnull=True)
+    else:
+        grants = grants.filter(Q(product__isnull=True) | Q(product_id=application.product_id)).filter(
+            Q(agency__isnull=True) | Q(agency_id=application.agency_id)
+        ).filter(
+            Q(max_amount__isnull=True) | Q(product__currency=application.currency)
+            | Q(product__isnull=True, delegator__tenant__currency=application.currency)
+        )
+    if amount is None:
+        return grants.filter(max_amount__isnull=True)
+    return grants.filter(Q(max_amount__isnull=True) | Q(max_amount__gte=amount))
 
 
 def user_can_act(user, step, application=None, amount=None):
@@ -576,12 +643,15 @@ def user_can_act(user, step, application=None, amount=None):
         return False
     if user.is_superuser:
         return True
-    from apps.accounts.capabilities import is_tenant_administrator
+    from apps.accounts.capabilities import (
+        GROUP_CREDIT_COMMITTEE, group_has_capability, is_tenant_administrator, user_has_capability,
+    )
 
     if (
         is_tenant_administrator(user)
         and not user.is_group_level
         and user.tenant_id == step.tenant_id
+        and not step_requires_group_committee(step)
     ):
         return True
     if not user.is_group_level and user.tenant_id != step.tenant_id:
@@ -596,29 +666,9 @@ def user_can_act(user, step, application=None, amount=None):
         return False
     if user.groups.filter(pk=step.required_group_id).exists():
         return True
-    from apps.accounts.models import Delegation
-    from django.db.models import Q
-
-    today = timezone.now().date()
-    delegated = Delegation.objects.filter(
-        delegate=user, delegator__is_active=True, is_active=True,
-        start_date__lte=today, end_date__gte=today,
-        delegator__groups__id=step.required_group_id,
-    ).filter(Q(approval_required=False) | Q(approved_by__isnull=False))
-    for grant in delegated:
-        if grant.step_kind and grant.step_kind != step.step_kind:
-            continue
-        if grant.max_amount is not None and (amount is None or amount > grant.max_amount):
-            continue
-        if grant.product_id and (application is None or application.product_id != grant.product_id):
-            continue
-        if grant.agency_id and (application is None or application.agency_id != grant.agency_id):
-            continue
+    if applicable_delegations(step, application, amount).filter(delegate=user).exists():
         return True
 
-    from apps.accounts.capabilities import (
-        GROUP_CREDIT_COMMITTEE, group_has_capability, user_has_capability,
-    )
     if (
         getattr(user, "is_group_level", False)
         and group_has_capability(getattr(step, "required_group", None), GROUP_CREDIT_COMMITTEE)
@@ -659,8 +709,10 @@ def _committee_documents(application):
     documents = documents.filter(models.Q(expiry_date__isnull=True) | models.Q(expiry_date__gte=today))
     from apps.credits.instruction_policy import get_instruction_policy
 
-    if get_instruction_policy(application.tenant_id, application=application).require_verified_documents:
-        documents = documents.filter(verification_status="VERIFIED")
+    policy = get_instruction_policy(application.tenant_id, application=application)
+    if policy.require_verified_documents:
+        from apps.documents.verification import required_verified_documents
+        return required_verified_documents(documents, policy)
     return documents
 
 
@@ -833,6 +885,7 @@ def clone_workflow_definition(source, *, user=None, deactivate_source=False):
             )},
         )
     if clone.is_active:
+        assert_distinct_routing(clone)
         assert_workflow_structure(clone)
         assert_decision_coverage(clone)
     return (
@@ -841,27 +894,46 @@ def clone_workflow_definition(source, *, user=None, deactivate_source=False):
     )
 
 
-def _check_self_validation(user, instance):
-    """Interdit à l'initiateur de valider son propre dossier / processus."""
+def _self_validation_error(user, target):
     if user.is_superuser:
         return
-    application = _get_credit_application(instance)
-    if application is not None:
-        submitter_id = application.submitted_by_id
-        if submitter_id and submitter_id == user.id:
-            raise WorkflowError(
-                "Vous ne pouvez pas statuer sur un dossier que vous avez soumis."
-            )
-        return
+    from apps.credits.models import CreditApplication
 
-    target = instance.target
-    if target is None:
-        return
-    creator_id = getattr(target, "created_by_id", None)
-    if creator_id and creator_id == user.id:
-        raise WorkflowError(
-            "Vous ne pouvez pas statuer sur un processus que vous avez initié."
-        )
+    if isinstance(target, CreditApplication):
+        if target.submitted_by_id == user.pk:
+            return "Vous ne pouvez pas statuer sur un dossier que vous avez soumis."
+    elif getattr(target, "created_by_id", None) == user.pk:
+        return "Vous ne pouvez pas statuer sur un processus que vous avez initié."
+
+
+def actionable_task_candidates(queryset, user):
+    """Présélection des tâches à évaluer dans le périmètre de lecture de l'appelant."""
+    from apps.accounts.capabilities import is_tenant_administrator
+
+    candidates = queryset.filter(
+        status=ApprovalTask.Status.PENDING,
+        step__order=models.F("instance__current_order"),
+        instance__status__in=(WorkflowInstance.Status.IN_PROGRESS, WorkflowInstance.Status.AWAITING_CONDITIONS),
+    )
+    if user.is_superuser or user.is_group_level or is_tenant_administrator(user):
+        return candidates
+    return candidates.filter(step__required_group_id__in=effective_group_ids(user))
+
+
+def task_is_actionable(task, user, *, target=None):
+    """Habilitation effective sur la tâche courante, y compris la séparation des fonctions."""
+    from apps.credits.models import CreditApplication
+
+    instance = task.instance
+    if (
+        task.status != ApprovalTask.Status.PENDING
+        or task.step.order != instance.current_order
+        or instance.status not in (WorkflowInstance.Status.IN_PROGRESS, WorkflowInstance.Status.AWAITING_CONDITIONS)
+    ):
+        return False
+    target = target if target is not None else instance.target
+    application = target if isinstance(target, CreditApplication) else None
+    return not _self_validation_error(user, target) and user_can_act(user, task.step, application, instance.amount)
 
 
 def _open_tasks_for_order(instance, steps, order):
@@ -894,6 +966,29 @@ def _open_tasks_for_order(instance, steps, order):
         )
 
 
+def credit_authority_exception(user, task, application, amount):
+    """Précise quand une décision utilise le pouvoir de substitution administratif."""
+    from apps.accounts.capabilities import GROUP_CREDIT_COMMITTEE, user_has_capability, is_tenant_administrator
+
+    if not application or not user or not user.is_authenticated:
+        return ""
+    if user.is_superuser and user.pk == application.submitted_by_id:
+        return "superutilisateur sur son propre dossier"
+    if not (user.is_superuser or (user.is_group_level and user.is_staff) or is_tenant_administrator(user)):
+        return ""
+    if user.groups.filter(pk=task.step.required_group_id).exists():
+        return ""
+    if applicable_delegations(task.step, application, amount).filter(delegate=user).exists():
+        return ""
+    if user.is_group_level and step_requires_group_committee(task.step) and not user.is_superuser and user_has_capability(user, GROUP_CREDIT_COMMITTEE):
+        return ""
+    if user.is_superuser:
+        return "superutilisateur"
+    if user.is_group_level:
+        return "administration Groupe"
+    return "administration de la filiale"
+
+
 def _validate_opinion(task, decision, opinion, reserves):
     """Contrôle la cohérence avis / décision / type d'étape."""
     step_kind = task.step.step_kind
@@ -917,9 +1012,7 @@ def _validate_opinion(task, decision, opinion, reserves):
         return opinion
 
     if decision == ApprovalTask.Status.REJECTED:
-        if not opinion:
-            return ApprovalTask.Opinion.DEFAVORABLE
-        return opinion
+        return opinion or ApprovalTask.Opinion.DEFAVORABLE
 
     return opinion or ""
 
@@ -1010,6 +1103,72 @@ def _lock_open_condition(condition):
     return condition
 
 
+def conditions_with_visible_evidence(conditions, user):
+    """Exposer les références de pièces suivant le périmètre GED du lecteur."""
+    if not user or not user.has_perm("documents.view_document"):
+        return conditions.annotate(evidence_visible=models.Value(False))
+    from apps.common.access import apply_data_scope
+    from apps.credits.models import CreditApplication
+    from apps.documents.models import Document
+
+    applications = apply_data_scope(CreditApplication.all_tenants.all(), user)
+    evidence = Document.all_tenants.filter(
+        pk=models.OuterRef("evidence_document_id"), tenant_id=models.OuterRef("tenant_id"),
+        content_type=ContentType.objects.get_for_model(CreditApplication), object_id=models.OuterRef("application_id"),
+        object_id__in=applications.values("pk"),
+    )
+    return conditions.annotate(evidence_visible=models.Exists(evidence))
+
+
+def _valid_evidence_documents(application, policy):
+    from apps.documents.models import Document
+
+    documents = Document.all_tenants.filter(
+        tenant_id=application.tenant_id, object_id=application.pk,
+        content_type=ContentType.objects.get_for_model(application),
+    ).exclude(file="").exclude(verification_status="REJECTED")
+    documents = documents.filter(models.Q(expiry_date__isnull=True) | models.Q(expiry_date__gte=timezone.localdate()))
+    if policy.require_verified_documents:
+        from apps.documents.verification import required_verified_documents
+        return required_verified_documents(documents, policy)
+    return documents
+
+
+def unproven_setup_conditions(application, policy):
+    """Contrôle les preuves exigibles du dernier accord au jour de la mise en place."""
+    cycle = latest_credit_cycle(application)
+    if not cycle or cycle.status != WorkflowInstance.Status.APPROVED:
+        return []
+    required = ApprovalCondition.all_tenants.filter(
+        tenant_id=application.tenant_id, application=application, task__instance=cycle,
+        stage__in=[ApprovalCondition.Stage.APPROVAL, ApprovalCondition.Stage.DISBURSEMENT],
+        status=ApprovalCondition.Status.VALIDATED, evidence_required=True,
+    )
+    valid = _valid_evidence_documents(application, policy)
+    proven = models.Exists(valid.filter(pk=models.OuterRef("evidence_document_id"), version=models.OuterRef("evidence_version")))
+    return list(required.filter(~proven).values_list("description", flat=True))
+
+
+def _condition_evidence(condition, document_id, user):
+    if document_id is None:
+        if condition.evidence_required:
+            raise WorkflowError("Une pièce du dossier est obligatoire pour lever cette réserve.")
+        return None
+    from apps.credits.instruction_policy import get_instruction_policy
+    from apps.common.access import apply_data_scope
+
+    application = condition.application
+    if not user.has_perm("documents.view_document") or not apply_data_scope(
+        type(application).all_tenants.filter(pk=application.pk), user
+    ).exists():
+        raise WorkflowError("La consultation de cette pièce du dossier requiert une habilitation documentaire.")
+    policy = get_instruction_policy(condition.tenant_id, application=application)
+    evidence = _valid_evidence_documents(application, policy).select_for_update(of=("self",)).filter(pk=document_id).first()
+    if evidence is None:
+        raise WorkflowError("La pièce doit être disponible sur ce dossier, valide et vérifiée lorsque la politique l’exige.")
+    return evidence
+
+
 @transaction.atomic
 def lift_condition(condition, user, comment="", evidence_document_id=None):
     """Marque une réserve comme levée (chargé de dossier)."""
@@ -1022,7 +1181,7 @@ def lift_condition(condition, user, comment="", evidence_document_id=None):
     creator_id = application.created_by_id
     allowed = (
         user.is_superuser
-        or getattr(user, "is_group_level", False)
+        or (user.is_group_level and user.is_staff)
         or user.id in {submitter_id, creator_id, condition.responsible_id}
     )
     if not allowed:
@@ -1030,15 +1189,9 @@ def lift_condition(condition, user, comment="", evidence_document_id=None):
             "Seul le chargé de dossier peut marquer une réserve comme levée."
         )
 
-    if evidence_document_id is not None:
-        from apps.documents.models import Document
-        evidence = Document.all_tenants.select_for_update().filter(
-            pk=evidence_document_id, tenant_id=application.tenant_id,
-            content_type=ContentType.objects.get_for_model(application), object_id=application.pk,
-        ).exclude(file="").exclude(verification_status="REJECTED").first()
-        if evidence is None:
-            raise WorkflowError("La pièce choisie doit être un document disponible sur ce dossier.")
-        condition.evidence_document = evidence
+    evidence = _condition_evidence(condition, evidence_document_id, user)
+    condition.evidence_document = evidence
+    condition.evidence_version = evidence.version if evidence else None
     condition.status = ApprovalCondition.Status.LIFTED
     condition.lifted_by = user
     condition.lifted_at = timezone.now()
@@ -1061,6 +1214,9 @@ def validate_condition(condition, user, comment=""):
             "Seul le validateur ayant émis la réserve peut confirmer sa levée."
         )
 
+    evidence = _condition_evidence(condition, condition.evidence_document_id, user)
+    if evidence and condition.evidence_version != evidence.version:
+        raise WorkflowError("La version de la pièce a changé. Renvoyez la réserve pour une nouvelle présentation.")
     condition.status = ApprovalCondition.Status.VALIDATED
     condition.validated_by = user
     condition.validated_at = timezone.now()
@@ -1117,6 +1273,7 @@ def process_decision(
     return_to_submitter=False,
     committee_record=None,
     committee_minutes_id=None,
+    opinion_divergence_reason="",
 ):
     """Traite une décision sur une tâche d'approbation."""
     from apps.credits.models import CreditApplication
@@ -1149,7 +1306,18 @@ def process_decision(
             "Vous n'êtes pas habilité à statuer sur cette étape."
         )
 
-    _check_self_validation(user, instance)
+    separation_error = _self_validation_error(user, instance.target)
+    if separation_error:
+        raise WorkflowError(separation_error)
+    authority = credit_authority_exception(user, task, application, instance.amount)
+    if application and proposed_amount is not None and proposed_amount != instance.amount and not authority:
+        authority = credit_authority_exception(user, task, application, proposed_amount)
+    authority_exception = None
+    if authority:
+        if not comment.strip():
+            raise WorkflowError("Motivez l’intervention exceptionnelle dans le commentaire de décision.")
+        authority_exception = {"authority": authority, "reason": comment.strip(), "required_group": task.step.required_group_id}
+        comment = f"Intervention exceptionnelle ({authority}) — {comment.strip()}"
     if reserves:
         from .serializers import ReserveInputSerializer
         payload = ReserveInputSerializer(data=reserves, many=True)
@@ -1157,6 +1325,12 @@ def process_decision(
             raise WorkflowError("Vérifiez la description, le stade et la date des réserves.")
         reserves = payload.validated_data
     validated_opinion = _validate_opinion(task, decision, opinion, reserves)
+    divergence = None
+    if (application is not None and decision == ApprovalTask.Status.REJECTED
+            and validated_opinion != ApprovalTask.Opinion.DEFAVORABLE):
+        if not opinion_divergence_reason.strip():
+            raise WorkflowError("Justifiez séparément le rejet d’un dossier ayant reçu un avis favorable lors de cette décision.")
+        divergence = {"opinion": validated_opinion, "decision": decision, "reason": opinion_divergence_reason.strip()}
     if application is not None and decision == ApprovalTask.Status.APPROVED:
         amount = proposed_amount if proposed_amount is not None else application.amount_proposed
         if amount is None:
@@ -1166,7 +1340,7 @@ def process_decision(
         if amount != instance.amount:
             if not user_can_act(user, task.step, application=application, amount=amount):
                 raise WorkflowError("Vous n'êtes pas habilité à statuer sur le montant proposé.")
-            replacement = _revise_credit_decision(task, application, amount, user, comment, validated_opinion, reserves)
+            replacement = _revise_credit_decision(task, application, amount, user, comment, validated_opinion, reserves, authority_exception)
             if replacement is not None:
                 return replacement
         if proposed_amount is not None and application.amount_proposed != proposed_amount:
@@ -1178,6 +1352,10 @@ def process_decision(
 
         task.decision_snapshot = snapshot(application)
         task.decision_snapshot["examined_amount"] = str(instance.amount)
+        if divergence:
+            task.decision_snapshot["opinion_divergence"] = divergence
+        if authority_exception:
+            task.decision_snapshot["authority_exception"] = authority_exception
     if is_credit_committee_step(task.step) and decision != "RETURNED":
         from .committee import validate_committee
 
@@ -1203,6 +1381,8 @@ def process_decision(
     task.acted_by = user
     task.acted_at = timezone.now()
     task.decision_comment = comment
+    if divergence:
+        task.decision_comment = f"{comment}\nDivergence entre avis et rejet : {divergence['reason']}"
     if validated_opinion:
         task.opinion = validated_opinion
 
@@ -1211,6 +1391,13 @@ def process_decision(
             raise WorkflowError(
                 "Un commentaire détaillé est requis pour rejeter le dossier."
             )
+        if application is not None or reject_reason is not None:
+            from apps.catalog.models import RejectReason
+            reject_reason = RejectReason.all_tenants.select_for_update().filter(
+                pk=getattr(reject_reason, "pk", reject_reason), tenant_id=task.tenant_id, is_active=True,
+            ).first()
+            if reject_reason is None:
+                raise WorkflowError("Choisissez un motif de rejet actif de la filiale.")
         task.status = ApprovalTask.Status.REJECTED
         task.reject_reason = reject_reason
         task.save()

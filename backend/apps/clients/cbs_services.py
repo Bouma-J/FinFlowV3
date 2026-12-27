@@ -1,12 +1,13 @@
 """Import client depuis le Core Banking (situation adhérent)."""
 from __future__ import annotations
 
+import json
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from apps.common.tenancy import get_current_tenant_id
 from apps.corebanking.services import CoreBankingError, get_client_situation
@@ -138,6 +139,8 @@ def build_cbs_situation_snapshot(preview: dict) -> dict:
     """Copie de sauvegarde JSON (normalisée + raw), en plus des colonnes."""
     snapshot: dict = {}
     for key, value in (preview or {}).items():
+        if key == "lookup_source":
+            continue
         if hasattr(value, "isoformat"):
             snapshot[key] = value.isoformat()
         elif isinstance(value, Decimal):
@@ -304,11 +307,13 @@ def attach_cbs_completeness(preview: dict, client_type: str) -> dict:
     return preview
 
 
-def preview_client_from_cbs(*, tenant_id, data: dict) -> dict:
+def preview_client_from_cbs(*, tenant_id, data: dict, expected_lookup_source=None) -> dict:
     client_type = parse_client_type(data)
     ids = parse_identifiers(data, client_type)
     try:
-        preview = get_client_situation(tenant_id, **ids)
+        preview = get_client_situation(
+            tenant_id, for_client_creation=True, expected_lookup_source=expected_lookup_source, **ids
+        )
     except CoreBankingError as exc:
         raise ValidationError({"detail": str(exc)}) from exc
     preview["client_type"] = client_type
@@ -352,7 +357,8 @@ def map_preview_to_client_fields(
     - num_carte_operateur → rccm
     - num_ordre → cbs_order_number
     - birth_date → birth_date
-    - birth_place → birth_country
+    - birth_place → cbs_birth_place (localisation libre, sans déduction du pays)
+    - birth_country / birth_city → birth_country / birth_city
     - civility / marital_status → civility / marital_status
     - spouse_name → spouse_last_name
     - id_document_* → id_document_*
@@ -432,7 +438,9 @@ def map_preview_to_client_fields(
                 "last_name": last_name,
                 "first_name": first_name,
                 "birth_date": _parse_date(preview.get("birth_date")),
-                "birth_country": _blank(preview.get("birth_place")),
+                "cbs_birth_place": _blank(preview.get("birth_place")),
+                "birth_country": _blank(preview.get("birth_country")),
+                "birth_city": _blank(preview.get("birth_city")),
                 "civility": _map_civility(preview.get("civility") or ""),
                 "marital_status": _map_marital(
                     preview.get("marital_status") or ""
@@ -468,35 +476,9 @@ def map_preview_to_client_fields(
     return fields
 
 
-@transaction.atomic
-def import_client_from_cbs(*, tenant_id, user, data: dict) -> tuple[Client, dict]:
-    """
-    Rejoue l'appel CBS puis crée le client (données CBS non modifiables).
-
-    ``client_type`` obligatoire : INDIVIDUAL | CORPORATE.
-    """
-    client_type = parse_client_type(data)
-    preview = preview_client_from_cbs(tenant_id=tenant_id, data=data)
-    issues = preview.get("missing_required") or collect_cbs_import_issues(
-        preview, client_type
-    )
-    if issues:
-        raise ValidationError(
-            {
-                "detail": format_cbs_import_block_message(issues),
-                "missing_required": issues,
-            }
-        )
-    code = preview.get("code_adherent") or ""
-    if code and Client.objects.filter(cbs_client_id=code).exists():
-        raise ValidationError(
-            {
-                "detail": (
-                    f"Un client avec le matricule CBS « {code} » existe déjà "
-                    "dans cette filiale."
-                )
-            }
-        )
+def _import_fields(preview, tenant_id, user):
+    from apps.common.access import user_has_agency_access
+    from .compliance import client_configuration, cbs_reference_value, kyc_failures
 
     kyc_alert = bool(preview.get("kyc_alert"))
     kyc_status = (
@@ -511,13 +493,14 @@ def import_client_from_cbs(*, tenant_id, user, data: dict) -> tuple[Client, dict
     )
     fields = map_preview_to_client_fields(
         preview=preview,
-        client_type=client_type,
+        client_type=preview["client_type"],
         tenant_id=tenant_id,
         user=user,
         agency=agency,
         kyc_status=kyc_status,
     )
-    from .compliance import client_configuration, cbs_reference_value, kyc_failures
+    if agency and not user_has_agency_access(user, agency.pk):
+        raise PermissionDenied("Le point de service CBS correspond à une agence hors de votre périmètre.")
     candidate = Client(**fields)
     configuration = client_configuration(candidate)
     for key in ("civility", "marital_status"):
@@ -531,5 +514,84 @@ def import_client_from_cbs(*, tenant_id, user, data: dict) -> tuple[Client, dict
     if candidate.kyc_status == Client.KycStatus.VALIDATED and kyc_failures(candidate, configuration=configuration):
         fields["kyc_status"], fields["kyc_validated_at"] = Client.KycStatus.PENDING, None
         preview["kyc_alert"] = True
-    client = Client.objects.create(**fields, kyc_prepared_by=fields["created_by"])
-    return client, preview
+    return fields
+
+
+def _editable_kyc_fields(serializer):
+    reserved = {"client_type", "agency", "kyc_status", "configuration_application", "independent_review"}
+    return {key for key, field in serializer.fields.items()
+            if not field.read_only and not key.startswith("cbs_") and key not in reserved}
+
+
+def preview_form_initial(preview, tenant_id, user):
+    from .serializers import ClientSerializer
+
+    fields = _import_fields(preview, tenant_id, user)
+    exposed = _editable_kyc_fields(ClientSerializer()) | {
+        "client_type", "cbs_client_id", "cbs_account_number", "cbs_birth_place", "kyc_status",
+    }
+    initial = {key: value.isoformat() if isinstance(value, date) else value
+               for key, value in fields.items() if key in exposed}
+    agency = fields["agency"]
+    initial["agency"] = str(agency.pk) if agency else None
+    return initial
+
+
+def _kyc_edits(data, request):
+    from apps.common.storage_urls import CLIENT_FILE_FIELDS
+    from .serializers import ClientSerializer
+
+    changes = data.get("kyc_fields", {})
+    if isinstance(changes, str):
+        try:
+            changes = json.loads(changes)
+        except ValueError:
+            raise ValidationError({"kyc_fields": "Les compléments KYC doivent être un objet JSON valide."})
+    if not isinstance(changes, dict):
+        raise ValidationError({"kyc_fields": "Les compléments KYC doivent être un objet."})
+    file_keys = set(CLIENT_FILE_FIELDS)
+    allowed = _editable_kyc_fields(ClientSerializer()) - file_keys
+    invalid = changes.keys() - allowed
+    if invalid:
+        raise ValidationError({"kyc_fields": "Champs non modifiables : " + ", ".join(sorted(invalid))})
+    changes = dict(changes)
+    if request is not None:
+        if request.FILES.keys() - file_keys:
+            raise ValidationError({"kyc_fields": "Pièce jointe KYC inconnue."})
+        changes.update(request.FILES.items())
+    return changes
+
+
+@transaction.atomic
+def import_client_from_cbs(*, tenant_id, user, data: dict, request=None) -> tuple[Client, dict]:
+    """Relit l'identité à la source et enregistre ensemble les compléments KYC et la fiche."""
+    from apps.tenants.models import Tenant
+    from .serializers import ClientSerializer
+
+    changes = _kyc_edits(data, request)
+    preview = preview_client_from_cbs(tenant_id=tenant_id, data=data, expected_lookup_source=data.get("lookup_source"))
+    if not preview["can_import"]:
+        raise ValidationError({"detail": preview["import_block_message"], "missing_required": preview["missing_required"]})
+    fields = _import_fields(preview, tenant_id, user)
+    code = fields["cbs_client_id"]
+    # Deux confirmations simultanées de la même identité doivent créer une seule fiche.
+    Tenant.objects.select_for_update().only("pk").get(pk=tenant_id)
+    if Client.all_tenants.filter(tenant_id=tenant_id, cbs_client_id=code).exists():
+        raise ValidationError({"detail": f"Un client avec le matricule CBS « {code} » existe déjà dans cette filiale."})
+    fields["kyc_prepared_by"] = fields["created_by"]
+    if not changes:
+        return Client.objects.create(**fields), preview
+
+    editable = _editable_kyc_fields(ClientSerializer())
+    form = {key: value for key, value in fields.items() if key in editable}
+    form.update(changes)
+    form["agency"] = fields["agency"].pk if fields["agency"] else None
+    form["client_type"] = fields["client_type"]
+    # La validation CBS porte sur les valeurs de la source. Une fiche retouchée doit être revue.
+    form["kyc_status"] = Client.KycStatus.PENDING
+    serializer = ClientSerializer(data=form, context={"request": request})
+    serializer.is_valid(raise_exception=True)
+    source = {key: value for key, value in fields.items() if key not in form}
+    source["kyc_validated_at"] = None
+    preview["kyc_alert"] = True
+    return serializer.save(**source), preview

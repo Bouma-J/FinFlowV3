@@ -6,7 +6,6 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
-from apps.catalog.models import RejectReason
 from apps.common.viewsets import (
     TenantScopedReadOnlyViewSet,
     TenantScopedViewSet,
@@ -33,14 +32,18 @@ from .serializers import (
 )
 from .services import (
     WorkflowError,
+    actionable_task_candidates,
     assert_decision_coverage,
     assert_workflow_structure,
     clone_workflow_definition,
+    assert_distinct_routing,
     compute_decision_gaps,
     effective_group_ids,
     ensure_definition_editable,
     lift_condition,
     process_decision,
+    step_requires_group_committee,
+    task_is_actionable,
     user_can_act,
     return_lift,
     validate_condition,
@@ -92,6 +95,8 @@ class WorkflowDefinitionViewSet(TenantScopedViewSet):
         sélection (montant / produit) ne sont modifiables que si le circuit
         n'a pas encore servi.
         """
+        from apps.tenants.models import Tenant
+        Tenant.objects.select_for_update().get(pk=serializer.instance.tenant_id)
         serializer.instance = WorkflowDefinition.all_tenants.select_for_update().get(pk=serializer.instance.pk, tenant_id=serializer.instance.tenant_id)
         criteria_keys = {
             "min_amount",
@@ -113,6 +118,7 @@ class WorkflowDefinitionViewSet(TenantScopedViewSet):
         super().perform_update(serializer)
         try:
             if activating or (serializer.instance.is_active and criteria_keys.intersection(serializer.validated_data)):
+                assert_distinct_routing(serializer.instance)
                 assert_workflow_structure(serializer.instance)
                 assert_decision_coverage(serializer.instance)
         except WorkflowError as exc:
@@ -233,7 +239,11 @@ class ApprovalConditionViewSet(TenantScopedReadOnlyViewSet):
             tenant_id=OuterRef("tenant_id"), object_id=OuterRef("application_id"),
         ).order_by("-created_at", "-pk")
         scoped = apply_related_data_scope(super().get_queryset(), self.request.user, "application__agency")
-        return scoped.annotate(latest_cycle_id=Subquery(latest.values("pk")[:1]))
+        from .services import conditions_with_visible_evidence
+
+        return conditions_with_visible_evidence(scoped, self.request.user).annotate(
+            latest_cycle_id=Subquery(latest.values("pk")[:1])
+        )
 
     @action(detail=True, methods=["post"])
     def lift(self, request, pk=None):
@@ -249,10 +259,7 @@ class ApprovalConditionViewSet(TenantScopedReadOnlyViewSet):
             )
         except WorkflowError as exc:
             raise ValidationError(str(exc))
-        condition.refresh_from_db()
-        return Response(
-            ApprovalConditionSerializer(condition, context={"request": request}).data
-        )
+        return Response(self.get_serializer(self.get_object()).data)
 
     @action(detail=True, methods=["post"])
     def validate(self, request, pk=None):
@@ -267,10 +274,7 @@ class ApprovalConditionViewSet(TenantScopedReadOnlyViewSet):
             )
         except WorkflowError as exc:
             raise ValidationError(str(exc))
-        condition.refresh_from_db()
-        return Response(
-            ApprovalConditionSerializer(condition, context={"request": request}).data
-        )
+        return Response(self.get_serializer(self.get_object()).data)
 
     @action(detail=True, methods=["post"])
     def return_lift(self, request, pk=None):
@@ -286,10 +290,7 @@ class ApprovalConditionViewSet(TenantScopedReadOnlyViewSet):
             )
         except WorkflowError as exc:
             raise ValidationError(str(exc))
-        condition.refresh_from_db()
-        return Response(
-            ApprovalConditionSerializer(condition, context={"request": request}).data
-        )
+        return Response(self.get_serializer(self.get_object()).data)
 
 
 class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
@@ -326,11 +327,16 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
             delegator__groups=task.step.required_group_id, is_active=True,
             start_date__lte=today, end_date__gte=today,
         ).values_list("delegate_id", flat=True)
+        candidate_roles = Q(groups=task.step.required_group_id) | Q(pk__in=delegates) | Q(is_superuser=True) | Q(is_group_level=True)
+        if not step_requires_group_committee(task.step):
+            candidate_roles |= Q(
+                groups__tenant_role__tenant_id=task.tenant_id,
+                groups__permissions__content_type__app_label="accounts",
+                groups__permissions__codename="business_tenant_admin",
+            )
         candidates = User.objects.filter(is_active=True).filter(
             Q(tenant_id=task.tenant_id) | Q(is_group_level=True)
-        ).filter(
-            Q(groups=task.step.required_group_id) | Q(pk__in=delegates) | Q(is_superuser=True) | Q(is_group_level=True)
-        ).distinct().order_by("last_name", "first_name", "username")
+        ).filter(candidate_roles).distinct().order_by("last_name", "first_name", "username")
         return Response([
             {"id": str(member.pk), "display_name": member.get_full_name() or member.username}
             for member in candidates if user_can_act(member, task.step, application, task.instance.amount)
@@ -351,18 +357,7 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
     @action(detail=False, methods=["get"])
     def my_pending(self, request):
         """Tâches en attente pour les rôles de l'utilisateur (y compris délégations)."""
-        if request.user.is_superuser or getattr(request.user, "is_group_level", False):
-            qs = self.get_queryset().filter(status=ApprovalTask.Status.PENDING, instance__status=WorkflowInstance.Status.IN_PROGRESS)
-        else:
-            group_ids = effective_group_ids(request.user)
-            qs = self.get_queryset().filter(
-                status=ApprovalTask.Status.PENDING,
-                instance__status=WorkflowInstance.Status.IN_PROGRESS,
-                step__required_group_id__in=group_ids,
-            )
-        # Une délégation peut être limitée au montant, au produit ou à l'agence.
-        # La boîte « à traiter » doit appliquer les mêmes règles que decide().
-        permitted_ids = []
+        qs = actionable_task_candidates(self.get_queryset(), request.user)
         from apps.credits.models import CreditApplication
 
         application_id = request.query_params.get("application")
@@ -373,11 +368,7 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
                 instance__content_type=ContentType.objects.get_for_model(CreditApplication),
                 instance__object_id=serializers.UUIDField().run_validation(application_id),
             )
-        for task in qs:
-            target = task.instance.target
-            application = target if isinstance(target, CreditApplication) else None
-            if task.step.order == task.instance.current_order and user_can_act(request.user, task.step, application, task.instance.amount):
-                permitted_ids.append(task.pk)
+        permitted_ids = [task.pk for task in qs if task_is_actionable(task, request.user)]
         qs = qs.filter(pk__in=permitted_ids)
         page = self.paginate_queryset(qs)
         serializer = self.get_serializer(page or qs, many=True)
@@ -402,9 +393,9 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
         - ``step_role`` / ``step`` : étape courante (rôle ou nom d'étape)
         """
         from apps.accounts.capabilities import (
-            AGENCY_MANAGER, RELATIONSHIP_MANAGER, user_has_capability,
+            AGENCY_MANAGER, RELATIONSHIP_MANAGER, is_tenant_administrator, user_has_capability,
         )
-        from apps.common.access import get_user_agency_ids
+        from apps.common.access import apply_workflow_credit_scope, get_user_agency_ids
         from apps.common.list_filters import query_param
         from apps.common.pagination import DefaultPagination
         from apps.common.tenancy import get_current_tenant_id
@@ -417,7 +408,8 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
 
         user = request.user
         group_ids = effective_group_ids(user)
-        see_all = user.is_superuser or getattr(user, "is_group_level", False)
+        group_view = user.is_superuser or user.is_group_level
+        see_all = group_view or is_tenant_administrator(user)
         is_chef = user_has_capability(user, AGENCY_MANAGER)
         is_ca = (
             user_has_capability(user, RELATIONSHIP_MANAGER)
@@ -431,7 +423,7 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
             instances = WorkflowInstance.objects.none()
         else:
             instances = (
-                WorkflowInstance.all_tenants.filter(tenant_id=tenant_id)
+                apply_workflow_credit_scope(WorkflowInstance.all_tenants.filter(tenant_id=tenant_id), user)
                 .select_related("definition")
                 .prefetch_related(
                     "definition__steps",
@@ -578,30 +570,21 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
                 continue
 
             steps = list(inst.definition.steps.all())
-            if not _visible(target, steps):
+            tasks = list(inst.tasks.all())
+            my_task = next((t for t in tasks if task_is_actionable(t, user, target=target)), None)
+            is_actionable = my_task is not None
+            if not is_actionable and not _visible(target, steps):
                 continue
 
             seen_keys.add(seen_key)
 
-            my_task = None
-            for t in inst.tasks.all():
-                if see_all:
-                    if t.status == ApprovalTask.Status.PENDING:
-                        my_task = t
-                        break
-                    if my_task is None and t.status != ApprovalTask.Status.SKIPPED:
-                        my_task = t
-                    continue
-                if not t.step or t.step.required_group_id not in group_ids:
-                    continue
-                if t.status == ApprovalTask.Status.PENDING:
-                    my_task = t
-                    break
-                if my_task is None or (
-                    (t.acted_at or timezone.now())
-                    > (my_task.acted_at or timezone.now())
-                ):
-                    my_task = t
+            if my_task is None:
+                history = (
+                    t for t in tasks
+                    if t.status in (ApprovalTask.Status.APPROVED, ApprovalTask.Status.REJECTED, ApprovalTask.Status.RETURNED)
+                    and (group_view or t.step.required_group_id in group_ids or t.acted_by_id == user.pk)
+                )
+                my_task = max(history, key=lambda t: t.acted_at or t.created_at, default=None)
 
             current_step = next(
                 (s for s in steps if s.order == inst.current_order), None
@@ -618,11 +601,6 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
                     "order": getattr(current_step, "order", None),
                 }
 
-            is_actionable = bool(
-                my_task and my_task.status == ApprovalTask.Status.PENDING
-                and my_task.step.order == inst.current_order
-                and user_can_act(user, my_task.step, target if isinstance(target, CreditApplication) else None, inst.amount)
-            )
             treated = bool(
                 my_task
                 and my_task.status
@@ -792,21 +770,16 @@ class ApprovalTaskViewSet(TenantScopedReadOnlyViewSet):
         payload.is_valid(raise_exception=True)
         data = payload.validated_data
 
-        reject_reason = None
-        if data.get("reject_reason"):
-            reject_reason = RejectReason.objects.filter(
-                id=data["reject_reason"]
-            ).first()
-
         try:
             instance = process_decision(
                 task=task,
                 user=request.user,
                 decision=data["decision"],
                 comment=data.get("comment", ""),
-                reject_reason=reject_reason,
+                reject_reason=data.get("reject_reason"),
                 proposed_amount=data.get("proposed_amount"),
                 opinion=data.get("opinion") or None,
+                opinion_divergence_reason=data.get("opinion_divergence_reason", ""),
                 reserves=data.get("reserves"),
                 return_to_submitter=data.get("return_to_submitter", False),
                 committee_record=data.get("committee_record"),

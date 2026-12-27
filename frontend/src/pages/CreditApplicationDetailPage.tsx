@@ -80,6 +80,7 @@ import {
   WORKFLOW_LABELS,
 } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
+import { ContractSignatories, useContractSignatories } from "@/components/ContractSignatories";
 import { hasAnyPerm, hasPerm } from "@/auth/permissions";
 import { RestructureRequestPanel } from "@/components/FinancialDecisionPanels";
 import {
@@ -92,10 +93,11 @@ import { ApprovalConditionsCard } from "@/components/ApprovalConditionsCard";
 import { financedShare } from "@/components/financingPlan";
 import { CollateralSummaryCard } from "@/components/CollateralSummaryCard";
 import { DecisionPanel } from "@/components/DecisionPanel";
+import { CbsSettlementPanel } from "@/components/CbsSettlementPanel";
 import { CreditGovernancePanel } from "@/components/CreditGovernancePanel";
 import { RenewGuaranteesPanel } from "@/components/RenewGuaranteesPanel";
 import { SuretyEngagementActions } from "@/components/SuretyEngagementActions";
-import { Badge, ErrorState, Spinner, formatDate, formatMoney } from "@/components/ui";
+import { Badge, ErrorState, PaginationBar, Spinner, formatDate, formatMoney } from "@/components/ui";
 
 /** Réponse normalisée de POST …/cbs-situation/ (Perfect crd/situation). */
 type CbsCreditSituation = {
@@ -157,6 +159,7 @@ const TIMELINE_LABELS: Record<string, string> = {
   SETUP_AUTHORIZED: "Mise en place autorisée par l'administration crédit",
   SETUP_AUTHORIZATION_REVOKED: "Autorisation de mise en place retirée",
   SETUP_TRANSMITTED: "Mise en place confirmée",
+  SETUP_LOCAL: "Décaissement enregistré dans FinFlow",
   CANCELLED: "Soumission annulée",
   RETURNED_STEP: "Renvoyé à l'étape précédente",
   RETURNED_SUBMITTER: "Renvoyé au soumissionnaire",
@@ -622,197 +625,86 @@ function ScorePanel({
   );
 }
 
-const PERIODS_PER_YEAR: Record<string, number> = {
-  DAILY: 360,
-  WEEKLY: 52,
-  BIMONTHLY: 24,
-  MONTHLY: 12,
-  QUARTERLY: 4,
-  SEMIANNUAL: 2,
-  ANNUAL: 1,
-};
-
-interface ScheduleRow {
-  number: number;
-  dueDate: string;
-  principal: number;
-  interest: number;
-  savings: number;
-  total: number;
-  balance: number;
+interface DossierSchedule {
+  recorded: boolean;
+  origin: string | null;
+  note: string;
+  first_installment: string | null;
+  total_interest: string;
+  total_savings: string;
+  total_repayment: string;
+  rows: { number: number; due_date: string; principal: string; interest: string; savings: string; total: string; balance: string }[];
 }
 
-interface SchedulePreview {
-  installment: number;
-  count: number;
-  totalInterest: number;
-  totalSavings: number;
-  totalRepayment: number;
-  periodLabel: string;
-  hasSavings: boolean;
-  rows: ScheduleRow[];
-}
-
-// Les montants du tableau d'amortissement (intérêt, capital, échéance) sont
-// arrondis à la dizaine de F CFA (base CBS / LB SERVICES).
-const roundStep = (n: number) => Math.round(n / 10) * 10;
-
-function nextBusinessDay(d: Date): Date {
-  const r = new Date(d);
-  // 0 = dimanche, 6 = samedi → report au lundi
-  while (r.getDay() === 0 || r.getDay() === 6) r.setDate(r.getDate() + 1);
-  return r;
-}
-
-function addPeriods(base: Date, periodicity: string, n: number): Date {
-  const r = new Date(base);
-  if (periodicity === "DAILY") r.setDate(r.getDate() + n);
-  else if (periodicity === "WEEKLY") r.setDate(r.getDate() + n * 7);
-  else if (periodicity === "BIMONTHLY") r.setDate(r.getDate() + n * 15);
-  else {
-    const m: Record<string, number> = {
-      MONTHLY: 1,
-      QUARTERLY: 3,
-      SEMIANNUAL: 6,
-      ANNUAL: 12,
-    };
-    r.setMonth(r.getMonth() + n * (m[periodicity] ?? 1));
-  }
-  return r;
-}
-
-const DAY_MS = 86_400_000;
-
-function computeSchedulePreview(app: CreditApplication): SchedulePreview | null {
-  const approvedLike = [
-    "APPROVED",
-    "CONTRACT_GENERATED",
-    "DISBURSEMENT_PENDING",
-    "DISBURSED",
-    "CLOSED",
-  ];
-  const principal = Number(
-    (approvedLike.includes(app.status) && app.amount_approved
-      ? app.amount_approved
-      : null) ||
-      app.amount_proposed ||
-      app.amount_requested ||
-      0,
-  );
-  const annualRate = Number(app.interest_rate || 0) / 100;
-  const perYear = PERIODS_PER_YEAR[app.periodicity];
-  const months = Number(app.duration_months || 0);
-  const mechanism = (app.repayment_mechanism || "DEGRESSIVE").toUpperCase();
-  if (!principal || !perYear || !months) return null;
-  const count = Math.max(1, Math.ceil((months / 12) * perYear));
-  const periodRate = annualRate / perYear;
-  const dailyRate = annualRate / 365;
-  const savingsFlat = roundStep(
-    principal * (Number(app.mandatory_savings_rate || 0) / 100),
-  );
-
-  const origin = new Date();
-  origin.setHours(0, 0, 0, 0);
-  const firstBase = app.first_due_date
-    ? new Date(app.first_due_date)
-    : addPeriods(origin, app.periodicity, 1);
-  // Convention CBS : 1ʳᵉ période d'intérêts = période théorique pleine
-  const firstPeriodDays = Math.max(
-    0,
-    Math.round(
-      (addPeriods(origin, app.periodicity, 1).getTime() - origin.getTime()) /
-        DAY_MS,
-    ),
-  );
-
-  const rows: ScheduleRow[] = [];
-  let totalInterest = 0;
-
-  // BULLET : une seule échéance au terme
-  if (mechanism === "BULLET") {
-    const lastNominal = addPeriods(firstBase, app.periodicity, count - 1);
-    const days = Math.round(
-      (lastNominal.getTime() - origin.getTime()) / DAY_MS,
-    );
-    const interest = roundStep(principal * dailyRate * Math.max(days, 0));
-    const institution = principal + interest;
-    totalInterest = interest;
-    rows.push({
-      number: 1,
-      dueDate: lastNominal.toISOString().slice(0, 10),
-      principal,
-      interest,
-      savings: savingsFlat,
-      total: institution + savingsFlat,
-      balance: 0,
-    });
-  } else {
-    let payment = 0;
-    if (mechanism === "DEGRESSIVE" || mechanism === "CONSTANT") {
-      if (periodRate > 0) {
-        payment =
-          (principal * periodRate) / (1 - Math.pow(1 + periodRate, -count));
-      } else {
-        payment = principal / count;
-      }
-      payment = roundStep(payment);
-    }
-
-    let balance = principal;
-    // CONSTANT legacy : période avant 1re échéance
-    let prevNominal =
-      mechanism === "DEGRESSIVE"
-        ? firstBase
-        : addPeriods(firstBase, app.periodicity, -1);
-    for (let n = 1; n <= count; n++) {
-      const nominal = addPeriods(firstBase, app.periodicity, n - 1);
-      const days =
-        mechanism === "DEGRESSIVE" && n === 1
-          ? firstPeriodDays
-          : Math.max(
-              0,
-              Math.round((nominal.getTime() - prevNominal.getTime()) / DAY_MS),
-            );
-      const interest = roundStep(balance * dailyRate * days);
-      const isLast = n === count;
-      let principalPart: number;
-      if (mechanism === "IN_FINE") {
-        principalPart = isLast ? balance : 0;
-      } else {
-        // DEGRESSIVE / CONSTANT : échéance constante, capital = annuité − intérêts
-        principalPart = isLast ? balance : Math.max(0, payment - interest);
-      }
-      balance = balance - principalPart;
-      const due =
-        n === 1 || n === count ? nominal : nextBusinessDay(nominal);
-      const institution = principalPart + interest;
-      totalInterest += interest;
-      rows.push({
-        number: n,
-        dueDate: due.toISOString().slice(0, 10),
-        principal: principalPart,
-        interest,
-        savings: savingsFlat,
-        total: institution + savingsFlat,
-        balance: balance < 0 ? 0 : balance,
-      });
-      prevNominal = nominal;
-    }
-  }
-
-  const firstInstitution =
-    (rows[0]?.principal ?? 0) + (rows[0]?.interest ?? 0);
-
-  return {
-    installment: firstInstitution,
-    count: rows.length,
-    totalInterest,
-    totalSavings: savingsFlat * rows.length,
-    totalRepayment: rows.reduce((s, row) => s + row.total, 0),
-    periodLabel: CREDIT_LABELS.periodicity[app.periodicity] || app.periodicity,
-    hasSavings: savingsFlat > 0,
-    rows,
-  };
+function DossierScheduleTable({ applicationId, cur, revision }: { applicationId: string; cur: string; revision: string }) {
+  const [showSchedule, setShowSchedule] = useState(false);
+  const query = useQuery({
+    queryKey: ["credit-schedule", applicationId, revision],
+    queryFn: async () => (await api.get<DossierSchedule>(`/credit-applications/${applicationId}/schedule/`)).data,
+  });
+  if (query.isLoading) return <p className="muted small">Chargement de l’échéancier…</p>;
+  const schedule = query.data;
+  if (query.isError || !schedule) return <p role="alert">Échéancier indisponible. <button type="button" className="btn btn-ghost" onClick={() => query.refetch()}>Réessayer</button></p>;
+  if (!schedule.rows.length) return <p className="muted small">{schedule.note}</p>;
+  return <>
+    <div className="metric-grid">
+      <Metric
+        label="Première échéance hors épargne"
+        value={formatMoney(schedule.first_installment, cur)}
+      />
+      <Metric label="Nombre d'échéances" value={schedule.rows.length} />
+      <Metric label="Intérêts totaux" value={formatMoney(schedule.total_interest, cur)} />
+      {Number(schedule.total_savings) > 0 && (
+        <Metric label="Épargne totale" value={formatMoney(schedule.total_savings, cur)} />
+      )}
+      <Metric label={Number(schedule.total_savings) > 0 ? "Total à verser, épargne comprise" : "Total à rembourser"} value={formatMoney(schedule.total_repayment, cur)} />
+    </div>
+    <p className="muted small">
+      {schedule.recorded ? "Échéances enregistrées sur le prêt." : "Prévision calculée avec les conditions du dossier."}
+      {schedule.origin && ` Date d’effet du calcul : ${formatDate(schedule.origin)}.`}
+    </p>
+    <button
+      className="btn btn-ghost btn-sm"
+      onClick={() => setShowSchedule((v) => !v)}
+    >
+      <CalendarClock size={15} />
+      {showSchedule
+        ? "Masquer le tableau d'amortissement"
+        : "Voir le tableau d'amortissement"}
+    </button>
+    {showSchedule && (
+      <div className="table-scroll" style={{ marginTop: 12 }}>
+        <table className="table">
+          <thead>
+            <tr>
+              <th>N°</th>
+              <th>Date</th>
+              <th className="num">Capital</th>
+              <th className="num">Intérêt</th>
+              {Number(schedule.total_savings) > 0 && <th className="num">Épargne</th>}
+              <th className="num">Montant échéance</th>
+              <th className="num">Capital restant</th>
+            </tr>
+          </thead>
+          <tbody>
+            {schedule.rows.map((row) => (
+              <tr key={row.number}>
+                <td>{row.number}</td>
+                <td>{formatDate(row.due_date)}</td>
+                <td className="num">{formatMoney(row.principal, cur)}</td>
+                <td className="num">{formatMoney(row.interest, cur)}</td>
+                {Number(schedule.total_savings) > 0 && (
+                  <td className="num">{formatMoney(row.savings, cur)}</td>
+                )}
+                <td className="num">{formatMoney(row.total, cur)}</td>
+                <td className="num">{formatMoney(row.balance, cur)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+  </>;
 }
 
 function Metric({
@@ -1574,16 +1466,23 @@ function TemplateRow({
   item,
   appId,
   canGenerate,
+  canUpload,
   onDone,
 }: {
   item: ApplicableTemplate;
   appId: string;
   canGenerate: boolean;
+  canUpload: boolean;
   onDone: () => void;
 }) {
   const tpl = item.template;
   const [openForm, setOpenForm] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
+  const [reason, setReason] = useState("");
+  const signed = item.generated_contract_requires_rectification ?? (item.generated_contract_status === "SIGNED");
+  const canRevise = canGenerate && (!signed || canUpload);
+  const mandates = useContractSignatories(appId, canRevise);
+  const [signatoryIds, setSignatoryIds] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const generate = useMutation({
@@ -1594,6 +1493,9 @@ function TemplateRow({
           application: appId,
           template: tpl.id,
           extra_values: values,
+          signatory_ids: signatoryIds,
+          replaces: item.generated_contract_id || undefined,
+          revision_reason: signed ? reason.trim() : undefined,
         },
         { validateStatus: (s) => s === 200 || s === 201 || s === 202 },
       );
@@ -1602,6 +1504,7 @@ function TemplateRow({
     onSuccess: async (payload) => {
       setError(null);
       setOpenForm(false);
+      setReason("");
       onDone();
       const taskId =
         typeof payload.data?.task_id === "string"
@@ -1631,7 +1534,7 @@ function TemplateRow({
   const hasExtra = (tpl.extra_fields?.length ?? 0) > 0;
 
   function trigger() {
-    if (hasExtra && !openForm) {
+    if (hasExtra || signed || !mandates.isSuccess || mandates.data.length) {
       setOpenForm(true);
       return;
     }
@@ -1659,7 +1562,7 @@ function TemplateRow({
           </div>
         </div>
       </div>
-      {canGenerate && (
+      {canRevise && (
         <button
           type="button"
           className="btn btn-ghost btn-sm"
@@ -1667,11 +1570,19 @@ function TemplateRow({
           disabled={generate.isPending}
         >
           <FileSignature size={14} />
-          {item.generated ? "Régénérer" : "Générer"}
+          {item.generated ? "Créer une nouvelle version" : "Générer"}
         </button>
       )}
-      {openForm && (
+      {canRevise && openForm && (
         <div className="contract-extra-form">
+          {mandates.isError && <p className="form-error">Le chargement des mandats a échoué. <button type="button" onClick={() => mandates.refetch()}>Réessayer</button></p>}
+          <ContractSignatories mandates={mandates.data ?? []} selected={signatoryIds} onChange={setSignatoryIds} />
+          {signed && (
+            <label className="field">
+              <span>Motif de rectification de l’acte signé</span>
+              <textarea required maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)} />
+            </label>
+          )}
           {tpl.extra_fields.map((f) => (
             <label key={f.key} className="field">
               <span>{f.label || f.key}</span>
@@ -1696,7 +1607,7 @@ function TemplateRow({
               type="button"
               className="btn btn-primary btn-sm"
               onClick={() => generate.mutate()}
-              disabled={generate.isPending}
+              disabled={generate.isPending || (signed && !reason.trim())}
             >
               Générer le contrat
             </button>
@@ -1710,11 +1621,11 @@ function TemplateRow({
 
 function GeneratedContractRow({
   contract,
-  canManage,
+  canUpload,
   onDone,
 }: {
   contract: GeneratedContract;
-  canManage: boolean;
+  canUpload: boolean;
   onDone: () => void;
 }) {
   const [error, setError] = useState<string | null>(null);
@@ -1754,6 +1665,7 @@ function GeneratedContractRow({
             )}
             <span className="muted small">{formatDate(contract.created_at)}</span>
           </div>
+          {contract.revision_reason && <p className="muted small">Motif de rectification : {contract.revision_reason}</p>}
         </div>
       </div>
       <div className="row-actions">
@@ -1779,15 +1691,18 @@ function GeneratedContractRow({
             Version signée
           </a>
         )}
-        {canManage && (
+        {canUpload && contract.status === "GENERATED" && !contract.signed_file && !contract.signed_at && (
           <label className="btn btn-ghost btn-sm" style={{ cursor: "pointer" }}>
             <Upload size={14} />
-            {contract.signed_file ? "Remplacer signé" : "Importer signé"}
+            Importer signé
             <input
               type="file"
+              accept=".pdf,.jpg,.jpeg,.png"
+              disabled={uploadSigned.isPending}
               hidden
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                e.target.value = "";
                 if (file) uploadSigned.mutate(file);
               }}
             />
@@ -1802,13 +1717,20 @@ function GeneratedContractRow({
 function ContractsSection({
   appId,
   canGenerate,
+  canUpload,
+  canViewContracts,
+  canViewTemplates,
 }: {
   appId: string;
   canGenerate: boolean;
+  canUpload: boolean;
+  canViewContracts: boolean;
+  canViewTemplates: boolean;
 }) {
   const qc = useQueryClient();
+  const [page, setPage] = useState(1);
 
-  const { data: applicable } = useQuery({
+  const { data: applicable, isError: templateError, isLoading: loadingTemplates } = useQuery({
     queryKey: ["contract-templates-applicable", appId],
     queryFn: async () =>
       (
@@ -1816,30 +1738,32 @@ function ContractsSection({
           params: { application: appId },
         })
       ).data,
-    enabled: !!appId,
+    enabled: !!appId && canViewTemplates,
   });
 
-  const { data: generated } = useQuery({
-    queryKey: ["generated-contracts", appId],
+  const { data: generated, isError: contractError, isLoading: loadingContracts } = useQuery({
+    queryKey: ["generated-contracts", appId, page],
     queryFn: async () =>
       (
         await api.get<Paginated<GeneratedContract>>("/generated-contracts/", {
-          params: { application: appId },
+          params: { application: appId, page },
         })
       ).data,
-    enabled: !!appId,
+    enabled: !!appId && canViewContracts,
   });
 
   function refresh() {
     qc.invalidateQueries({ queryKey: ["contract-templates-applicable", appId] });
     qc.invalidateQueries({ queryKey: ["generated-contracts", appId] });
     qc.invalidateQueries({ queryKey: ["credit-application", appId] });
+    qc.invalidateQueries({ queryKey: ["surety-engagements", appId] });
+    qc.invalidateQueries({ queryKey: ["surety"] });
+    qc.invalidateQueries({ queryKey: ["credit-readiness", appId] });
+    qc.invalidateQueries({ queryKey: ["setup-review", appId] });
   }
 
   const templates = applicable ?? [];
-  const contracts = (generated?.results ?? []).filter(
-    (c) => c.status !== "CANCELLED",
-  );
+  const contracts = generated?.results ?? [];
 
   return (
     <ViewSection
@@ -1848,8 +1772,9 @@ function ContractsSection({
       title="Contrats"
       description="Génération des contrats à signer avant mise en place."
     >
-      <SubSection icon={FileText} title="Modèles disponibles">
-        {templates.length === 0 ? (
+      {canViewTemplates && <SubSection icon={FileText} title="Modèles disponibles">
+        {templateError ? <p className="form-error">Impossible de charger les modèles applicables.</p>
+        : loadingTemplates ? <Spinner /> : templates.length === 0 ? (
           <p className="muted small">
             Aucun modèle de contrat applicable. Configurez les modèles de la
             filiale dans « Administration → Contrats ».
@@ -1858,19 +1783,21 @@ function ContractsSection({
           <div className="contract-template-list">
             {templates.map((t) => (
               <TemplateRow
-                key={t.template.id}
+                key={`${t.template.id}-${t.generated_contract_id || ""}`}
                 item={t}
                 appId={appId}
                 canGenerate={canGenerate}
+                canUpload={canUpload}
                 onDone={refresh}
               />
             ))}
           </div>
         )}
-      </SubSection>
+      </SubSection>}
 
-      <SubSection icon={FileSignature} title="Contrats générés">
-        {contracts.length === 0 ? (
+      {canViewContracts && <SubSection icon={FileSignature} title="Contrats générés">
+        {contractError ? <p className="form-error">Impossible de charger les contrats du dossier.</p>
+        : loadingContracts ? <Spinner /> : contracts.length === 0 ? (
           <p className="muted small">Aucun contrat généré pour l'instant.</p>
         ) : (
           <div className="contract-template-list">
@@ -1878,13 +1805,16 @@ function ContractsSection({
               <GeneratedContractRow
                 key={c.id}
                 contract={c}
-                canManage={canGenerate}
+                canUpload={canUpload}
                 onDone={refresh}
               />
             ))}
           </div>
         )}
-      </SubSection>
+        {generated?.next || generated?.previous ? (
+          <PaginationBar page={page} count={generated.count} onPageChange={setPage} />
+        ) : null}
+      </SubSection>}
     </ViewSection>
   );
 }
@@ -1894,7 +1824,6 @@ export function CreditApplicationDetailPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { user, activeTenant } = useAuth();
-  const [showSchedule, setShowSchedule] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [cbsSituationOpen, setCbsSituationOpen] = useState(false);
   const [cbsSituation, setCbsSituation] = useState<CbsCreditSituation | null>(
@@ -2106,14 +2035,19 @@ export function CreditApplicationDetailPage() {
   });
 
   const disburseMutation = useMutation({
-    mutationFn: async () =>
-      (await api.post(`/credit-applications/${id}/disburse/`)).data,
+    mutationFn: async (expectedMode: CreditSetupState["disbursement_mode"]) =>
+      (await api.post(`/credit-applications/${id}/disburse/`, { expected_mode: expectedMode })).data,
     onSuccess: () => {
       setActionError(null);
       qc.invalidateQueries({ queryKey: ["credit-application", id] });
+      qc.invalidateQueries({ queryKey: ["credit-timeline", id] });
+      qc.invalidateQueries({ queryKey: ["loans"] });
     },
-    onError: (e) =>
-      setActionError(extractApiError(e, "La mise en place a échoué.")),
+    onError: (e) => {
+      setActionError(extractApiError(e, "Le décaissement a échoué."));
+      qc.invalidateQueries({ queryKey: ["credit-application", id] });
+      qc.invalidateQueries({ queryKey: ["setup-review", id] });
+    },
   });
 
   const requestDisburseMutation = useMutation({
@@ -2251,6 +2185,9 @@ export function CreditApplicationDetailPage() {
   const canChangeCredit = hasPerm(user, "credits.change_creditapplication");
   const canDeleteCredit = hasPerm(user, "credits.delete_creditapplication");
   const canAddContract = hasPerm(user, "contracts.add_generatedcontract");
+  const canUploadContract = hasPerm(user, "contracts.change_generatedcontract");
+  const canViewContracts = hasPerm(user, "contracts.view_generatedcontract");
+  const canViewTemplates = hasPerm(user, "contracts.view_contracttemplate");
   const canAddGuarantee = hasPerm(user, "guarantees.add_guarantee");
   const canViewGuarantees = hasAnyPerm(user, PERM_GUARANTEES);
   const canAddSurety = hasPerm(user, "sureties.add_suretyengagement");
@@ -2272,9 +2209,6 @@ export function CreditApplicationDetailPage() {
     (dations?.results.length ?? 0) > 0 ||
     (formalizations?.results.length ?? 0) > 0 ||
     (releases?.results.length ?? 0) > 0;
-  const isOwner =
-    actsAsOwner ||
-    (!!uid && (app.created_by === uid || app.submitted_by === uid));
   // Soumission et suppression : créateur du dossier, ou administrateur filiale.
   const isCreator = actsAsOwner || (!!uid && app.created_by === uid);
   // L'annulation de soumission reste réservée au soumetteur, ou à l'administrateur filiale.
@@ -2318,8 +2252,13 @@ export function CreditApplicationDetailPage() {
   const readyForDisburse = ["APPROVED", "CONTRACT_GENERATED"].includes(
     app.status,
   );
+  const setupMode = setupGate?.disbursement_mode;
+  const executedMode = app.setup_authorization?.executed_mode;
+  const locallyDisbursed = app.loan_disbursement_status === "LOCAL" || executedMode === "LOCAL";
+  const localSetup = locallyDisbursed || (!app.loan_id && (setupMode ?? app.cbs_refs?.execution_mode) === "LOCAL");
   const canDisburse =
     setupGate?.can_transmit === true &&
+    !!setupMode && setupMode !== "UNCONFIGURED" &&
     (readyForDisburse || app.status === "DISBURSEMENT_PENDING") &&
     (!(readiness?.policy.require_setup_request || readiness?.policy.require_setup_four_eyes) || app.status === "DISBURSEMENT_PENDING") &&
     (!readiness?.policy.require_setup_four_eyes || (!!app.disbursement_requested_by && app.disbursement_requested_by !== user?.id)) &&
@@ -2332,9 +2271,7 @@ export function CreditApplicationDetailPage() {
     app.status === "DISBURSEMENT_PENDING" &&
     (hasPerm(user, "credits.initiate_disburse_creditapplication") ||
       hasPerm(user, "credits.disburse_creditapplication"));
-  // Contractualisation : visible dès l'approbation ; génération réservée à
-  // l'initiateur (ou un profil privilégié) tant que le dossier n'est pas mis en place.
-  const showContracts = [
+  const showContracts = (canViewContracts || canViewTemplates) && [
     "APPROVED",
     "CONTRACT_GENERATED",
     "DISBURSEMENT_PENDING",
@@ -2342,7 +2279,6 @@ export function CreditApplicationDetailPage() {
     "CLOSED",
   ].includes(app.status);
   const canGenerateContracts =
-    (isOwner || isSuper) &&
     canAddContract &&
     ["APPROVED", "CONTRACT_GENERATED", "DISBURSEMENT_PENDING"].includes(
       app.status,
@@ -2356,7 +2292,6 @@ export function CreditApplicationDetailPage() {
   const canContributeVisit = app.can_add_field_visit === true;
   const cur = app.currency;
 
-  const schedule = computeSchedulePreview(app);
 
   const showActivity = app.client_type !== "INDIVIDUAL" && !!(
     app.activity_start_date ||
@@ -2405,7 +2340,7 @@ export function CreditApplicationDetailPage() {
     { id: "sec-patrimoine", icon: Landmark, label: "Garanties et cautions", show: true },
     { id: "sec-special", icon: NotebookPen, label: "Conditions particulières", show: showSpecial },
     { id: "sec-financing", icon: Wallet, label: "Plan de financement", show: true },
-    { id: "sec-schedule", icon: CalendarClock, label: "Échéancier", show: !!schedule },
+    { id: "sec-schedule", icon: CalendarClock, label: "Échéancier", show: true },
     { id: "sec-banking", icon: History, label: "Comptes hors institution", show: showBanking },
     { id: "sec-exposure", icon: Wallet, label: "Engagements", show: hasPerm(user, "credits.view_creditexposureobservation") },
     { id: "sec-activity", icon: Store, label: "Activité", show: showActivity },
@@ -2504,7 +2439,7 @@ export function CreditApplicationDetailPage() {
                 <ArrowLeft size={15} />
                 Retour
               </Link>
-              {(app.cbs_demande_ref ||
+              {!locallyDisbursed && (app.cbs_demande_ref ||
                 app.cbs_contract_number ||
                 app.status === "DISBURSED" ||
                 app.status === "CLOSED") && (
@@ -2622,11 +2557,11 @@ export function CreditApplicationDetailPage() {
                 <button
                   type="button"
                   className="btn btn-banner btn-banner-primary"
-                  onClick={() => disburseMutation.mutate()}
+                  onClick={() => disburseMutation.mutate(setupMode)}
                   disabled={disburseMutation.isPending}
                 >
                   <Wallet size={15} />
-                  Transmettre au CBS
+                  {setupMode === "LOCAL" ? "Enregistrer le décaissement local" : setupMode === "SIMULATED" ? "Simuler le décaissement" : "Transmettre au CBS"}
                 </button>
               )}
               {canCancelDisburseRequest && (
@@ -2891,6 +2826,8 @@ export function CreditApplicationDetailPage() {
 
         <SectionCollapseContext.Provider value={collapseCtx}>
         <div className="credit-form-main stack">
+          {["CBS_PENDING", "CBS_REVIEW", "CBS_DECLINED"].includes(app.status) &&
+            <CbsSettlementPanel application={app} />}
           <CreditGovernancePanel applicationId={app.id} status={app.status} />
           <ViewSection
             id="sec-client-profile"
@@ -3080,7 +3017,10 @@ export function CreditApplicationDetailPage() {
               }
             />
             <Row term="Objet du financement" value={app.purpose_type && lbl(CREDIT_LABELS.purpose_type, app.purpose_type)} />
-            <Row term="Objet de financement CBS exact" value={app.cbs_refs?.financing_object?.label ? `${app.cbs_refs.financing_object.label} (${app.cbs_refs.financing_object.cbs_code})` : "À sélectionner"} />
+            {(!localSetup || app.cbs_refs?.financing_object?.label) && <Row term="Objet de financement CBS exact" value={app.cbs_refs?.financing_object?.label ? `${app.cbs_refs.financing_object.label} (${app.cbs_refs.financing_object.cbs_code})` : "À sélectionner"} />}
+            {locallyDisbursed && <Row term="Décaissement" value="Enregistré dans FinFlow uniquement" />}
+            {executedMode === "CBS" && <Row term="Décaissement" value="Confirmé par le CBS" />}
+            {executedMode === "SIMULATED" && <Row term="Décaissement" value="Simulation de démonstration" />}
             <Row term="Niveau de risque (circuit)" value={app.risk_level ?? undefined} />
           </dl>
           {app.purpose && (
@@ -3098,7 +3038,7 @@ export function CreditApplicationDetailPage() {
           )}
           {showSetup && (
           <>
-          {app.cbs_refs && (
+          {app.cbs_refs && !localSetup && (
             <details className="subsection"><summary className="subsection-title">Informations de transmission au CBS</summary>
               <dl className="def-list two">
                 <Row
@@ -3185,8 +3125,7 @@ export function CreditApplicationDetailPage() {
                 {app.fees_breakdown.base_amount
                   ? ` (${formatMoney(app.fees_breakdown.base_amount, cur)})`
                   : ""}
-                . À la mise en place, Fin Flow envoie le{" "}
-                <strong>montant accordé</strong> ; les prélèvements relèvent du CBS. Vérifier la concordance des frais avec ses conditions avant mise en place.
+                . Le montant net après frais est indicatif. Pour un décaissement via le CBS, vérifiez la concordance des frais avec les conditions du CBS.
               </p>
               <div className="fees-breakdown">
                 <table className="table">
@@ -3232,7 +3171,7 @@ export function CreditApplicationDetailPage() {
                       {app.fees_breakdown.net_after_fees != null && (
                         <tr>
                           <td colSpan={2}>
-                            Net indicatif après frais (CBS)
+                            Net indicatif après frais
                           </td>
                           <td className="num">
                             {formatMoney(app.fees_breakdown.net_after_fees, cur)}
@@ -3441,9 +3380,9 @@ export function CreditApplicationDetailPage() {
                       />
                     </div>
                     <SuretyEngagementActions
+                      key={e.contract_id || e.id}
                       engagement={e}
                       canManage={canManageSuretyEng}
-                      canContracts={canAddContract}
                       currency={cur}
                       invalidateKeys={[
                         ["surety-engagements", id],
@@ -3614,6 +3553,7 @@ export function CreditApplicationDetailPage() {
               <Row term="Prénom" value={client?.first_name} />
               <Row term="Date de naissance" value={client?.birth_date && formatDate(client.birth_date)} />
               <Row term="Pays de naissance" value={client?.birth_country} />
+              <Row term="Ville ou commune de naissance" value={client?.birth_city} />
               <Row term="Nationalité" value={client?.nationality} />
               <Row term="Profession" value={client?.profession} />
               <Row term="Téléphone" value={client?.phone} />
@@ -3739,74 +3679,9 @@ export function CreditApplicationDetailPage() {
           </ViewSection>
           )}
 
-          {schedule && (
-          <ViewSection
-            id="sec-schedule"
-            icon={CalendarClock}
-            title="Échéancier prévisionnel"
-          >
-            <div className="metric-grid">
-              <Metric
-                label={`Échéance institution (${schedule.periodLabel})`}
-                value={formatMoney(schedule.installment, cur)}
-              />
-              <Metric label="Nombre d'échéances" value={schedule.count} />
-              <Metric label="Intérêts totaux" value={formatMoney(schedule.totalInterest, cur)} />
-              {schedule.hasSavings && (
-                <Metric label="Épargne totale" value={formatMoney(schedule.totalSavings, cur)} />
-              )}
-              <Metric label="Total à rembourser" value={formatMoney(schedule.totalRepayment, cur)} />
-            </div>
-            <p className="muted small">
-              Simulation à échéances constantes (taux annuel réparti selon la
-              périodicité) sur la base du montant{" "}
-              {app.amount_proposed ? "proposé" : "demandé"}. Les échéances tombant
-              un week-end sont reportées au lundi. L'échéancier définitif est
-              généré à la mise en place.
-            </p>
-            <button
-              className="btn btn-ghost btn-sm"
-              onClick={() => setShowSchedule((v) => !v)}
-            >
-              <CalendarClock size={15} />
-              {showSchedule
-                ? "Masquer le tableau d'amortissement"
-                : "Voir le tableau d'amortissement"}
-            </button>
-            {showSchedule && (
-              <div className="table-scroll" style={{ marginTop: 12 }}>
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>N°</th>
-                      <th>Date</th>
-                      <th className="num">Capital</th>
-                      <th className="num">Intérêt</th>
-                      {schedule.hasSavings && <th className="num">Épargne</th>}
-                      <th className="num">Montant échéance</th>
-                      <th className="num">Capital restant</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {schedule.rows.map((row) => (
-                      <tr key={row.number}>
-                        <td>{row.number}</td>
-                        <td>{formatDate(row.dueDate)}</td>
-                        <td className="num">{formatMoney(row.principal, cur)}</td>
-                        <td className="num">{formatMoney(row.interest, cur)}</td>
-                        {schedule.hasSavings && (
-                          <td className="num">{formatMoney(row.savings, cur)}</td>
-                        )}
-                        <td className="num">{formatMoney(row.total, cur)}</td>
-                        <td className="num">{formatMoney(row.balance, cur)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+          <ViewSection id="sec-schedule" icon={CalendarClock} title={app.loan_id ? "Échéancier du prêt" : "Échéancier prévisionnel"}>
+            <DossierScheduleTable applicationId={app.id} cur={cur} revision={app.updated_at ?? app.status} />
           </ViewSection>
-          )}
 
           <FieldVisitsCard appId={app.id} canAdd={canContributeVisit} />
 
@@ -3965,8 +3840,12 @@ export function CreditApplicationDetailPage() {
 
           {showContracts && (
             <ContractsSection
+              key={app.id}
               appId={app.id}
               canGenerate={canGenerateContracts}
+              canUpload={canUploadContract}
+              canViewContracts={canViewContracts}
+              canViewTemplates={canViewTemplates}
             />
           )}
 

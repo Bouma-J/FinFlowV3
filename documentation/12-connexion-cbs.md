@@ -10,7 +10,7 @@ Guide complet pour **configurer**, **tester** et **étendre** l’intégration F
 
 | Règle | Détail |
 |-------|--------|
-| 1 connecteur actif / filiale | `resolve_active_connector(tenant_id)` prend le connecteur `is_active=True` le plus récemment mis à jour |
+| 1 connecteur actif / filiale | Les opérations CBS utilisent l’unique connecteur actif. Si aucun ou plusieurs connecteurs sont actifs, le routage est suspendu. |
 | Isolation | Le connecteur est `TenantScoped` : une filiale ne voit / n’utilise que le sien |
 | Orchestration commune | Idempotence, journal `IntegrationLog`, retries — indépendants du protocole |
 | Adaptateur | `get_adapter(connector)` choisit `SimulatedAdapter` en mode `LOCAL` et `RestAdapter` en mode `CBS` (protocole REST configuré) |
@@ -63,12 +63,15 @@ Sans matricule / référence prêt, les contrôles CBS lèvent une erreur explic
 | Timeout (s) | Défaut `30` |
 | Tentatives max | Défaut `3` (échecs → `RETRY` puis `FAILED`) |
 | Auth username / password | Stockés dans `auth_config` (write-only côté API) |
+| Création des clients | Recherche par code CBS ou saisie manuelle, ou saisie manuelle uniquement |
+| Mode de décaissement | Enregistrement du prêt dans FinFlow uniquement, ou transmission au CBS. Ce choix est indépendant de la création des clients. |
 | Simulation prêt soldé | Pilotage démo `mapping_rules.simulate` |
 | Simulation encours client | Montant défaut pour `GET_CLIENT_OUTSTANDING` |
 
-4. Un seul connecteur doit être **actif** pour la filiale en exploitation (désactiver les anciens).
+4. Pour changer de destination, préparez le nouveau connecteur inactif. Vérifiez le journal des transmissions de crédit en cours, désactivez l’ancien connecteur puis activez le nouveau. Actualisez les contrôles et l’autorisation du dossier avant un nouvel envoi.
+5. Si une filiale possède déjà plusieurs connecteurs actifs, tous restent visibles. Désactivez ceux qui ne doivent plus servir. La recherche de client par code et les transmissions reprennent lorsqu’un seul connecteur actif est configuré. La création manuelle d’un client reste accessible pendant la correction.
 
-**Seed démo** (`SEED_DEMO=1`) crée déjà `CBS Filiale 01` (REST, URL fictive).
+Le seed explicite de démonstration (`SEED_DEMO=1`) prépare `CBS Filiale 01` avec une URL fictive. En présence d’un routage personnalisé, le profil de démonstration est créé inactif. Le bootstrap post-déploiement conserve les connecteurs et les modes choisis par la filiale.
 
 ---
 
@@ -198,7 +201,7 @@ Constantes : `OP_*` dans `services.py`.
 
 ### 5.1 Mise en place — `SUBMIT_CREDIT` (Perfect `POST …/crd/simple`)
 
-Après validation du dossier, l’action **Mettre en place / Valider la mise en place** appelle le CBS **avant** de créer le prêt local.
+Lorsque la filiale choisit **Transmettre le décaissement au CBS**, l’agent habilité transmet le dossier après le contrôle final et l’autorisation. FinFlow crée le prêt et son échéancier après la réponse positive du CBS.
 
 | Élément | Détail |
 |---------|--------|
@@ -218,7 +221,7 @@ Après validation du dossier, l’action **Mettre en place / Valider la mise en 
 | `codeAdherent` / `numManuel` / `numPieceIdentite` | `client.cbs_client_id` / `cbs_account_number` / `national_id` (au moins un) |
 | `idPeriodicite` | `MONTHLY` → `MENSUEL`, etc. |
 | `taux` | taux dossier / produit |
-| `nombreEcheance` | durée × périodicité |
+| `nombreEcheance` | Nombre de périodes contractuelles. Pour un paiement unique au terme (`BULLET`), la filiale doit d’abord confirmer en recette que Perfect utilise ce champ pour déterminer la durée et interprète le mécanisme comme un seul paiement. |
 | `idObjetFinancement` | `purpose_type` mappé (ex. `CONSUMPTION` → `CONSOMMATION`) |
 | `idGestionnaire` | `mapping_rules.disbursement.defaults.idGestionnaire` |
 | `idProduitCrd` | `product.cbs_product_code`, saisi manuellement dans le produit local (aucun endpoint de catalogue produit crédit n’est disponible dans le CBS testé) |
@@ -226,12 +229,13 @@ Après validation du dossier, l’action **Mettre en place / Valider la mise en 
 | `montantDemande` | montant de référence (accordé) |
 | `codeDevise` | devise dossier |
 
-**Modes** (`mapping_rules.disbursement.mode`) :
+Le réglage **Mode de décaissement** se trouve dans **Administration → Connecteurs CBS**. Sa valeur est conservée dans `mapping_rules.disbursement.execution_mode`.
 
-- `LOCAL` — simulation (démo / UAT) via `SimulatedAdapter` ; aucun HTTP Perfect
-- `CBS` — appel REST réel (`RestAdapter._crd_simple`)
-
-Échec CBS (`responseCode` ≥ 400, ex. limite insuffisante) → la mise en place est **bloqué** (pas de prêt local).
+| Choix | Effet sur le dossier autorisé |
+|---|---|
+| `LOCAL` | L’agent enregistre le prêt et l’échéancier dans FinFlow. Cette action ne transfère pas de fonds et ne crée aucune référence CBS. |
+| `CBS` | FinFlow envoie le dossier au CBS par REST. Un refus ou une indisponibilité bloque la création du prêt. |
+| Réglage historique | En l’absence de choix explicite, le connecteur conserve son fonctionnement antérieur. La simulation reste réservée aux environnements de démonstration et de test. |
 
 Références CBS stockées sur `Loan` : `cbs_external_id`, `cbs_demande_number`, `cbs_demande_ref`, `cbs_contract_number`, `cbs_disbursement_status`, `core_banking_reference`.
 
@@ -248,6 +252,7 @@ Exemple `mapping_rules` (défauts Perfect — `perfect_defaults.py`) :
   },
   "disbursement": {
     "mode": "CBS",
+    "execution_mode": "CBS",
     "callback_secret": "optionnel",
     "defaults": {
       "idPointService": "PS01",

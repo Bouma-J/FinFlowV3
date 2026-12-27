@@ -5,10 +5,12 @@ from datetime import date
 from decimal import Decimal
 
 from django.core.serializers.json import DjangoJSONEncoder
+from django.db import transaction
 from django.contrib.contenttypes.models import ContentType
 from django.utils import timezone
 
 from apps.workflow.services import WorkflowError
+from .models import FinancialAnalysis
 
 
 def plain(value):
@@ -22,11 +24,12 @@ def snapshot(application):
 
     ct = ContentType.objects.get_for_model(application)
     cycle = latest_credit_cycle(application)
-    reference = application.financial_analyses.filter(is_reference=True).first()
+    reference = FinancialAnalysis.reference_for(application)
     application_data = application.__class__.all_tenants.filter(pk=application.pk).values().get()
     application_data.pop("approval_snapshot", None)
     application_data.pop("setup_review", None)
     application_data.pop("setup_authorization", None)
+    application_data.pop("cbs_settlement", None)
     result = {
         "captured_at": timezone.now(),
         "application": application_data,
@@ -64,7 +67,7 @@ def snapshot(application):
         application=application, task__instance=cycle,
     ).values(
         "id", "task_id", "description", "stage", "status", "due_date",
-        "expected_evidence", "responsible_id", "issued_by_id", "issued_at",
+        "expected_evidence", "evidence_required", "evidence_version", "responsible_id", "issued_by_id", "issued_at",
         "lifted_by_id", "lifted_at", "lift_comment", "validated_by_id", "validated_at",
         "validation_comment", "evidence_document_id", "evidence_document__version",
         "evidence_document__sha256",
@@ -94,7 +97,7 @@ def fingerprint(application):
     if (application.configuration_snapshot or {}).get("schema_version", 1) >= 3:
         from .pricing import quote_pricing
         data["pricing_quote"] = quote_pricing(application)
-    reference = application.financial_analyses.filter(is_reference=True).first()
+    reference = FinancialAnalysis.reference_for(application)
     if reference:
         data["analysis"] = reference.__class__.all_tenants.filter(pk=reference.pk).values().get()
         for key in ("updated_at", "created_at", "new_installment", "repayment_capacity", "debt_ratio", "dscr", "debt_ratio_stress", "dscr_stress", "guarantee_coverage", "internal_score", "score_breakdown"):
@@ -104,10 +107,13 @@ def fingerprint(application):
     return hashlib.sha256(json.dumps(plain(data), sort_keys=True).encode()).hexdigest()
 
 
+@transaction.atomic
 def freeze_approval(application):
+    from apps.contracts.requirements import freeze_requirements
     from .collateral import build_collateral_summary
 
     application.approval_snapshot = snapshot(application)
+    application.approval_snapshot["required_contract_revisions"] = freeze_requirements(application)
     application.approval_snapshot["retained_guarantees"] = {
         row["id"]: row["retained_value"] for row in build_collateral_summary(application)["guarantees"]
     }
@@ -120,20 +126,36 @@ def freeze_approval(application):
     application.save(update_fields=["approval_snapshot", "approval_fingerprint", "setup_review", "setup_authorization", "updated_at"])
 
 
+def checklist_documents(application):
+    from apps.documents.models import Document
+    return Document.all_tenants.filter(
+        tenant_id=application.tenant_id, content_type=ContentType.objects.get_for_model(application),
+        object_id=application.pk, is_deleted=False,
+    ).exclude(file="").select_related("category")
+
+
+def checklist_labels(doc):
+    return {value.strip().casefold() for value in (doc.name, doc.category.label, doc.category.code)}
+
+
+def checklist_document_status(doc, policy):
+    from apps.documents.verification import independent_verifier
+    if doc.expiry_date and doc.expiry_date < timezone.localdate():
+        return "Expirée"
+    if (doc.verification_status == "VERIFIED" and policy.require_independent_document_verifier
+            and not independent_verifier(doc, doc.verified_by_id)):
+        return "Visa indépendant requis"
+    return {"VERIFIED": "Vérifiée", "REJECTED": "Rejetée"}.get(doc.verification_status, "À vérifier")
+
+
 def verified_checklist(application):
     """Exige des documents GED réels, vérifiés, non expirés et de la filiale."""
-    from apps.documents.models import Document
     from apps.catalog.models import ChecklistItem
+    from .instruction_policy import get_instruction_policy
 
-    ct = ContentType.objects.get_for_model(application)
-    documents = Document.all_tenants.filter(
-        tenant_id=application.tenant_id, content_type=ct, object_id=application.pk,
-        verification_status="VERIFIED", is_deleted=False,
-    ).exclude(file="")
-    documents = documents.filter(expiry_date__isnull=True) | documents.filter(expiry_date__gte=date.today())
-    matched = {str(d.category.code).casefold() for d in documents.select_related("category")}
-    matched.update(str(d.category.label).casefold() for d in documents.select_related("category"))
-    matched.update(str(d.name).casefold() for d in documents)
+    policy = get_instruction_policy(application.tenant_id, application=application)
+    matched = {label for doc in checklist_documents(application)
+               if checklist_document_status(doc, policy) == "Vérifiée" for label in checklist_labels(doc)}
     missing = [item.label for item in ChecklistItem.objects.filter(product=application.product, is_mandatory=True)
                if item.label.strip().casefold() not in matched]
     return missing
@@ -145,6 +167,12 @@ def setup_checks(application):
 
     policy = get_instruction_policy(application.tenant_id, application=application)
     failures = rule_failures(assess_rules(application), "SETUP")
+    from apps.workflow.services import unproven_setup_conditions
+    invalid_conditions = unproven_setup_conditions(application, policy)
+    if invalid_conditions:
+        failures.append("Réexaminez les réserves dont la preuve obligatoire est absente ou devenue invalide : " + ", ".join(invalid_conditions) + ".")
+    if not application.client.is_active:
+        failures.append("Le client est inactif. La mise en place est suspendue.")
     from apps.catalog.cbs_mapping import resolve_application_cbs
 
     cbs = resolve_application_cbs(application)
@@ -220,7 +248,7 @@ def setup_checks(application):
             failures.append("Un engagement de caution de l'accord a été retiré, remplacé ou réduit : réexaminer le dossier.")
             break
     if policy.max_analysis_age_days:
-        ref = application.financial_analyses.filter(is_reference=True).first()
+        ref = FinancialAnalysis.reference_for(application)
         if ref is None or ref.analysis_date is None or (date.today() - ref.analysis_date).days > policy.max_analysis_age_days:
             failures.append("L'analyse financière doit être actualisée.")
     if application.has_credit_insurance:

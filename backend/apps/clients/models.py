@@ -82,6 +82,8 @@ class Client(TenantScopedModel, AuthoredModel):
     last_name = models.CharField("nom", max_length=100, blank=True)
     birth_date = models.DateField("date de naissance", null=True, blank=True)
     birth_country = models.CharField("pays de naissance", max_length=100, blank=True)
+    birth_city = models.CharField("ville ou commune de naissance", max_length=100, blank=True)
+    cbs_birth_place = models.TextField("lieu de naissance déclaré par le CBS", blank=True)
     country = models.CharField("pays", max_length=100, blank=True)
     marital_status = models.CharField(
         "situation matrimoniale", max_length=15,
@@ -141,6 +143,9 @@ class Client(TenantScopedModel, AuthoredModel):
         "statut juridique", max_length=20, choices=LegalForm.choices, blank=True
     )
     ifu = models.CharField("numéro IFU", max_length=50, blank=True)
+    ninea = models.CharField("numéro NINEA", max_length=50, blank=True)
+    incorporation_date = models.DateField("date de constitution", null=True, blank=True)
+    signing_mandates = models.JSONField("mandats de signature", default=list, blank=True)
     rccm = models.CharField("numéro RCCM", max_length=50, blank=True)
     ifu_scan = models.FileField(
         "scan IFU", upload_to=client_file_path, max_length=255, blank=True
