@@ -35,6 +35,7 @@ import { useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { api } from "@/api/client";
+import { ClientControls } from "@/components/ClientControls";
 import { apiErrorMessage } from "@/utils/apiError";
 import {
   CLIENT_LABELS,
@@ -156,10 +157,11 @@ function CbsFieldsBlock({ client: c }: { client: Client }) {
           term="Limite de crédit CBS"
           value={
             c.cbs_credit_limit != null && c.cbs_credit_limit !== ""
-              ? formatMoney(c.cbs_credit_limit)
+              ? formatMoney(c.cbs_credit_limit, c.cbs_limit_currency || "devise à confirmer")
               : undefined
           }
         />
+        <Row term="Date du plafond CBS" value={c.cbs_limit_as_of ? formatDate(c.cbs_limit_as_of) : undefined} />
         <Row term="Adhérent valide CBS" value={estValide} />
         <Row term="Identifiant externe CBS" value={c.cbs_external_id} />
         <Row term="Id profession CBS" value={c.cbs_profession_id} />
@@ -790,6 +792,10 @@ export function ClientDetailPage() {
     );
   }
 
+  if (c.kyc_status === undefined) {
+    return <Card title={c.display_name}><p>Matricule {c.reference} · {label(CLIENT_LABELS.client_type, c.client_type)}</p><p>La fiche détaillée relève du périmètre de l’agence gestionnaire.</p><Link to="/clients">Retour aux clients</Link></Card>;
+  }
+
   const isCorporate = c.client_type === "CORPORATE";
   const isLegalEntity =
     c.client_type === "CORPORATE" || c.client_type === "PROFESSIONAL";
@@ -1113,6 +1119,8 @@ export function ClientDetailPage() {
         )}
       </div>
 
+      {hasPerm(user, "clients.validate_client_kyc") && <ClientControls key={c.id} client={c} canWrite={canReview}
+        canReadProof={hasPerm(user, "documents.view_document")} canReadCredit={hasPerm(user, "credits.view_creditapplication")} refresh={() => refetch()} />}
       <ClientPortfolio client={c} />
 
       {/* Historique des interventions — section discrète */}

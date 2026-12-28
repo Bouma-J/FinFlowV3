@@ -127,6 +127,10 @@ L’e-mail est **obligatoire** à la création.
 Configurer l’e-mail **par filiale** : Administration → **Alertes e-mail** (SMTP + expéditeur).  
 Détail : [`05-configuration.md` §6](05-configuration.md).
 
+### Alertes de circuit et reprise
+
+La filiale règle séparément les courriels d’ouverture d’étape, d’approbation, de rejet et de renvoi pour correction. Pour une ouverture ou une décision, le journal affiche le nombre d’envois tentés et la date de reprise prévue. Une erreur de livraison transitoire confirmée ouvre au maximum deux nouvelles tentatives. Les droits et destinataires sont revérifiés à chaque tentative. Lorsque la réponse SMTP laisse la remise incertaine, l’exploitation peut vérifier le journal du serveur de courrier.
+
 ## 4. Quotas GED
 
 Sur chaque filiale :
@@ -135,6 +139,12 @@ Sur chaque filiale :
 
 Un upload qui dépasserait le quota est **refusé**.  
 Augmenter le quota via API tenants / admin.
+
+### Suivi des renouvellements
+
+Dans **GED → Pièces à renouveler**, les gestionnaires consultent les échéances de leur périmètre et prennent en charge les pièces à traiter. La liste quotidienne privilégie les pièces obligatoires de la liste du produit et comprend les catégories soumises au suivi d’expiration. Le déposant est proposé lorsqu’il est toujours habilité. Une pièce sans responsable est disponible à la prise en charge.
+
+La clôture associe une nouvelle preuve vérifiée du même dossier et portant une date ultérieure. Pour la pièce source mise à jour, le traitement quotidien vérifie également le changement de contenu. Le préavis initial et l’intervalle des rappels se règlent dans **Administration → Alertes e-mail → Renouvellements GED**. Un intervalle de zéro conserve la liste et désactive ses rappels par courriel.
 
 ## 5. Audit
 
@@ -161,3 +171,14 @@ Accès réservé aux comptes `is_staff` / superuser.
 
 Permettent de transférer temporairement les pouvoirs d’un valideur à un collègue (congés, absence).  
 Configurer via API `/delegations/` ou écran admin utilisateurs selon droits.
+### Visa des droits financiers et des connexions CBS
+
+Dans la filiale active, les écrans **Rôles & droits**, **Utilisateurs** et **Connecteurs Core Banking** affichent les demandes de visa. Une modification matérielle des pouvoirs financiers ou du routage d’un connecteur actif prend effet à son approbation. Le demandeur voit le statut en attente. Une création de compte ordinaire peut être suivie d’une demande d’affectation du rôle sensible.
+
+Le valideur doit disposer du droit de consultation des demandes, du visa `accounts.approve_sensitivechange` et du droit de gestion correspondant. Il intervient sous un autre compte. Pour une affectation, le bénéficiaire ne peut pas viser sa propre demande. Un rôle attribué au valideur requiert lui aussi un autre signataire. La proposition présente la destination et les opérations concernées. Les identifiants secrets restent masqués. Si l’état a changé, le valideur refuse la demande périmée et le gestionnaire soumet une nouvelle proposition.
+
+La **revue périodique des habilitations**, dans **Rôles & droits**, fige les comptes de la filiale dotés des pouvoirs financiers suivis, les rôles, droits directs et périmètres d’agence. Le préparateur renseigne une référence et la date de la prochaine revue. Le second utilisateur valide la photographie ou la renvoie pour correction. Les comptes techniques et d’administration transversale du Groupe sont à contrôler dans la revue Groupe. Les accès d’amorçage et les interventions directes d’exploitation relèvent des procédures d’administration du Groupe.
+
+### Conservation d’une pièce en cas de litige
+
+Dans la GED, le détenteur de `documents.hold_document` peut geler une pièce puis lever le gel avec un motif. La durée de conservation après retrait se règle par catégorie. Un champ vide applique le délai général et la valeur zéro impose une conservation sans purge automatique. Un justificatif déjà utilisé pour une décision ou un mouvement reste consultable dans sa version d’origine. Une correction se dépose sur une nouvelle pièce. Le journal conserve les changements de gel et les événements liés pendant le gel.

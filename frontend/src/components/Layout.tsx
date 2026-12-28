@@ -121,6 +121,8 @@ const NAV_ITEMS: NavItem[] = [
     icon: Banknote,
     anyOf: PERM_CREDITS,
   },
+  { to: "/reclamations", label: "Réclamations clients", icon: ClipboardCheck,
+    anyOf: ["customer_care.view_complaint", "customer_care.view_complaintpolicy"] },
   {
     to: "/recouvrement",
     label: "Recouvrement",

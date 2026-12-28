@@ -60,6 +60,7 @@ export function GuaranteeEditPage() {
         guaranteeId={guarantee.id}
         initial={guarantee}
         loanAmount={loanAmount}
+            loanCurrency={app?.currency}
         backTo={`/garanties/${id}`}
         onSaved={() => navigate(`/garanties/${id}`)}
       />

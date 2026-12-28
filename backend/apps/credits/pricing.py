@@ -9,16 +9,29 @@ def money(value):
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def quote_pricing(application, *, configuration=None, manual_fees=None):
+def quote_pricing(application, *, configuration=None, manual_fees=None, as_of=None):
+    from django.utils import timezone
     from apps.configuration.services import application_configuration
+    from .regulated_offer import priced_offer
+    configuration = configuration or application_configuration(application)
+    quote = _tariff_quote(application, configuration, manual_fees)
+    rule = configuration["pricing"]["tariff"].get("regulated_offer")
+    if rule is not None:
+        quote["regulated_offer_enabled"] = True
+        try:
+            offer = priced_offer(application, configuration, quote, rule, as_of or timezone.localdate())
+            quote["regulated_offer"] = offer
+            if not offer["within_cap"]:
+                quote["failures"].append("Le taux effectif global dépasse le taux de l’usure applicable.")
+        except (ValueError, ArithmeticError) as exc:
+            quote["failures"].append(f"Offre TEG à compléter : {exc}")
+    return quote
+
+
+def _tariff_quote(application, configuration, manual_fees):
     from apps.configuration.pricing_catalog import RATE_FIELDS
     from .fees import build_legacy_fees_breakdown
 
-    configuration = (
-        configuration
-        if configuration is not None
-        else application_configuration(application)
-    )
     pricing = configuration["pricing"]
     tariff, defaults = pricing["tariff"], pricing["product_defaults"]
     configured = tariff["engine"] == "CONFIGURED"
@@ -281,8 +294,9 @@ def simulation_pricing(data, user):
         status="DRAFT",
         amount_requested=data["amount"],
         duration_months=data["months"],
-        product=product,
-        interest_rate=data.get("annual_rate"),
+        product=product, tenant_id=get_current_tenant_id(), periodicity=data.get("periodicity", "MONTHLY"),
+        repayment_mechanism=data.get("mechanism") or "DEGRESSIVE", first_due_date=data.get("first_due_date"),
+        insurance_premium=data.get("insurance_premium"), interest_rate=data.get("annual_rate"),
         fees_rate=data.get("fees_rate"),
         mandatory_savings_rate=data.get("savings_rate"),
         currency=data.get("currency") or (product.currency if product else "XOF"),
@@ -298,7 +312,7 @@ def simulation_pricing(data, user):
     quote = quote_pricing(
         application,
         configuration=configuration,
-        manual_fees=data.get("extra_fees") or [],
+        manual_fees=data.get("extra_fees") or [], as_of=data.get("simulation_date"),
     )
     if quote["failures"]:
         raise ValidationError({"pricing": quote["failures"]})

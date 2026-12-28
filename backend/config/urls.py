@@ -19,7 +19,7 @@ from apps.accounts.auth_views import (
 )
 from apps.common.async_tasks import AsyncTaskStatusView
 from apps.accounts.admin_session_views import admin_reauthenticate, admin_session_confirmed, admin_session_state
-from apps.common.health import HealthView, MetricsView, OpsStatusView
+from apps.common.health import HealthView, LivenessView, MetricsView, OpsStatusView
 
 api_v1 = [
     path("auth/token/", ThrottledTokenObtainPairView.as_view(), name="token_obtain_pair"),
@@ -31,6 +31,7 @@ api_v1 = [
     path("auth/mfa/confirm/", MfaConfirmView.as_view(), name="mfa_confirm"),
     path("auth/mfa/disable/", MfaDisableView.as_view(), name="mfa_disable"),
     path("health/", HealthView.as_view(), name="health"),
+    path("health/live/", LivenessView.as_view(), name="health-live"),
     path("metrics/", MetricsView.as_view(), name="metrics"),
     path("ops/status/", OpsStatusView.as_view(), name="ops-status"),
     path(
@@ -50,6 +51,7 @@ api_v1 = [
     path("", include("apps.contracts.urls")),
     path("", include("apps.corebanking.urls")),
     path("", include("apps.collections.urls")),
+    path("", include("apps.customer_care.urls")),
     path("", include("apps.audit.urls")),
     path("", include("apps.reporting.urls")),
     path("", include("apps.notifications.urls")),

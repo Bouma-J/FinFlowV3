@@ -6,6 +6,9 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "@/api/client";
 import type { Paginated } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
+import { hasPerm } from "@/auth/permissions";
+import { LocalLoanStatementForm } from "@/components/LocalLoanStatementForm";
+import { LocalFundingPanel } from "@/components/LocalFundingPanel";
 import { PERM_COLLECTIONS, PERM_CREDITS } from "@/auth/routePerms";
 import { PermLink } from "@/components/PermLink";
 import {
@@ -46,6 +49,9 @@ type LoanRow = {
   core_banking_reference: string;
   cbs_contract_number: string;
   cbs_disbursement_status: string;
+  last_local_statement_on?: string | null;
+  local_statement_applicable?: boolean;
+  local_funding_verified?: boolean;
   collection_case_id?: string | null;
   collection_stage_display?: string;
 };
@@ -69,6 +75,11 @@ export function LoansPage() {
   const [page, setPage] = useState(1);
   const [status, setStatus] = useState(() => searchParams.get("status") ?? "");
   const [search, setSearch] = useState("");
+  const [missingStatement, setMissingStatement] = useState(() => searchParams.get("local_funding") || "");
+  const [currency, setCurrency] = useState(() => searchParams.get("currency") || "");
+  const [fundingLoan, setFundingLoan] = useState<{ row:LoanRow; scope:typeof activeTenant } | null>(null);
+  const [selectedLoan, setSelectedLoan] = useState<{ row: LoanRow; scope: typeof activeTenant } | null>(null);
+  const [notice, setNotice] = useState("");
   const [product, setProduct] = useState("");
   const [agency, setAgency] = useState("");
   const [gestionnaire, setGestionnaire] = useState("");
@@ -95,6 +106,8 @@ export function LoansPage() {
       gestionnaire,
       disbursedAfter,
       disbursedBefore,
+      missingStatement,
+      currency,
       clientFilter,
     ],
     queryFn: async () =>
@@ -106,11 +119,13 @@ export function LoansPage() {
             ...(status ? { status } : {}),
             ...(search.trim() ? { search: search.trim() } : {}),
             ...(product ? { product } : {}),
+            ...(currency ? { currency } : {}),
             ...(agency ? { agency } : {}),
             ...(gestionnaire ? { gestionnaire } : {}),
             ...(disbursedAfter ? { disbursed_after: disbursedAfter } : {}),
             ...(disbursedBefore ? { disbursed_before: disbursedBefore } : {}),
             ...(clientFilter ? { client: clientFilter } : {}),
+            ...(missingStatement === "missing" ? {local_observation:"missing"} : missingStatement ? {local_funding:missingStatement} : {}),
           },
         })
       ).data,
@@ -126,6 +141,16 @@ export function LoansPage() {
           subtitle="Prêts mis en place et références CBS"
         />
         {needsTenant && <TenantScopeNotice />}
+        {notice && <p role="status">{notice}</p>}
+        {fundingLoan && fundingLoan.scope === activeTenant && <LocalFundingPanel key={fundingLoan.row.id} loan={fundingLoan.row}
+          canPost={hasPerm(user,"collections.reconcile_financialposting") && hasPerm(user,"documents.view_document")} close={() => setFundingLoan(null)} />}
+        {selectedLoan && selectedLoan.scope === activeTenant && <LocalLoanStatementForm key={selectedLoan.row.id}
+          canRead={hasPerm(user, "collections.view_repayment")}
+          canPost={selectedLoan.row.status === "ACTIVE" && hasPerm(user, "collections.add_repayment") && hasPerm(user, "documents.view_document")}
+          loan={selectedLoan.row} close={() => setSelectedLoan(null)} onSaved={() => {
+            setNotice("Relevé rapproché. La situation du prêt a été actualisée.");
+            setSelectedLoan(null);
+          }} />}
 
         <ListFilters
           search={
@@ -143,6 +168,8 @@ export function LoansPage() {
             agency,
             disbursedAfter,
             disbursedBefore,
+            missingStatement,
+            currency,
             clientFilter,
           )}
           onReset={() => {
@@ -153,6 +180,8 @@ export function LoansPage() {
             setAgency("");
             setDisbursedAfter("");
             setDisbursedBefore("");
+            setMissingStatement("");
+            setCurrency("");
             setPage(1);
             if (clientFilter) clearClientFilter();
           }}
@@ -171,6 +200,17 @@ export function LoansPage() {
             </FilterSelect>
           </FilterField>
           <ProductFilter value={product} onChange={setFilter(setProduct)} />
+          <FilterField label="Devise" active={!!currency}>
+            <input value={currency} maxLength={3} placeholder="Code ISO" onChange={e => setFilter(setCurrency)(e.target.value.toUpperCase())} />
+          </FilterField>
+          <FilterField label="Rapprochement local" active={!!missingStatement}>
+            <FilterSelect value={missingStatement} onChange={setFilter(setMissingStatement)}>
+              <option value="">Tous les prêts</option>
+              <option value="missing">Prêts locaux sans arrêté du jour</option>
+              <option value="pending">Versement initial local à rapprocher</option>
+              <option value="reconciled">Versement initial local rapproché</option>
+            </FilterSelect>
+          </FilterField>
           <AgencyFilter value={agency} onChange={setFilter(setAgency)} />
           <FilterField label="Mis en place du" active={!!disbursedAfter}>
             <input
@@ -248,6 +288,17 @@ export function LoansPage() {
                           loan.core_banking_reference ||
                           loan.cbs_disbursement_status ||
                           "—"}
+                        {loan.local_statement_applicable && <>
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={event => {
+                            event.stopPropagation(); setFundingLoan({row:loan,scope:activeTenant});
+                          }}>{loan.local_funding_verified ? "Versement initial rapproché" : "Versement initial à rapprocher"}</button>
+                          <div>{loan.last_local_statement_on ? `Dernier arrêté du ${formatDate(loan.last_local_statement_on)}` : "Situation inconnue"}</div>
+                          {(hasPerm(user, "collections.view_repayment") || (loan.status === "ACTIVE" && hasPerm(user, "collections.add_repayment") && hasPerm(user, "documents.view_document"))) &&
+                            <button type="button" className="btn btn-ghost btn-sm" onClick={event => {
+                              event.stopPropagation(); setNotice(""); setSelectedLoan({ row: loan, scope: activeTenant });
+                            }}>{loan.status === "ACTIVE" && hasPerm(user, "collections.add_repayment") && hasPerm(user, "documents.view_document")
+                              ? "Rapprocher un relevé" : "Consulter les relevés"}</button>}
+                        </>}
                       </td>
                       <td>
                         {loan.collection_case_id ? (

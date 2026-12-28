@@ -9,6 +9,7 @@ from apps.common.permissions import is_configuration_administrator
 from .models import Delegation, MfaMethod, TenantRole, User
 from .capabilities import CAPABILITIES, group_capabilities, validate_capability_combination
 from .services import validate_account_roles
+from .sensitive_changes import sensitive_assignment, sensitive_ids, sensitive_role_change
 
 
 class UserRoleValidationMixin:
@@ -20,6 +21,16 @@ class UserRoleValidationMixin:
             validate_account_roles(tenant.pk if tenant else None, groups)
         except ValueError as exc:
             raise forms.ValidationError(str(exc)) from exc
+        if "groups" in data and sensitive_assignment(
+            self.instance.groups.values_list("pk", flat=True) if self.instance and not self.instance._state.adding else [],
+            [g.pk for g in groups],
+        ):
+            raise forms.ValidationError("Soumettez l’affectation de ces pouvoirs dans la gestion des utilisateurs FinFlow.")
+        if "user_permissions" in data and sensitive_role_change(
+            self.instance.user_permissions.values_list("pk", flat=True) if not self.instance._state.adding else [],
+            [p.pk for p in data["user_permissions"]],
+        ):
+            raise forms.ValidationError("Les pouvoirs financiers sensibles doivent être attribués via un rôle visé.")
         return data
 
 
@@ -54,6 +65,9 @@ class BusinessGroupForm(forms.ModelForm):
                     validate_capability_combination(combined)
         except ValueError as exc:
             raise forms.ValidationError(str(exc)) from exc
+        before = self.instance.permissions.values_list("pk", flat=True) if self.instance.pk else []
+        if sensitive_role_change(before, [p.pk for p in permissions]):
+            raise forms.ValidationError("Soumettez la modification des pouvoirs dans la gestion des rôles FinFlow.")
         return permissions
 
 
@@ -64,6 +78,10 @@ if admin.site.is_registered(Group):
 @admin.register(Group)
 class BusinessGroupAdmin(BaseGroupAdmin):
     form = BusinessGroupForm
+
+    def has_delete_permission(self, request, obj=None):
+        return bool(obj and not obj.permissions.filter(pk__in=sensitive_ids()).exists()
+                    and super().has_delete_permission(request, obj))
 
     def get_readonly_fields(self, request, obj=None):
         # L'intitulé libre est TenantRole.name. Le nom du groupe technique
@@ -78,6 +96,10 @@ class TenantRoleAdmin(admin.ModelAdmin):
     list_display = ["name", "tenant", "group", "created_at"]
     list_filter = ["tenant"]
     readonly_fields = ["pack_code"]
+
+    def has_delete_permission(self, request, obj=None):
+        return bool(obj and not obj.group.permissions.filter(pk__in=sensitive_ids()).exists()
+                    and super().has_delete_permission(request, obj))
 
     def has_add_permission(self, request):
         # Le service crée ensemble rôle et groupe, avec l'audit associé.

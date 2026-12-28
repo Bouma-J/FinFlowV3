@@ -40,6 +40,7 @@ _COPY_FIELDS = [
     "prior_lien_amount",
     "lien_valuation_basis",
     "realization_costs",
+    "valuation_currency",
     "owner_last_name",
     "owner_first_name",
     "owner_marital_status",
@@ -120,7 +121,7 @@ def renewable_guarantees_for_application(application: CreditApplication, *, user
 
     candidates = (
         Guarantee.objects.filter(client_id=application.client_id, tenant_id=application.tenant_id,
-            status=Guarantee.Status.ACTIVE,
+            status=Guarantee.Status.ACTIVE, valuation_currency=application.currency,
         )
         .exclude(application_id=application.pk)
         .exclude(id__in=already_renewed_ids)
@@ -180,6 +181,8 @@ def renew_guarantee(
         raise RenewalError(
             "La garantie n'appartient pas à la même filiale que le dossier."
         )
+    if source.valuation_currency != application.currency or source.guarantee_type == Guarantee.GuaranteeType.DATION:
+        raise RenewalError("La reconduction exige un bien en garantie valorisé dans la devise du nouveau dossier.")
     if source.status != Guarantee.Status.ACTIVE:
         raise RenewalError(
             "Seule une garantie active (sans main levée) peut être reconduite."

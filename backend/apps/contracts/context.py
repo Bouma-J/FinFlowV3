@@ -82,6 +82,7 @@ def _signatory_context(party, ids, *, prefix="", field="signatory_ids"):
     modes = {"INDIVIDUAL": "Individuelle", "JOINT": "Conjointe"}
     return {
         prefix + "signataires": [{
+            "mandat_id": row["id"],
             "nom_complet": row["name"], "qualite": row["position"],
             "reference_pouvoir": row["reference"],
             "debut_pouvoir": fmt_date(date.fromisoformat(row["valid_from"])),
@@ -249,6 +250,13 @@ VARIABLE_CATALOG = [
         ("taux", "Taux d'intérêt (%)"),
         ("frais_dossier", "Frais de dossier (%)"),
         ("frais_total", "Total des frais, taxes sur frais comprises"),
+        ("teg_annuel", "Taux effectif global annuel de l’offre qualifiée (%)"),
+        ("teg_periode", "Taux de période de l’offre (%)"),
+        ("teg_unite", "Période unitaire du TEG"),
+        ("teg_plafond", "Plafond annuel applicable (%)"),
+        ("offre_net_verse", "Net proposé après prélèvement des frais et taxes"),
+        ("offre_date_financement", "Date de mise à disposition retenue pour les flux"),
+        ("offre_flux", "Flux datés du TEG (date, outgoing, returned_savings, for_rate)"),
         ("taxes_frais_total", "Total des taxes sur les frais configurés"),
         ("frais_detail", "Liste des frais : label, amount, tax_amount"),
         ("taux_epargne", "Taux d'épargne obligatoire (%)"),
@@ -337,6 +345,7 @@ VARIABLE_CATALOG = [
         ("garantie_description", "Description"),
         ("garantie_reference", "Référence"),
         ("garantie_statut", "Statut de la garantie"),
+        ("garantie_devise", "Devise des montants de la garantie"),
         ("garantie_valeur", "Valeur actualisée"),
         ("garantie_valeur_expertise", "Valeur d'expertise"),
         ("garantie_valeur_consideree", "Valeur à considérer"),
@@ -716,6 +725,13 @@ def build_context(
     ctx["taux"] = fmt_money(rate) if rate is not None else ""
     ctx["frais_dossier"] = fmt_money(Decimal(pricing["rates"]["fees_rate"]))
     ctx["tarification"] = pricing
+    offer = pricing.get("regulated_offer") or {}
+    ctx.update({
+        "teg_annuel": offer.get("annual_pct", ""), "teg_periode": offer.get("period_pct", ""),
+        "teg_unite": offer.get("unit", ""), "teg_plafond": offer.get("cap_pct", ""),
+        "offre_net_verse": offer.get("net_received", ""), "offre_date_financement": offer.get("as_of",""),
+        "offre_flux": offer.get("flows", []),
+    })
     ctx["frais_detail"] = pricing["fees"]["lines"]
     ctx["frais_total"] = fmt_money(Decimal(pricing["fees"]["total"] or "0"))
     ctx["taxes_frais_total"] = fmt_money(Decimal(pricing["fees"].get("total_taxes") or "0"))
@@ -865,7 +881,8 @@ def build_context(
             "description": g.description or "",
             "proprietaires": g.owners or "",
             **_guarantee_owner(g),
-            "valeur": fmt_money(g.current_value or g.expertise_value),
+            "devise": g.valuation_currency,
+            "valeur": fmt_money(g.current_value if g.current_value is not None else g.expertise_value),
             "valeur_expertise": fmt_money(g.expertise_value),
             "valeur_consideree": fmt_money(g.value_to_consider),
             "ratio_ltv": (f"{g.ltv_ratio:g}" if g.ltv_ratio is not None else ""),
@@ -944,16 +961,17 @@ def build_context(
             d["details"] = d["description"]
         return d
 
-    garanties = [build_garantie(g) for g in application.guarantees.all()]
+    contract_guarantees = [g for g in application.guarantees.all() if g.guarantee_type != "DATION" and g.status in ("ACTIVE", "PENDING")]
+    garanties = [build_garantie(g) for g in contract_guarantees]
     ctx["garanties"] = garanties
     ctx["nombre_garanties"] = len(garanties)
     total_garanties = sum(
-        Decimal(str(g.current_value or g.expertise_value or 0))
-        for g in application.guarantees.all()
+        Decimal(str(g.current_value if g.current_value is not None else g.expertise_value or 0))
+        for g in contract_guarantees if g.valuation_currency == application.currency
     )
-    ctx["total_garanties"] = fmt_money(total_garanties) if garanties else ""
+    ctx["total_garanties"] = fmt_money(total_garanties) if garanties and all(g.valuation_currency == application.currency for g in contract_guarantees) else ""
     ctx["garanties_texte"] = " ; ".join(
-        f"{g['type']} ({g['valeur']})".strip() for g in garanties
+        f"{g['type']} ({g['valeur']} {g['devise'] or 'devise à confirmer'})".strip() for g in garanties
     )
 
     # --- Cautions -------------------------------------------------------- #

@@ -76,6 +76,7 @@ const DationsPage = lazy(() => import("@/pages/DationsPage").then((module) => ({
 const FormalizationDetailPage = lazy(() => import("@/pages/FormalizationsPage").then((module) => ({ default: module.FormalizationDetailPage })));
 const FormalizationNewPage = lazy(() => import("@/pages/FormalizationsPage").then((module) => ({ default: module.FormalizationNewPage })));
 const FormalizationsPage = lazy(() => import("@/pages/FormalizationsPage").then((module) => ({ default: module.FormalizationsPage })));
+const ComplaintsPage = lazy(() => import("@/pages/ComplaintsPage").then(module => ({ default: module.ComplaintsPage })));
 const CollectionsPage = lazy(() => import("@/pages/CollectionsPage").then((module) => ({ default: module.CollectionsPage })));
 const AfterSalesHubPage = lazy(() => import("@/pages/AfterSalesHubPage").then((module) => ({ default: module.AfterSalesHubPage })));
 const CollectionCaseDetailPage = lazy(() => import("@/pages/CollectionCaseDetailPage").then((module) => ({ default: module.CollectionCaseDetailPage })));
@@ -425,6 +426,9 @@ export default function App({ location }: { location: Location }) {
             </PermissionRoute>
           }
         />
+        <Route path="/reclamations" element={
+          <PermissionRoute anyOf={["customer_care.view_complaint", "customer_care.view_complaintpolicy"]}><ComplaintsPage /></PermissionRoute>
+        } />
         <Route
           path="/recouvrement"
           element={

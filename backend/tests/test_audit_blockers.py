@@ -301,7 +301,7 @@ def test_renew_blocked_when_other_active_same_title(
 
 CBS_OK = {
     "total_outstanding": Decimal("100000"),
-    "currency": "XAF",
+    "currency": "XOF",
     "breakdown": [],
     "raw": {},
     "log_id": "x",
@@ -309,7 +309,7 @@ CBS_OK = {
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_dation_approval_processerror_keeps_approved(
@@ -370,7 +370,7 @@ def test_dation_approval_processerror_keeps_approved(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_dation_approval_cbs_error_rolls_back_circuit(
@@ -416,7 +416,7 @@ def test_dation_approval_cbs_error_rolls_back_circuit(
         submit_dation_request(req, user=agent)
         task = ApprovalTask.objects.get(instance__object_id=req.id)
         with patch(
-            "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+            "apps.guarantees.process_services.dation_loan_claim",
             side_effect=CoreBankingError("CBS indisponible"),
         ):
             with pytest.raises(WorkflowError, match="Contrôle CBS impossible"):
@@ -436,7 +436,7 @@ def test_dation_approval_cbs_error_rolls_back_circuit(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_dation_retry_cbs_processerror_is_400(
@@ -474,7 +474,7 @@ def test_dation_retry_cbs_processerror_is_400(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_update_dation_rejects_other_client_application(
@@ -612,6 +612,7 @@ def test_assign_rejects_other_tenant_agent(
         case = refresh_loan_overdue(
             loan,
             cbs_status={
+                "currency": "XOF",
                 "settled": False,
                 "days_overdue": 20,
                 "overdue_amount": Decimal("10000"),
@@ -706,6 +707,7 @@ def test_litigation_rejects_foreign_client_guarantee(
         case = refresh_loan_overdue(
             loan,
             cbs_status={
+                "currency": "XOF",
                 "settled": False,
                 "days_overdue": 20,
                 "overdue_amount": Decimal("10000"),

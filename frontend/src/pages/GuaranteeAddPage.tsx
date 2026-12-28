@@ -49,7 +49,7 @@ export function GuaranteeAddPage() {
         }
       />
       {creatingSurety ? (
-        <SuretyForm
+        <SuretyForm defaultCurrency={app.currency}
           onSuccess={(surety: Surety) => setParams({ surety: surety.id }, { replace: true })}
           onCancel={() => setParams({}, { replace: true })}
         />
@@ -64,6 +64,7 @@ export function GuaranteeAddPage() {
             clientId={app.client}
             applicationId={app.id}
             loanAmount={loanAmount}
+            loanCurrency={app?.currency}
             backTo={`/dossiers/${id}`}
             initialSuretyId={params.get("surety") || ""}
             onCreateSurety={() => setParams({ creer: "caution" })}

@@ -1,5 +1,5 @@
 from django.db import transaction
-from django.db.models import Prefetch, Sum
+from django.db.models import Prefetch
 from django.db.models.deletion import ProtectedError
 from rest_framework import status
 from rest_framework.decorators import action
@@ -115,26 +115,27 @@ class SuretyEngagementViewSet(ProtectContractHistoryOnDelete, AgencyScopedViewSe
                 f"dossier « {application.get_status_display()} »."
             )
 
-    def _check_ceiling(self, surety, amount, engagement_id=None, *, new_exposure=True):
+    def _check_ceiling(self, surety, amount, application, engagement_id=None, *, new_exposure=True):
         qs = Surety.objects.select_for_update().filter(pk=surety.pk, tenant_id=get_current_tenant_id())
         locked = apply_data_scope(qs, self.request.user).first()
         if locked is None:
             raise ValidationError({"surety": "Caution introuvable dans votre périmètre."})
         if not locked.is_active and new_exposure:
             raise ValidationError({"surety": "Une caution inactive ne peut pas prendre de nouvel engagement."})
-        if locked.commitment_ceiling:
-            others = locked.engagements.exclude(pk=engagement_id).filter(
-                status__in=(SuretyEngagement.Status.ACTIVE, SuretyEngagement.Status.CALLED)
-            ).aggregate(total=Sum("amount"))["total"] or 0
-            if amount > locked.commitment_ceiling - others:
-                raise ValidationError("Le montant dépasse le plafond disponible de la caution.")
+        if new_exposure and locked.commitment_ceiling:
+            totals = locked.committed_by_currency(excluding=engagement_id)
+            totals[application.currency] = totals.get(application.currency, 0) + amount
+            error = locked.exposure_error(totals, currency=application.currency)
+            if error:
+                raise ValidationError({"amount": error})
 
     @transaction.atomic
     def perform_create(self, serializer):
         amount = serializer.validated_data["amount"]
-        application = serializer.validated_data.get("application")
+        application = serializer.validated_data["application"]
+        application.refresh_from_db(from_queryset=type(application).objects.select_for_update())
         self._assert_application_allows_collateral(application)
-        self._check_ceiling(serializer.validated_data["surety"], amount)
+        self._check_ceiling(serializer.validated_data["surety"], amount, application)
         serializer.save()
 
     @transaction.atomic
@@ -143,6 +144,7 @@ class SuretyEngagementViewSet(ProtectContractHistoryOnDelete, AgencyScopedViewSe
         application = serializer.validated_data.get(
             "application", serializer.instance.application
         )
+        application.refresh_from_db(from_queryset=type(application).objects.select_for_update())
         self._assert_application_allows_collateral(application)
         amount = serializer.validated_data.get(
             "amount", serializer.instance.amount
@@ -154,7 +156,10 @@ class SuretyEngagementViewSet(ProtectContractHistoryOnDelete, AgencyScopedViewSe
         if previous.application_id != application.pk:
             self._assert_application_allows_collateral(previous.application)
         if previous.status != SuretyEngagement.Status.RELEASED:
-            self._check_ceiling(surety, amount, previous.pk, new_exposure=surety.pk != previous.surety_id or amount > previous.amount)
+            self._check_ceiling(
+                surety, amount, application, previous.pk,
+                new_exposure=(surety.pk != previous.surety_id or amount > previous.amount or application.pk != previous.application_id),
+            )
         elif (amount, surety.pk, application.pk) != (previous.amount, previous.surety_id, previous.application_id):
             raise ValidationError("Un engagement libéré conserve son montant, sa caution et son dossier.")
         if (amount != previous.amount or surety.pk != previous.surety_id

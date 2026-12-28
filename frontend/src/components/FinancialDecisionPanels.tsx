@@ -1,6 +1,8 @@
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 
+import { CollectionPostingForm } from "./CollectionPostingForm";
+import { LegalReleasePanel } from "./LegalReleasePanel";
 import { api } from "@/api/client";
 import type {
   LoanRestructure,
@@ -10,8 +12,7 @@ import type {
 import { Badge, formatMoney } from "@/components/ui";
 import { apiErrorMessage } from "@/utils/apiError";
 
-const CBS_NOTE =
-  "Perfect n'a pas d'API de restructuration. La décision est interne à FinFlow : l'échéancier CBS reste inchangé tant qu'il n'est pas saisi manuellement dans le core banking.";
+const CBS_NOTE = "Après approbation, la comptabilité rapproche l’avenant exécuté et ses échéances avec le justificatif du CBS ou du grand livre.";
 
 function statusBadge(status: string, label?: string) {
   const tone =
@@ -33,8 +34,8 @@ function SchedulePreview({
   currency: string;
 }) {
   const rows = (preview as LoanRestructurePreview | undefined)?.rows;
-  if (!rows?.length) return null;
   const [open, setOpen] = useState(false);
+  if (!rows?.length) return null;
   return (
     <div style={{ marginTop: 8 }}>
       <button
@@ -75,6 +76,16 @@ function SchedulePreview({
       )}
     </div>
   );
+}
+
+function WithdrawApproval({ submit }: { submit: (reason: string) => void }) {
+  const [reason, setReason] = useState("");
+  return <details><summary>Retirer une autorisation non exécutée</summary>
+    <label className="field">Motif du retrait après contrôle de la non-exécution
+      <input maxLength={255} value={reason} onChange={e => setReason(e.target.value)} />
+    </label>
+    <button type="button" className="btn btn-ghost" disabled={!reason.trim()} onClick={() => submit(reason.trim())}>Retirer</button>
+  </details>;
 }
 
 export function RestructureRequestPanel({
@@ -133,7 +144,7 @@ export function RestructureRequestPanel({
 
   const pending = restructures.find((r) => r.status === "PENDING");
   const showForm =
-    canPropose && loanActive && !frozen && !pending;
+    canPropose && loanActive && !frozen && !pending && !restructures.some(r => r.status === "APPROVED");
 
   const previewMutation = useMutation({
     mutationFn: async () =>
@@ -192,7 +203,7 @@ export function RestructureRequestPanel({
       setRejectComment("");
       const msg =
         vars.action === "approve"
-          ? "Restructuration approuvée (à saisir dans Perfect)."
+          ? "Restructuration approuvée. L’exécution reste à rapprocher."
           : vars.action === "reject"
             ? "Demande rejetée."
             : "Demande annulée.";
@@ -264,7 +275,7 @@ export function RestructureRequestPanel({
           </div>
           {outstanding && (
             <p className="muted small">
-              Capital restant dû (FinFlow) : {formatMoney(outstanding, currency)}
+              Estimation issue de l’échéancier local : {formatMoney(outstanding, currency)}
             </p>
           )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -381,6 +392,9 @@ export function RestructureRequestPanel({
                 {formatMoney(r.outstanding_principal, currency)}
                 {r.requested_by_name ? ` · ${r.requested_by_name}` : ""}
               </span>
+              {r.status === "APPROVED" && !frozen && <CollectionPostingForm endpoint={`/loan-restructures/${r.id}`} kind="RESTRUCTURE" currency={currency} amount={r.outstanding_principal} onChanged={onChanged} />}
+              {r.status === "APPROVED" && canDecide && r.requested_by !== currentUserId && <WithdrawApproval submit={comment => decideMutation.mutate({id: r.id, action: "cancel", comment})} />}
+              {r.postings?.map(p => <p key={p.reference} className="muted small">{p.value_date} · {p.source} · {p.reference}</p>)}
               {r.reason && <p className="muted small">{r.reason}</p>}
               {r.decision_comment && (
                 <p className="muted small">{r.decision_comment}</p>
@@ -424,7 +438,7 @@ export function WriteOffRequestPanel({
   const [rejectId, setRejectId] = useState<string | null>(null);
   const [rejectComment, setRejectComment] = useState("");
   const pending = writeOffs.find((w) => w.status === "PENDING");
-  const showForm = canPropose && loanActive && !frozen && !pending;
+  const showForm = canPropose && loanActive && !frozen && !pending && !writeOffs.some(w => w.status === "AUTHORIZED");
 
   const proposeMutation = useMutation({
     mutationFn: async () =>
@@ -460,7 +474,7 @@ export function WriteOffRequestPanel({
       setRejectComment("");
       onSuccess(
         vars.action === "approve"
-          ? "Prêt passé en perte — dossier clôturé."
+          ? "Perte autorisée. La comptabilisation reste à rapprocher."
           : vars.action === "reject"
             ? "Demande rejetée."
             : "Demande annulée.",
@@ -474,8 +488,7 @@ export function WriteOffRequestPanel({
   return (
     <div className="stack" style={{ gap: 12 }}>
       <p className="muted small">
-        Le passage en perte clôture le dossier FinFlow (prêt en défaut). Le CBS
-        n'est pas notifié : saisissez l'abandon dans Perfect si besoin.
+        Le décideur autorise la radiation du capital confirmé. Le comptable rapproche ensuite l’écriture du CBS ou du grand livre. Cette confirmation clôt le recouvrement ordinaire et ouvre le suivi des récupérations.
       </p>
       {frozen && frozenReason && (
         <p className="muted small">{frozenReason}</p>
@@ -516,6 +529,13 @@ export function WriteOffRequestPanel({
           <p className="muted small">
             {formatMoney(pending.amount, currency)} — {pending.reason}
           </p>
+          {pending.balance_evidence?.requested && (
+            <p className="muted small">
+              {pending.balance_evidence.requested.source === "CBS" ? "Situation CBS" : "Arrêté local"}
+              {" · "}{pending.balance_evidence.requested.reference}
+              {" · "}{pending.balance_evidence.requested.as_of}
+            </p>
+          )}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
             {canDecide && pending.requested_by !== currentUserId && (
               <>
@@ -586,6 +606,11 @@ export function WriteOffRequestPanel({
               <strong>
                 {w.write_off_date} — {formatMoney(w.amount, currency)}
               </strong>
+              {w.status === "BOOKED" && <LegalReleasePanel loss={w} currency={currency} frozen={frozen} onChanged={onChanged} />}
+              {!frozen && ["AUTHORIZED", "APPLIED", "BOOKED"].includes(w.status || "") && (!w.post_loss || Number(w.post_loss.remaining)>0) && <CollectionPostingForm endpoint={`/write-offs/${w.id}`}
+                kind={w.status === "BOOKED" ? "RECOVERY" : "LOSS"} currency={currency} amount={w.amount} onChanged={onChanged} />}
+              {w.status === "AUTHORIZED" && canDecide && w.requested_by !== currentUserId && <WithdrawApproval submit={comment => decideMutation.mutate({id: w.id, action: "cancel", comment})} />}
+              {w.postings?.map(p => <p key={p.reference} className="muted small">{p.kind === "RECOVERY" ? "Récupération de capital" : "Radiation comptabilisée"} · {p.value_date} · {p.reference} · {formatMoney(p.amount, p.currency)}</p>)}
               {w.reason && <p className="muted small">{w.reason}</p>}
               {(w.requested_by_name || w.approved_by_name) && (
                 <p className="muted small">

@@ -9,6 +9,11 @@ export type ExternalCredit = {
   final_due_date: string;
   initial_amount: string;
   monthly_payment: string;
+  payment_frequency: string;
+  period_payment: string;
+  next_payment_date: string;
+  next_payment_amount: string;
+  service_evidence: string;
   outstanding: string;
   max_days_late: string;
   bureau_checked: YesNo;
@@ -34,6 +39,7 @@ export type DerivedExternalDebt = {
 const FIELDS: (keyof ExternalCredit)[] = [
   "status", "institution", "grant_date", "final_due_date", "initial_amount", "monthly_payment",
   "outstanding", "max_days_late", "bureau_checked", "bureau_date", "incidents", "incidents_detail",
+  "payment_frequency", "period_payment", "next_payment_date", "next_payment_amount", "service_evidence",
 ];
 
 export function blankExternalCredit(): ExternalCredit {
@@ -41,6 +47,7 @@ export function blankExternalCredit(): ExternalCredit {
     status: "", institution: "", grant_date: "", final_due_date: "", initial_amount: "",
     monthly_payment: "", outstanding: "", max_days_late: "", bureau_checked: "",
     bureau_date: "", incidents: "", incidents_detail: "",
+    payment_frequency: "", period_payment: "", next_payment_date: "", next_payment_amount: "", service_evidence: "",
   };
 }
 
@@ -60,6 +67,9 @@ function rowFrom(source: Record<string, string>): ExternalCredit {
     final_due_date: text(source.final_due_date),
     initial_amount: text(source.initial_amount),
     monthly_payment: text(source.monthly_payment),
+    payment_frequency: text(source.payment_frequency), period_payment: text(source.period_payment),
+    next_payment_date: text(source.next_payment_date), next_payment_amount: text(source.next_payment_amount),
+    service_evidence: text(source.service_evidence),
     outstanding: text(source.outstanding),
     max_days_late: text(source.max_days_late),
     bureau_checked: choice(source.bureau_checked),
@@ -94,7 +104,7 @@ export function initialExternalCredits(analysis?: FinancialAnalysis): ExternalCr
     ...blankExternalCredit(),
     institution,
     initial_amount: initial,
-    monthly_payment: monthly,
+    monthly_payment: monthly || "",
     outstanding,
     max_days_late: delay,
     bureau_checked: analysis.credit_bureau_checked ? "yes" : "no",
@@ -110,7 +120,19 @@ function filled(row: ExternalCredit) {
 
 export function identifiesLoan(row: ExternalCredit) {
   return Boolean(row.institution.trim() || row.grant_date || row.final_due_date
-    || [row.initial_amount, row.monthly_payment, row.outstanding].some((amount) => Number(amount) > 0));
+    || [row.initial_amount, row.monthly_payment, row.period_payment, row.outstanding].some((amount) => Number(amount) > 0));
+}
+
+const annualPayments: Record<string, number> = { WEEKLY: 52, FORTNIGHTLY: 26, MONTHLY: 12, QUARTERLY: 4, SEMIANNUAL: 2, ANNUAL: 1 };
+
+export function externalMonthlyService(row: ExternalCredit): number | null {
+  const value = row.payment_frequency ? row.period_payment : row.monthly_payment;
+  if (!value.trim()) return null;
+  const times = row.payment_frequency ? annualPayments[row.payment_frequency] : 12;
+  const amount = Number(value);
+  if (!times || !Number.isFinite(amount) || amount < 0) return null;
+  if (amount === 0 && !(row.service_evidence.trim() && row.next_payment_date && Number(row.next_payment_amount) > 0)) return null;
+  return Math.round(amount * times / 12 * 100) / 100;
 }
 
 function money(value: number) {
@@ -129,6 +151,9 @@ export function deriveExternalDebt(rows: ExternalCredit[], bureau?: { checked: b
       error = `Crédit ${number} : indiquez la date de consultation de la centrale des risques.`;
     } else if (row.grant_date && row.final_due_date && row.final_due_date < row.grant_date) {
       error = `Crédit ${number} : la dernière échéance est antérieure à la date d'octroi.`;
+    } else if (row.next_payment_date && ((row.grant_date && row.next_payment_date < row.grant_date) ||
+               (row.final_due_date && row.next_payment_date > row.final_due_date))) {
+      error = `Crédit ${number} : le prochain règlement doit se situer dans la durée du crédit externe.`;
     } else if (row.max_days_late.trim() && !/^\d+$/.test(row.max_days_late.trim())) {
       error = `Crédit ${number} : le retard maximum se saisit en jours entiers.`;
     }
@@ -142,7 +167,8 @@ export function deriveExternalDebt(rows: ExternalCredit[], bureau?: { checked: b
     error: bureau?.checked && !bureau.date ? "Indiquez la date de consultation du BIC." : error,
     institution: active.map((row) => row.institution.trim()).filter(Boolean).join(" ; ").slice(0, 200),
     initial_amount: money(sum("initial_amount")),
-    monthly: money(sum("monthly_payment")),
+    monthly: active.some((row) => externalMonthlyService(row) === null) ? "" :
+      money(active.reduce((total, row) => total + (externalMonthlyService(row) ?? 0), 0)),
     count: String(active.length),
     max_days_late: delays.length ? String(Math.max(...delays)) : "",
     bureau_checked: bureau ? bureau.checked : kept.some((row) => row.bureau_checked === "yes"),

@@ -12,14 +12,15 @@ def conventions_for_application(application, configuration=None):
     return normalize_conventions(configuration.get("simulation", {}).get("conventions", DEFAULT_CONVENTIONS), allow_snapshot=True)
 
 
-def prepare_setup_schedule(application, start_date):
+def prepare_setup_schedule(application, start_date, *, quote=None, configuration=None):
     """Calcul préalable à l'appel CBS, réutilisé pour créer le prêt local."""
     from .amounts import reference_amount
     from .pricing import quote_pricing
     from .services import _add_periods, _next_business_day, compute_amortization_schedule
 
-    conventions = conventions_for_application(application)
-    quote = quote_pricing(application)
+    conventions = conventions_for_application(application, configuration)
+    if quote is None:
+        quote = quote_pricing(application, as_of=start_date)
     if quote["failures"]:
         raise ValueError(" ".join(quote["failures"]))
     principal = reference_amount(application) or application.amount_requested

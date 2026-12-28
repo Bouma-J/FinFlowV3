@@ -1,4 +1,6 @@
 """Grilles financières bornées, explicables et conservées avec le dossier."""
+import hashlib
+import json
 from decimal import Decimal, InvalidOperation
 
 from apps.configuration.rule_catalog import DEFAULT_GRID, SCORE_METRICS
@@ -63,3 +65,37 @@ def compute_custom_score(analysis, metrics, grid):
     return total, {"total": float(total) if total is not None else None, "components": parts,
                    "engine": "CUSTOM", "missing_data": grid["missing_data"], "missing_metrics": missing,
                    "complete": not missing, "effective_weight": float(denominator), "risk_cutoffs": grid["risk_cutoffs"]}
+
+
+def score_number(value):
+    try:
+        result = Decimal(str(value))
+        return result if result.is_finite() else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def score_at_decision(analysis, evaluation, configuration):
+    assessment = evaluation or {}
+    analysis = analysis or {}
+    score = score_number(assessment.get("score") if "score" in assessment else analysis.get("internal_score"))
+    details = assessment.get("score_breakdown") or analysis.get("score_breakdown") or {}
+    levels = [score_number(value) for value in details.get("risk_cutoffs") or assessment.get("risk_cutoffs") or []]
+    level = None
+    if score is not None and 0 <= score <= 100 and len(levels) == 4 and all(value is not None for value in levels):
+        level = next((position for position, cutoff in enumerate(levels, 1) if score >= cutoff), 5)
+    coverage = None
+    weighted = [(score_number(c.get("weight")), c.get("score") is not None and not c.get("missing", False))
+                for c in details.get("components") or []]
+    if weighted and all(w is not None and w >= 0 for w, _ in weighted):
+        total = sum(w for w, _ in weighted)
+        if total:
+            coverage = str((100 * sum(w for w, known in weighted if known) / total).quantize(Decimal("0.01")))
+    method = (configuration.get("scoring") or {}).get("grid")
+    scale = ""
+    if method:
+        # Deux générations utilisant des pondérations ou seuils distincts restent séparées.
+        policy = {"grid": method, "thresholds": configuration.get("thresholds")}
+        scale = hashlib.sha256(json.dumps(policy, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return {"score": str(score) if score is not None and 0 <= score <= 100 else None, "level": level,
+            "criterion_coverage_pct": coverage, "scale": scale}

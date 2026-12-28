@@ -487,6 +487,8 @@ curl -k -fsSI https://<IP>/api/v1/health/
 
 ### 10.1 Mise à jour assistée (recommandée)
 
+Le contrôle final ouvre l’adresse `FRONTEND_BASE_URL` du fichier `.env`, identifie l’interface FinFlow et vérifie que l’API y répond avec `ready: true`. Une page Apache à la racine signale un problème de routage même lorsque l’application répond sur le port interne 8080. Pour une autorité HTTPS interne absente du magasin de confiance du serveur, indiquer son certificat avec `FINFLOW_PUBLIC_CA_FILE`.
+
 ```bash
 sudo git clone https://github.com/Bouma-J/FinFlowV3.git /opt/finflow-update
 sudo bash /opt/finflow-update/deploy/ubuntu-update.sh
@@ -562,6 +564,8 @@ sudo /opt/finflow/scripts/restore.sh --target live \
   --confirm=RESTORE
 # Ajouter --restore-secrets si la configuration complète du snapshot doit être restaurée.
 ```
+
+L’exercice de restauration relit les objets du bucket restauré et compare le nom, la taille et l’empreinte de chaque fichier. Il vérifie également les fichiers GED courants et les contrats générés ou signés référencés par les dossiers restaurés. Prévoir de l’espace temporaire pour cette copie de relecture. Pour une archive ancienne, l’exercice compare le bucket restauré avec les objets disponibles dans l’archive.
 
 Rétention : 14 jours (quotidien), 8 semaines (copie du dimanche), 12 mois
 (copie du 1er). Copie hors site : `BACKUP_OFFSITE_DIR=/mnt/backup-nas`. La

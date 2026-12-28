@@ -26,13 +26,15 @@ else
   _tmp="${TMPDIR:-/tmp}"
 fi
 mkdir -p "$_tmp"
-WORKDIR="$(mktemp -d "${_tmp}/finflow-backup-selftest.XXXXXX")"
+TEST_ROOT="$(mktemp -d "${_tmp}/finflow-backup-selftest.XXXXXX")"
+WORKDIR="$TEST_ROOT/instance"
+mkdir -p "$WORKDIR"
 cleanup() {
   if [[ -n "${WORKDIR:-}" ]]; then
     local host
     host="$(host_path "$WORKDIR" 2>/dev/null || echo "$WORKDIR")"
     docker compose --project-directory "$host" down -v >/dev/null 2>&1 || true
-    rm -rf "$WORKDIR"
+    case "$TEST_ROOT" in "${_tmp}"/finflow-backup-selftest.*) rm -rf -- "$TEST_ROOT" ;; esac
   fi
 }
 trap cleanup EXIT
@@ -78,7 +80,7 @@ ENV
 WORKDIR_HOST="$(host_path "$WORKDIR")"
 docker compose --project-directory "$WORKDIR_HOST" -f "$WORKDIR_HOST/docker-compose.yml" up -d
 for _ in $(seq 1 40); do
-  if docker compose --project-directory "$WORKDIR_HOST" exec -T db pg_isready -U finflow >/dev/null 2>&1; then
+  if docker compose --project-directory "$WORKDIR_HOST" exec -T db pg_isready -h 127.0.0.1 -U finflow -d finflow >/dev/null 2>&1; then
     break
   fi
   sleep 1
@@ -95,6 +97,20 @@ docker run --rm --network "$NETWORK" \
   -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
   --entrypoint mcli "$MINIO_CLIENT_IMAGE" mb -p src/finflow-documents
 printf 'ged-selftest' > "${WORKDIR}/selftest.txt"
+printf 'contrat-selftest' > "${WORKDIR}/contract.txt"
+docker compose --project-directory "$WORKDIR_HOST" exec -T db psql -U finflow -d finflow -v ON_ERROR_STOP=1 <<'SQL'
+CREATE TABLE django_content_type (id int, app_label text, model text);
+CREATE TABLE credits_creditapplication (id int, tenant_id int);
+CREATE TABLE documents_document (content_type_id int, object_id int, tenant_id int, file text, sha256 text, is_deleted boolean);
+CREATE TABLE contracts_generatedcontract (application_id int, tenant_id int, file text, signed_file text);
+INSERT INTO django_content_type VALUES (1,'credits','creditapplication');
+INSERT INTO credits_creditapplication VALUES (22,1);
+INSERT INTO documents_document VALUES (1,22,1,'selftest.txt',encode(sha256('ged-selftest'::bytea),'hex'),false);
+INSERT INTO contracts_generatedcontract VALUES (22,1,'contract.txt','');
+SQL
+docker run --rm --network "$NETWORK" -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
+  -v "$(host_path "${WORKDIR}/contract.txt"):/data/contract.txt:ro" --entrypoint mcli "$MINIO_CLIENT_IMAGE" \
+  cp /data/contract.txt src/finflow-documents/contract.txt
 docker run --rm --network "$NETWORK" \
   -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
   --user 0:0 \
@@ -103,7 +119,7 @@ docker run --rm --network "$NETWORK" \
 
 export FINFLOW_DIR="$WORKDIR"
 export COMPOSE_FILES="-f docker-compose.yml"
-export BACKUP_ROOT="${WORKDIR}/backups"
+export BACKUP_ROOT="${TEST_ROOT}/backups"
 export BACKUP_PASSPHRASE="selftest-passphrase"
 export SKIP_APP_PAUSE=1
 export FINFLOW_DRILL_MIN_TABLES=1

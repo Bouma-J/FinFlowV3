@@ -37,7 +37,7 @@ def refresh_all_overdue_loans():
             logger.exception("Échec refresh overdue loan=%s", loan.id)
     broken = refresh_broken_promises()
     logger.info(
-        "Recouvrement CBS : %s prêts actualisés, %s sans réf. CBS, %s promesses rompues",
+        "Recouvrement CBS : %s prêts actualisés, %s sans réf. CBS, %s promesses échues à vérifier",
         count,
         skipped,
         broken,
@@ -73,9 +73,9 @@ def refresh_tenant_overdue_loans(tenant_id: str):
                 refreshed += 1
             except Exception:  # noqa: BLE001
                 logger.exception("Échec refresh overdue loan=%s", loan.id)
-        broken = refresh_broken_promises()
+        broken = refresh_broken_promises(tenant_id=tenant_id)
     logger.info(
-        "Recouvrement CBS filiale %s : %s prêts, %s sans réf., %s promesses rompues",
+        "Recouvrement CBS filiale %s : %s prêts, %s sans réf., %s promesses échues à vérifier",
         tenant_id,
         refreshed,
         skipped,
@@ -84,7 +84,8 @@ def refresh_tenant_overdue_loans(tenant_id: str):
     return {
         "refreshed_loans": refreshed,
         "skipped_no_cbs_ref": skipped,
-        "broken_promises": broken,
+        "broken_promises": 0,
+        "promises_for_review": broken,
     }
 
 

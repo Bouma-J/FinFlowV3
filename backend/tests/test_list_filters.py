@@ -249,6 +249,7 @@ def test_portfolio_lists_filter_by_client(tenant_a, product_a, client_a):
         case = refresh_loan_overdue(
             loan,
             cbs_status={
+                "currency": "XOF",
                 "settled": False,
                 "days_overdue": 30,
                 "overdue_amount": Decimal("1000000"),

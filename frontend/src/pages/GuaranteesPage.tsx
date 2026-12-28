@@ -240,7 +240,7 @@ export function GuaranteesPage() {
                         )}
                       </td>
                       <td>{g.type_display}</td>
-                      <td className="num">{formatMoney(g.current_value)}</td>
+                      <td className="num">{formatMoney(g.current_value, g.valuation_currency || "devise à confirmer")}</td>
                       <td>
                         <Badge
                           value={g.status}

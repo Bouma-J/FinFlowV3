@@ -597,6 +597,46 @@ def compute_metrics(analysis, th, configuration=None, *, recalculate_installment
         assets = sum((_dec(getattr(analysis, key)) for key in ("activity_stock_value", "activity_receivables", "activity_cash_available", "activity_fixed_assets")), Decimal("0"))
         m.update({"activity_assets": _q(assets), "activity_working_capital_need": _q(_dec(analysis.activity_stock_value) + _dec(analysis.activity_receivables) - _dec(analysis.activity_supplier_debt)),
                   "activity_net_margin_pct": _q(_pct(analysis.activity_net, analysis.activity_turnover)) if _dec(analysis.activity_turnover) > 0 and analysis.activity_expenses is not None else None})
+    dated_external = m.get("external_dated_service") or {}
+    if dated_external:
+        plan = {row["month"]: row for row in m.get("forecast_rows", [])}
+        last_due = getattr(analysis.application, "last_due_date", None)
+        applicable = {month: amount for month, amount in dated_external.items()
+                      if not last_due or month <= last_due.strftime("%Y-%m")}
+        from django.utils import timezone
+        from .analysis_details import external_monthly_service
+        origin = analysis.analysis_date or (analysis.created_at.date() if analysis.created_at else timezone.localdate())
+        source_rows = (analysis.analysis_details or {}).get("external_credits", [])
+        overdue = any(str(row["next_payment_date"]) < origin.isoformat() for row in source_rows
+                      if row.get("status") != "CLOSED" and row.get("next_payment_date")
+                      and external_monthly_service(row) == 0)
+        # Une moyenne hebdomadaire/trimestrielle n'est pas une échéance contractuelle datée.
+        recurring = sum((external_monthly_service(row) or Decimal("0") for row in source_rows
+                         if row.get("status") != "CLOSED" and row.get("payment_frequency")
+                         in (None, "", "MONTHLY")), Decimal("0"))
+        m["external_calendar_complete"] = all(
+            month in plan and plan[month]["existing_service"] >= amount + recurring
+            for month, amount in applicable.items()
+        ) and not overdue
+        if applicable:
+            m["external_calendar_funded"] = m.get("forecast_calendar_funded")
+    service_known = (analysis.existing_debt_monthly is not None and
+                     m.get("debt_service_reconciled", True) is True and
+                     m.get("external_calendar_complete", True))
+    m["debt_service_known"] = bool(service_known)
+    if not service_known:
+        for key in ("existing_debt_monthly", "repayment_capacity", "global_debt_service", "total_cash_effort",
+                    "safety_margin", "residual_after_loan", "disposable_per_capita", "debt_ratio",
+                    "debt_ratio_weighted", "debt_ratio_stress", "global_dscr", "dscr_stress",
+                    "stress_residual", "declared_disposable_before_loan", "collective_net_capacity",
+                    "tpe_safety_base", "tpe_safety_provision", "tpe_safety_available", "tpe_safety_coverage",
+                    "tpe_safety_ok", "forecast_calendar_funded"):
+            if key in m:
+                m[key] = None
+        for key in ("capacity_ok", "capacity_stress_ok", "disposable_ok", "living_wage_ok",
+                    "quota_ok", "debt_ratio_ok", "debt_ratio_stress_ok", "dscr_ok", "dscr_stress_ok", "maturity_funding_ok"):
+            if key in flags:
+                flags[key] = None
     return m
 
 
@@ -768,6 +808,10 @@ def _information_quality_score(analysis):
 def compute_score(analysis, m, th, *, grid=None):
     """Grille de scoring pondérée → (score /100, détail par composante)."""
     from .scoring import compute_custom_score, scoring_grid
+
+    if m.get("debt_service_known") is False:
+        return None, {"total": None, "complete": False, "components": [],
+                      "missing_metrics": ["Service des dettes existantes à justifier"]}
 
     grid = grid if grid is not None else scoring_grid(analysis)
     if grid["engine"] == "CUSTOM":

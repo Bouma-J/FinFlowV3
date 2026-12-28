@@ -23,7 +23,7 @@ pytestmark = pytest.mark.django_db
 
 CBS_OK = {
     "total_outstanding": Decimal("100000"),
-    "currency": "XAF",
+    "currency": "XOF",
     "breakdown": [],
     "raw": {},
     "log_id": "x",
@@ -84,6 +84,7 @@ def _case(tenant, product, client_obj, *, ref="DAT-COL-1"):
     return refresh_loan_overdue(
         loan,
         cbs_status={
+            "currency": "XOF",
             "settled": False,
             "days_overdue": 20,
             "overdue_amount": Decimal("20000"),
@@ -105,7 +106,7 @@ def _guarantee(tenant, client_obj, *, value="60000", ref="GAR-DC-1"):
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_open_dation_freezes_repayment_keeps_actions(
@@ -156,10 +157,10 @@ def test_open_dation_freezes_repayment_keeps_actions(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
-def test_completed_residual_unfreezes_and_logs_action(
+def test_estimated_residual_waits_for_actual_discharge_and_logs_action(
     _cbs, tenant_a, product_a, client_a, agent
 ):
     with tenant_context(tenant_a.id):
@@ -193,12 +194,12 @@ def test_completed_residual_unfreezes_and_logs_action(
 
     api = _api(agent, tenant_a)
     detail = api.get(f"/api/v1/collection-cases/{case.id}/")
-    assert detail.data["financial_ops_frozen"] is False
-    assert detail.data["can_collect"] is True
+    assert detail.data["financial_ops_frozen"] is True
+    assert detail.data["can_collect"] is False
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_completed_full_coverage_keeps_finance_frozen(
@@ -239,7 +240,7 @@ def test_completed_full_coverage_keeps_finance_frozen(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_navigation_links_credit_dation(

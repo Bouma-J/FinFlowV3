@@ -1,4 +1,7 @@
 import json
+import re
+
+from django.db import transaction
 from functools import cached_property
 
 from rest_framework import serializers
@@ -48,6 +51,7 @@ class SuretyEngagementSerializer(serializers.ModelSerializer):
     application_reference = serializers.CharField(
         source="application.reference", read_only=True, default=None
     )
+    currency = serializers.CharField(source="application.currency", read_only=True)
     client_display = serializers.SerializerMethodField()
     contract_id = serializers.SerializerMethodField()
     contract_status = serializers.SerializerMethodField()
@@ -69,7 +73,7 @@ class SuretyEngagementSerializer(serializers.ModelSerializer):
             "surety_id_document_scan",
             "surety_photo",
             "application",
-            "application_reference",
+            "application_reference", "currency",
             "client_display",
             "amount",
             "engagement_type",
@@ -199,7 +203,29 @@ class SuretyDocumentSerializer(serializers.ModelSerializer):
         )
 
 
-class SuretyListSerializer(serializers.ModelSerializer):
+class SuretyExposureSerializer(serializers.ModelSerializer):
+    committed_by_currency = serializers.SerializerMethodField()
+    available_by_currency = serializers.SerializerMethodField()
+
+    def get_available_by_currency(self, obj):
+        from apps.common.access import DataScope, effective_data_scope
+
+        user = getattr(self.context.get("request"), "user", None)
+        if not user or (not user.is_group_level and effective_data_scope(user) != DataScope.TENANT):
+            return {}
+        return {unit: str(value) for unit, value in obj.remaining_limits(obj.committed_by_currency()).items()}
+
+    def get_committed_by_currency(self, obj):
+        # Each line in this breakdown must belong to an engagement this reader can see.
+        totals = {}
+        for engagement in getattr(obj, "visible_engagements", ()):
+            if engagement.status in ("ACTIVE", "CALLED"):
+                currency = engagement.application.currency
+                totals[currency] = totals.get(currency, 0) + engagement.amount
+        return {key: str(value) for key, value in sorted(totals.items())}
+
+
+class SuretyListSerializer(SuretyExposureSerializer):
     """Liste allégée — résumé des engagements ouverts (client / crédit / caution)."""
 
     display_name = serializers.CharField(read_only=True)
@@ -221,7 +247,7 @@ class SuretyListSerializer(serializers.ModelSerializer):
             "activity",
             "client_display", "credit_amount", "credit_currency",
             "guaranteed_amount",
-            "commitment_ceiling", "total_committed", "available_ceiling",
+            "commitment_ceiling", "ceiling_currency", "additional_ceilings", "available_by_currency", "committed_by_currency", "total_committed", "available_ceiling",
             "is_active", "created_at",
         ]
         read_only_fields = fields
@@ -274,10 +300,27 @@ class SuretyListSerializer(serializers.ModelSerializer):
         engagements = self._open_engagements(obj)
         if not engagements:
             return None
+        if len({e.application.currency for e in engagements}) > 1:
+            return None
         return sum(e.amount for e in engagements)
 
 
-class SuretySerializer(serializers.ModelSerializer):
+class SuretySerializer(SuretyExposureSerializer):
+    def validate_ceiling_currency(self, value):
+        value = value.strip().upper()
+        if not re.fullmatch("[A-Z]{3}", value):
+            raise serializers.ValidationError("Renseignez un code devise de trois lettres.")
+        if self.instance and self.instance.ceiling_currency == value:
+            return value
+        from apps.catalog.cbs_resolve import active_codes
+        from apps.catalog.models import Currency
+        from apps.common.tenancy import get_current_tenant_id
+
+        codes = active_codes(Currency, get_current_tenant_id())
+        if codes and value not in codes:
+            raise serializers.ValidationError("Cette devise ne figure pas dans le référentiel actif de la filiale.")
+        return value
+
     def validate_commitment_ceiling(self, value):
         if value < 0:
             raise serializers.ValidationError("Le plafond doit être positif ou nul.")
@@ -335,7 +378,7 @@ class SuretySerializer(serializers.ModelSerializer):
             # Documents libres
             "documents",
             # Engagement
-            "commitment_ceiling", "total_committed", "available_ceiling",
+            "commitment_ceiling", "ceiling_currency", "additional_ceilings", "available_by_currency", "committed_by_currency", "total_committed", "available_ceiling",
             "is_active", "engagements", "created_at",
         ]
         read_only_fields = ["id", "is_active", "created_at"]
@@ -347,6 +390,24 @@ class SuretySerializer(serializers.ModelSerializer):
         surety_type = attrs.get("surety_type") or getattr(
             self.instance, "surety_type", Surety.SuretyType.PHYSICAL
         )
+        additional = attrs.get("additional_ceilings", getattr(self.instance, "additional_ceilings", {}))
+        primary = attrs.get("ceiling_currency", getattr(self.instance, "ceiling_currency", ""))
+        limit = attrs.get("commitment_ceiling", getattr(self.instance, "commitment_ceiling", 0))
+        if additional and (not primary or not limit or primary in additional):
+            raise serializers.ValidationError({"additional_ceilings": "Définissez un plafond principal et une devise distincte pour chaque plafond complémentaire."})
+        if "additional_ceilings" in attrs:
+            from .models import validate_currency_ceilings
+            from django.core.exceptions import ValidationError as DjangoValidationError
+            if not isinstance(additional, dict):
+                raise serializers.ValidationError({"additional_ceilings": "Renseignez les plafonds par devise."})
+            try:
+                validate_currency_ceilings(additional)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError({"additional_ceilings": exc.messages}) from exc
+            for unit in additional:
+                if not self.instance or unit not in self.instance.additional_ceilings:
+                    self.validate_ceiling_currency(unit)
+            attrs["additional_ceilings"] = {unit: str(value) for unit, value in additional.items()}
         if surety_type == Surety.SuretyType.MORAL:
             company = attrs.get("company_name") or getattr(
                 self.instance, "company_name", ""
@@ -445,7 +506,23 @@ class SuretySerializer(serializers.ModelSerializer):
         self._save_documents(surety)
         return surety
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        instance = Surety.objects.select_for_update().get(pk=instance.pk)
+        ceiling = validated_data.get("commitment_ceiling", instance.commitment_ceiling)
+        currency = validated_data.get("ceiling_currency", instance.ceiling_currency)
+        if (instance.commitment_ceiling and instance.ceiling_currency and currency != instance.ceiling_currency
+                and "commitment_ceiling" not in validated_data):
+            raise serializers.ValidationError({"commitment_ceiling": "Renseignez le plafond convenu dans la nouvelle devise."})
+        additional = validated_data.get("additional_ceilings", instance.additional_ceilings)
+        if (ceiling, currency, additional) != (instance.commitment_ceiling, instance.ceiling_currency, instance.additional_ceilings):
+            if additional and (not ceiling or not currency or currency in additional):
+                raise serializers.ValidationError({"additional_ceilings": "Les plafonds par devise doivent être distincts et positifs."})
+            totals = instance.committed_by_currency()
+            instance.commitment_ceiling, instance.ceiling_currency, instance.additional_ceilings = ceiling, currency, additional
+            error = instance.exposure_error(totals)
+            if error:
+                raise serializers.ValidationError({"commitment_ceiling": error})
         phones = validated_data.pop("additional_phones", None)
         surety = super().update(instance, validated_data)
         if phones is not None:

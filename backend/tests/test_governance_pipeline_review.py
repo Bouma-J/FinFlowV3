@@ -158,7 +158,11 @@ def test_invalid_organization_settings_and_contact_are_rejected(tenant_a, admini
 
 
 def test_bootstrap_failure_rolls_back_new_branch(administrator, monkeypatch):
+    from apps.audit.context import get_current_user
+    from apps.common.tenancy import get_current_tenant_id, is_group_context
+
     _, api = administrator
+    previous_context = (get_current_tenant_id(), is_group_context(), get_current_user())
 
     def unavailable(tenant):
         raise RuntimeError("Initialisation interrompue")
@@ -167,6 +171,27 @@ def test_bootstrap_failure_rolls_back_new_branch(administrator, monkeypatch):
     with pytest.raises(RuntimeError, match="Initialisation interrompue"):
         api.post("/api/v1/tenants/", {"name": "Filiale temporaire", "code": "TMP", "country": "SN"}, format="json")
     assert not Tenant.objects.filter(code="TMP").exists()
+    assert (get_current_tenant_id(), is_group_context(), get_current_user()) == previous_context
+
+
+def test_mfa_status_follows_confirmed_enrollment(administrator):
+    import pyotp
+
+    actor, api = administrator
+    assert UserSerializer().fields["mfa_enabled"].read_only
+    actor.set_password("mot-de-passe-recette")
+    actor.save(update_fields=["password"])
+    setup = api.post("/api/v1/auth/mfa/setup/")
+    assert setup.status_code == 200
+    generator = pyotp.TOTP(setup.data["secret"])
+    assert api.post("/api/v1/auth/mfa/confirm/", {"otp": generator.now()}, format="json").status_code == 200
+    actor.refresh_from_db()
+    assert actor.mfa_enabled
+    assert api.post("/api/v1/auth/mfa/setup/").status_code == 409
+    response = api.post("/api/v1/auth/mfa/disable/", {"password": "mot-de-passe-recette", "otp": generator.now()}, format="json")
+    assert response.status_code == 200
+    actor.refresh_from_db()
+    assert not actor.mfa_enabled
 
 
 def test_deleting_unused_branch_removes_its_role_groups_only(tenant_b, administrator):

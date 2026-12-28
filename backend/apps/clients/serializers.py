@@ -1,4 +1,5 @@
 import json
+from django.db import transaction
 from copy import copy
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -51,10 +52,37 @@ class PhonesInputField(serializers.Field):
         return result
 
 
+def directory_only(client, request):
+    from apps.common.access import effective_data_scope, DataScope, get_user_agency_ids
+
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return True
+    if user.is_group_level:
+        return False
+    if client.tenant_id != user.tenant_id:
+        return True
+    if not hasattr(request, "_client_directory_scope"):
+        scope = effective_data_scope(user)
+        request._client_directory_scope = (scope, set(get_user_agency_ids(user)) if scope == DataScope.AGENCY else set())
+    scope, agencies = request._client_directory_scope
+    if scope == DataScope.AGENCY:
+        return client.agency_id not in agencies
+    if scope == DataScope.OWN:
+        return client.created_by_id != user.pk
+    return scope != DataScope.TENANT
+
+
 class ClientListSerializer(serializers.ModelSerializer):
     """Liste allégée — sans scans ni détails KYC complets."""
 
     display_name = serializers.CharField(read_only=True)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if directory_only(instance, self.context.get("request")):
+            return {key: data[key] for key in ("id", "reference", "client_type", "display_name", "agency")}
+        return data
 
     class Meta:
         model = Client
@@ -62,7 +90,7 @@ class ClientListSerializer(serializers.ModelSerializer):
             "id", "reference", "client_type", "display_name", "agency",
             "phone", "email", "city", "kyc_status", "is_active",
             "cbs_client_id", "cbs_account_number",
-            "cbs_point_of_service_name", "cbs_credit_limit",
+            "cbs_point_of_service_name", "cbs_credit_limit", "cbs_limit_currency", "cbs_limit_as_of",
             "created_at",
         ]
         read_only_fields = fields
@@ -125,27 +153,30 @@ class ClientSerializer(serializers.ModelSerializer):
             "cbs_order_number", "cbs_profession_id", "cbs_nationality_id",
             "cbs_sector_id", "cbs_client_type_id", "cbs_zone_id",
             "cbs_savings_product_id", "cbs_signature_count", "cbs_distance",
-            "cbs_registration_date", "cbs_creation_date", "cbs_credit_limit",
+            "cbs_registration_date", "cbs_creation_date", "cbs_credit_limit", "cbs_limit_currency", "cbs_limit_as_of",
             "cbs_est_valide", "cbs_point_of_service_id",
             "cbs_point_of_service_name", "cbs_external_id",
             "cbs_context", "cbs_message", "cbs_synced_at", "cbs_situation",
             # KYC / statut
+            "reference_under_review",
             "kyc_status", "kyc_validated_at", "kyc_reviewer", "independent_review", "is_active", "custom_fields", "configuration_application",
             "created_at", "updated_at",
         ]
         read_only_fields = [
-            "id", "reference", "is_active", "created_at", "updated_at", "kyc_validated_at",
-            "cbs_full_name", "cbs_order_number", "cbs_profession_id",
+            "id", "reference", "reference_under_review", "is_active", "created_at", "updated_at", "kyc_validated_at",
+            "cbs_client_id", "cbs_account_number", "cbs_full_name", "cbs_order_number", "cbs_profession_id",
             "cbs_nationality_id", "cbs_sector_id", "cbs_client_type_id",
             "cbs_zone_id", "cbs_savings_product_id", "cbs_signature_count",
             "cbs_distance", "cbs_registration_date", "cbs_creation_date",
-            "cbs_credit_limit", "cbs_est_valide",
+            "cbs_credit_limit", "cbs_limit_currency", "cbs_limit_as_of", "cbs_est_valide",
             "cbs_point_of_service_id", "cbs_point_of_service_name",
             "cbs_external_id", "cbs_context", "cbs_message",
             "cbs_synced_at", "cbs_situation", "cbs_birth_place",
         ]
 
     def to_representation(self, instance):
+        if self.context.get("request") and directory_only(instance, self.context["request"]):
+            return ClientListSerializer(instance, context=self.context).data
         data = super().to_representation(instance)
         # Remplace les URLs MinIO brutes (AccessDenied navigateur) par le proxy API.
         from apps.common.storage_urls import CLIENT_FILE_FIELDS, client_file_url
@@ -158,6 +189,8 @@ class ClientSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         from apps.common.upload_validation import validate_attrs_uploads
 
+        if {"cbs_client_id", "cbs_account_number"} & self.initial_data.keys():
+            raise serializers.ValidationError("Utilisez le rapprochement CBS pour enregistrer une identité bancaire confirmée.")
         attrs = validate_attrs_uploads(attrs, self.context, check_quota=True)
         client_type = attrs.get("client_type") or getattr(
             self.instance, "client_type", None
@@ -258,14 +291,28 @@ class ClientSerializer(serializers.ModelSerializer):
                 client=client, number=entry["number"], label=entry.get("label", "")
             )
 
+    @transaction.atomic
     def create(self, validated_data):
+        from apps.common.tenancy import get_current_tenant_id
+        from apps.tenants.models import Tenant
+        from .cbs_services import ensure_distinct_identity
+        tenant_id = getattr(validated_data.get("tenant"), "pk", None) or get_current_tenant_id()
+        Tenant.objects.select_for_update().only("pk").get(pk=tenant_id)
+        ensure_distinct_identity(tenant_id, validated_data)
         phones = validated_data.pop("additional_phones", None)
         client = super().create(validated_data)
         if phones:
             self._sync_phones(client, phones)
         return client
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        from apps.tenants.models import Tenant
+        from .cbs_services import ensure_distinct_identity
+        if any(key in validated_data and validated_data[key] != getattr(instance, key) for key in ("national_id", "rccm", "ifu", "client_type")):
+            Tenant.objects.select_for_update().only("pk").get(pk=instance.tenant_id)
+            fields = {key: validated_data.get(key, getattr(instance, key)) for key in ("national_id", "rccm", "ifu", "client_type")}
+            ensure_distinct_identity(instance.tenant_id, fields, exclude_pk=instance.pk)
         phones = validated_data.pop("additional_phones", None)
         client = super().update(instance, validated_data)
         if phones is not None:

@@ -1,4 +1,4 @@
-import { expect, test, type Browser, type Page, type Response } from "@playwright/test";
+import { expect, test, type APIResponse, type Browser, type Page, type Response } from "@playwright/test";
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -62,6 +62,39 @@ async function browserApiGet<T>(page: Page, path: string): Promise<T> {
   }, path);
   expect(result.status, `GET ${path}`).toBe(200);
   return result.data as T;
+}
+
+function connectorReviewer(page: Page) {
+  let access = "";
+  return async (response: Response | APIResponse, id: string, mustRequireReview = false) => {
+    if (mustRequireReview) expect(response.status(), "visa du changement de routage actif").toBe(202);
+    if (response.status() === 200) return response.json();
+    expect(response.status()).toBe(202);
+    const proposal = await response.json();
+    expect(proposal).toMatchObject({status: "PENDING"});
+    const tenant = (await browserApiGet<{tenant: string}>(page, "/users/me/")).tenant;
+    if (!access) {
+      const auth = await page.request.post("/api/v1/auth/token/", {data: {
+        username: process.env.FINFLOW_GROUP_SMOKE_USERNAME, password: process.env.FINFLOW_GROUP_SMOKE_PASSWORD,
+      }});
+      expect(auth.status(), "authentification du valideur Groupe de recette").toBe(200);
+      access = (await auth.json()).access;
+    }
+    const decision = await page.request.post(`/api/v1/sensitive-changes/${proposal.id}/decide/`, {
+      headers: {Authorization: `Bearer ${access}`, "X-Tenant-Id": tenant},
+      data: {approve: true, reason: "Visa indépendant sur le connecteur de recette"},
+    });
+    expect(decision.status(), "validation pour la filiale du demandeur").toBe(200);
+    expect(await decision.json()).toMatchObject({status: "APPROVED", target: id});
+    return browserApiGet(page, `/cbs-connectors/${id}/`);
+  };
+}
+
+async function patchConnector(page: Page, id: string, data: Record<string, unknown>) {
+  const token = await page.evaluate(() => localStorage.getItem("finflow_access"));
+  return page.request.patch(`/api/v1/cbs-connectors/${id}/`, {
+    headers: {Authorization: `Bearer ${token}`}, data,
+  });
 }
 
 function deliveredEmailCode(recipient: string, expectedCount: number) {
@@ -228,6 +261,7 @@ test("l’inactivité verrouille un dossier en saisie puis rend les champs et la
 
 test("création client avec recherche CBS ou saisie manuelle selon le paramétrage", async ({ page }) => {
   test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Ce test configure un connecteur dans la filiale de recette temporaire.");
+  const review = connectorReviewer(page);
   const code = "E2E-ADH-17";
   let connectorId = "";
   let previousConnectorId = "";
@@ -288,12 +322,12 @@ test("création client avec recherche CBS ou saisie manuelle selon le paramétra
     previousConnectorId = previous.id;
     const disabled = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${previous.id}/`, "PATCH"));
     await page.getByRole("row").filter({ hasText: previous.name }).getByRole("button", { name: "Désactiver", exact: true }).click();
-    expect((await disabled).status()).toBe(200);
+    expect(await review(await disabled, previous.id)).toMatchObject({is_active: false});
+    await page.reload({waitUntil: "domcontentloaded"});
     const enabled = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${connector.id}/`, "PATCH"));
     await activate.click();
     const activated = await enabled;
-    expect(activated.status()).toBe(200);
-    expect(await activated.json()).toMatchObject({ id: connector.id, is_active: true });
+    expect(await review(activated, connector.id, true)).toMatchObject({ id: connector.id, is_active: true });
 
     async function newClient(expectedMode: "CBS" | null) {
       await openPage(page, "/clients");
@@ -341,8 +375,8 @@ test("création client avec recherche CBS ou saisie manuelle selon le paramétra
     const changed = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${connector.id}/`, "PATCH"));
     await page.getByRole("button", { name: "Enregistrer", exact: true }).click();
     const update = await changed;
-    expect(update.status()).toBe(200);
     expect(update.request().postDataJSON()).toEqual({ client_import_mode: "DISABLED" });
+    expect(await review(update, connector.id, true)).toMatchObject({client_import_mode: "DISABLED"});
     await newClient(null);
     await page.getByRole("button", { name: "Personne morale", exact: true }).click();
     await expect(page.getByRole("button", { name: "Rechercher dans le CBS" })).toHaveCount(0);
@@ -360,9 +394,8 @@ test("création client avec recherche CBS ou saisie manuelle selon le paramétra
     const savedMode = page.waitForResponse(r => isApiResponse(r, `/cbs-connectors/${connector.id}/`, "PATCH"));
     await page.getByRole("button", { name: "Enregistrer", exact: true }).click();
     const modeResponse = await savedMode;
-    expect(modeResponse.status()).toBe(200);
     expect(modeResponse.request().postDataJSON()).toEqual({ mapping_rules: { disbursement: { execution_mode: "CBS" } } });
-    const persisted = await browserApiGet(page, `/cbs-connectors/${connector.id}/`);
+    const persisted = await review(modeResponse, connector.id, true);
     expect(persisted).toMatchObject({
       client_import_mode: "DISABLED", mapping_rules: { disbursement: { mode: "LOCAL", execution_mode: "CBS" } },
     });
@@ -371,15 +404,10 @@ test("création client avec recherche CBS ou saisie manuelle selon le paramétra
     try {
       for (const [id, isActive] of [[connectorId, false], [previousConnectorId, true]] as const) {
         if (!id) continue;
-        const restored = await page.evaluate(async ({ id, isActive }) => {
-          const response = await fetch(`/api/v1/cbs-connectors/${id}/`, {
-            method: "PATCH",
-            headers: { Authorization: `Bearer ${localStorage.getItem("finflow_access")}`, "Content-Type": "application/json" },
-            body: JSON.stringify({ is_active: isActive }),
-          });
-          return response.status;
-        }, { id, isActive });
-        expect(restored).toBe(200);
+        const before = await browserApiGet<{is_active:boolean}>(page, `/cbs-connectors/${id}/`);
+        if (before.is_active === isActive) continue;
+        const restored = await patchConnector(page, id, {is_active: isActive});
+        expect(await review(restored, id, id===connectorId)).toMatchObject({is_active: isActive});
       }
     } finally {
       await new Promise<void>(resolve => cbs.close(() => resolve()));
@@ -547,7 +575,8 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
   await page.getByLabel("Type de document").selectOption("LAND_TITLE");
   await page.getByLabel("Numéro du document").fill(guaranteeNumber);
   await page.getByLabel("Date d'établissement").fill("2026-10-25");
-  await page.getByLabel("Valeur expertisée (XOF)").fill("250000");
+  await expect(page.getByLabel("Devise de la garantie")).toHaveValue("XOF");
+  await page.getByLabel(/^Valeur expertisée/).fill("250000");
   await page.getByLabel("Date de l'expertise").fill("2026-10-25");
   await page.getByLabel("Nom de l'expert").fill("Expert intégration");
 
@@ -575,6 +604,7 @@ test("parcours métier sur l'API de recette isolée", async ({ page }) => {
     client: createdApplication.client,
     document_number: guaranteeNumber,
     expertise_value: "250000.00",
+    valuation_currency: "XOF",
   });
   const listedGuarantees = await guaranteeListResponse;
   expect(listedGuarantees.status(), "la garantie doit réapparaître sur le dossier").toBe(200);
@@ -1023,16 +1053,18 @@ test("publication réelle d'une configuration et application au prochain dossier
   const suretyName = `Caution E2E ${Date.now()}`;
   await page.getByRole("textbox", { name: "Nom *", exact: true }).fill(suretyName);
   await page.getByLabel("Prénom", { exact: true }).fill("Solidaire");
-  await page.getByLabel("Plafond (XOF)").fill("200000");
+  await expect(page.getByLabel("Devise du plafond")).toHaveValue("XOF");
+  await page.getByLabel("Plafond", { exact: true }).fill("200000");
   const createSurety = page.waitForResponse((response) =>
     isApiResponse(response, "/sureties/", "POST"),
   );
   await page.getByRole("button", { name: "Enregistrer la caution" }).click();
   const createSuretyResponse = await createSurety;
   expect(createSuretyResponse.status(), "la caution doit être créée par l'interface").toBe(201);
-  const surety = await createSuretyResponse.json() as { id: string; display_name: string; commitment_ceiling: string };
+  const surety = await createSuretyResponse.json() as { id: string; display_name: string; commitment_ceiling: string; ceiling_currency: string };
   expect(surety.display_name).toContain(suretyName);
   expect(surety.commitment_ceiling).toBe("200000.00");
+  expect(surety.ceiling_currency).toBe("XOF");
 
   await page.getByLabel("Montant engagé (XOF)").fill("100000");
   const createEngagement = page.waitForResponse((response) =>
@@ -1053,9 +1085,6 @@ test("publication réelle d'une configuration et application au prochain dossier
 });
 
 test("suivi de recouvrement : action de relance et promesse enregistrées", async ({ page }) => {
-  const password = process.env.FINFLOW_SMOKE_PASSWORD;
-  test.skip(!password, "Définir FINFLOW_SMOKE_PASSWORD pour lancer le smoke test API.");
-
   const apiErrors: string[] = [];
   const pageErrors: string[] = [];
   page.on("response", (response) => {
@@ -1065,13 +1094,7 @@ test("suivi de recouvrement : action de relance et promesse enregistrées", asyn
   });
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
-  await openPage(page, "/login");
-  await page.getByPlaceholder("ex. FIL01").fill("FIL01");
-  await page.getByPlaceholder("votre identifiant").fill("fil01_admin");
-  await page.getByPlaceholder("••••••••").fill(password!);
-  const loginResponse = page.waitForResponse((response) => isApiResponse(response, "/auth/token/", "POST"));
-  await page.getByRole("button", { name: "Se connecter" }).click();
-  expect((await loginResponse).status()).toBe(200);
+  await loginDemoAdmin(page);
 
   const casesResponse = page.waitForResponse((response) => isApiResponse(response, "/collection-cases/"));
   await openPage(page, "/recouvrement");
@@ -1142,6 +1165,43 @@ test("suivi de recouvrement : action de relance et promesse enregistrées", asyn
   expect(persistedBody.next_action_date).toBe(followUpDate);
   expect(apiErrors, "réponses API en erreur").toEqual([]);
   expect(pageErrors, "erreurs JavaScript du navigateur").toEqual([]);
+});
+
+test("GED : renouveler une pièce échue sur la base de recette", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Recette sur base isolée uniquement.");
+  await loginDemoAdmin(page);
+  const headers = await page.evaluate(() => ({
+    Authorization: `Bearer ${localStorage.getItem("finflow_access")}`,
+    "X-Tenant-Id": localStorage.getItem("finflow_tenant") || "",
+  }));
+  const name = `Attestation recette ${Date.now()}`;
+  const category = await page.request.post("/api/v1/document-categories/", { headers,
+    data: { code: `REC${Date.now()}`, label: name, tracks_expiry: true } });
+  expect(category.status(), await category.text()).toBe(201);
+  const file = (v: number) => ({ name: `attestation-${v}.pdf`, mimeType: "application/pdf",
+    buffer: Buffer.from(`%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n% version ${v}\n%%EOF`) });
+  const uploaded = await page.request.post("/api/v1/documents/", { headers, multipart: {
+    category: (await category.json()).id, name, expiry_date: "2020-01-01", file: file(1),
+  }});
+  expect(uploaded.status(), await uploaded.text()).toBe(201);
+  const id = (await uploaded.json()).id;
+  await openPage(page, "/documents");
+  await page.getByText("Pièces à renouveler", { exact: true }).click();
+  const row = page.locator("details").filter({ has: page.getByText("Pièces à renouveler", { exact: true }) }).getByRole("row").filter({ has: page.getByRole("cell", { name, exact: true }) });
+  await row.getByRole("button", { name: "Prendre en charge" }).click();
+  const updated = await page.request.patch(`/api/v1/documents/${id}/`, { headers, multipart: {
+    expiry_date: "2099-01-01", file: file(2),
+  }});
+  expect(updated.status(), await updated.text()).toBe(200);
+  const verified = await page.request.post(`/api/v1/documents/${id}/verify/`, { headers,
+    data: { status: "VERIFIED", comment: "Nouvelle preuve de recette" } });
+  expect(verified.status(), await verified.text()).toBe(200);
+  await row.getByRole("button", { name: "Associer la pièce renouvelée" }).click();
+  await row.getByLabel("Pièce vérifiée").selectOption(id);
+  await row.getByRole("button", { name: "Clôturer", exact: true }).click();
+  await expect(row).toHaveCount(0);
+  await page.getByLabel("Afficher les renouvellements clôturés").check();
+  await expect(row).toContainText("Clôturé");
 });
 
 test("GED : filtrer les pièces et enregistrer leur vérification documentaire", async ({ page }) => {
@@ -1392,8 +1452,10 @@ test("main levée : création, dépôt de la demande, génération de l'acte et 
   expect(pageErrors, "erreurs JavaScript du navigateur").toEqual([]);
 });
 
-test("dation : configuration simulée, création d'un bien et soumission au circuit", async ({ page }) => {
+test("dation : situation individuelle du prêt, création d'un bien et soumission au circuit", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Ce test configure le connecteur temporaire de la filiale de recette.");
   await loginDemoAdmin(page);
+  const review = connectorReviewer(page);
   const apiErrors: string[] = [];
   const pageErrors: string[] = [];
   page.on("response", (response) => {
@@ -1403,82 +1465,129 @@ test("dation : configuration simulée, création d'un bien et soumission au circ
   });
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
-  const connectors = await browserApiGet<{
-    results: Array<{ id: string; name: string; is_active: boolean }>;
-  }>(page, "/cbs-connectors/?page_size=100");
-  const connector = connectors.results.find(
-    (item) => item.name === "CBS Filiale 01" && item.is_active,
+  const apps = await browserApiGet<{ results: Array<{ id: string; reference: string; currency: string; client: string }> }>(
+    page, "/credit-applications/?status=DISBURSED&search=DEMO-CR-DISB-1",
   );
-  expect(connector, "le connecteur Perfect simulé doit être actif en recette").toBeTruthy();
-
-  await openPage(page, "/admin/connecteurs");
-  await expect(page.getByRole("heading", { name: "Connecteurs Core Banking" })).toBeVisible();
-  const connectorRow = page.getByRole("row").filter({ hasText: connector!.name });
-  await connectorRow.getByRole("button", { name: "Modifier" }).click();
-  await page.getByLabel("Encours client défaut").fill("1500000");
-  const connectorPatchPromise = page.waitForResponse((response) =>
-    isApiResponse(response, `/cbs-connectors/${connector!.id}/`, "PATCH"),
+  const app = apps.results.find(item => item.reference === "DEMO-CR-DISB-1");
+  expect(app, "le dossier de crédit décaissé doit exister dans la filiale de recette").toBeTruthy();
+  const client = await browserApiGet<{id: string; cbs_client_id: string}>(page, `/clients/${app!.client}/`);
+  const loans = await browserApiGet<{results: Array<{id: string; core_banking_reference: string; currency: string}>}>(
+    page, `/loans/?application=${app!.id}&status=ACTIVE`,
   );
-  await page.locator("form").getByRole("button", { name: "Enregistrer", exact: true }).click();
-  const connectorPatch = await connectorPatchPromise;
-  expect(connectorPatch.status(), "le scénario de recette doit régler l'encours simulé").toBe(200);
-  expect(await connectorPatch.json()).toMatchObject({
-    id: connector!.id,
-    mapping_rules: { simulate: { client_outstanding_default: "1500000" } },
+  expect(loans.results).toHaveLength(1);
+  const loan = loans.results[0];
+  const reference = loan.core_banking_reference;
+  expect(reference).toBeTruthy();
+  expect(client.cbs_client_id).toBeTruthy();
+  expect(loan.currency).toBe(app!.currency);
+  const loanClaim = {source: "CBS", loan_id: loan.id, client_id: client.id, reference, currency: loan.currency};
+  const date = new Date().toISOString().slice(0, 10);
+  const calls: string[] = [];
+  const bank = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    res.setHeader("content-type", "application/json");
+    if (req.method !== "POST" || req.url !== "/situation-pret" || body.refDemande !== reference
+        || body.codeAdherent !== client.cbs_client_id || req.headers.authorization !== "Bearer dation-recette") {
+      res.writeHead(404);
+      return res.end(JSON.stringify({responseCode: 404}));
+    }
+    calls.push(body.refDemande);
+    res.end(JSON.stringify({responseCode: 200, codeAdherent: client.cbs_client_id, encoursTotalClient: "9000000", datas: [
+      {refDemande: "AUTRE-PRET", encours: "7500000", devise: loan.currency, dateSituation: date},
+      {refDemande: reference, encours: "1500000", devise: loan.currency, dateSituation: date},
+    ]}));
   });
+  const previous = await browserApiGet<{results: Array<{id: string}>}>(page, "/cbs-connectors/?is_active=true");
+  expect(previous.results).toHaveLength(1);
+  const originalId = previous.results[0].id;
+  let temporaryId = "";
+  let originalDisabled = false;
+  let temporaryActive = false;
+  await new Promise<void>((resolve, reject) => {
+    bank.once("error", reject);
+    bank.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = bank.address();
+    if (!address || typeof address === "string") throw new Error("Adresse de la banque de recette indisponible.");
+    const access = await page.evaluate(() => localStorage.getItem("finflow_access"));
+    const createdConnector = await page.request.post("/api/v1/cbs-connectors/", {
+      headers: {Authorization: `Bearer ${access}`},
+      data: {name: `Recette dation ${randomUUID()}`, protocol: "REST", is_active: false,
+        base_url: `http://127.0.0.1:${address.port}`, auth_config: {access_token: "dation-recette"},
+        mapping_rules: {force_simulate: false, disbursement: {mode: "CBS", execution_mode: "LOCAL"},
+          endpoints: {crd_situation: "situation-pret"}}},
+    });
+    expect(createdConnector.status()).toBe(201);
+    temporaryId = (await createdConnector.json()).id;
+    expect(await review(await patchConnector(page, originalId, {is_active: false}), originalId)).toMatchObject({is_active: false});
+    originalDisabled = true;
+    expect(await review(await patchConnector(page, temporaryId, {is_active: true}), temporaryId, true)).toMatchObject({is_active: true});
+    temporaryActive = true;
+    await openPage(page, `/dations/nouvelle?client=${client.id}`);
+    await expect(page.getByRole("heading", { name: "Nouvelle dation en paiement" })).toBeVisible();
+    const previewPromise = page.waitForResponse((response) =>
+      isApiResponse(response, "/dation-requests/preview-cbs/")
+        && new URL(response.url()).searchParams.get("application") === app!.id,
+    );
+    await page.getByRole("combobox", {name: "Dossier du prêt visé *", exact: true}).selectOption(app!.id);
+    const preview = await previewPromise;
+    expect(preview.status(), "la situation individuelle du prêt doit être consultable").toBe(200);
+    expect(await preview.json()).toMatchObject({currency: loan.currency, total_outstanding: "1500000",
+      loan_reference: reference, cbs_client_id: client.cbs_client_id, checked_at: date, source: "CBS"});
+    await expect(page.locator(".dation-coverage").getByText(reference, {exact: true})).toBeVisible();
+    const assetsSection = page.locator(".form-section").filter({ hasText: "3. Biens additionnels" });
+    await assetsSection.getByRole("button", { name: "Ajouter", exact: true }).click();
+    const assetDescription = `Bien recette ${Date.now()}`;
+    await assetsSection.getByLabel("Description du bien").fill(assetDescription);
+    await assetsSection.getByLabel("Valeur retenue").fill("1750000");
 
-  const clients = await browserApiGet<{
-    results: Array<{ id: string; cbs_client_id: string }>;
-  }>(page, "/clients/?page_size=200");
-  const client = clients.results.find((item) => Boolean(item.cbs_client_id));
-  expect(client, "un client lié au simulateur CBS doit être disponible").toBeTruthy();
+    const createResponsePromise = page.waitForResponse((response) =>
+      isApiResponse(response, "/dation-requests/", "POST"),
+    );
+    await page.getByRole("button", { name: "Créer le brouillon" }).click();
+    const createResponse = await createResponsePromise;
+    expect(createResponse.status(), "le brouillon de dation doit être créé").toBe(201);
+    const created = await createResponse.json() as {
+      id: string;
+      status: string;
+      assets: Array<{ description: string; value: string }>;
+    };
+    expect(created).toMatchObject({status: "DRAFT", application: app!.id, cbs_currency: loan.currency,
+      cbs_total_outstanding: "1500000.00", cbs_raw: {loan_claim: loanClaim}});
+    expect(created.assets).toContainEqual(expect.objectContaining({
+      description: assetDescription,
+      value: "1750000.00",
+    }));
 
-  const previewPromise = page.waitForResponse((response) =>
-    isApiResponse(response, "/dation-requests/preview-cbs/")
-      && new URL(response.url()).searchParams.get("cbs_client_id") === client!.cbs_client_id,
-  );
-  await openPage(page, `/dations/nouvelle?client=${client!.id}`);
-  await expect(page.getByRole("heading", { name: "Nouvelle dation en paiement" })).toBeVisible();
-  expect((await previewPromise).status(), "l'encours CBS simulé doit être consultable").toBe(200);
-  const assetsSection = page.locator(".form-section").filter({ hasText: "3. Biens additionnels" });
-  await assetsSection.getByRole("button", { name: "Ajouter", exact: true }).click();
-  const assetDescription = `Bien recette ${Date.now()}`;
-  await assetsSection.getByLabel("Description du bien").fill(assetDescription);
-  await assetsSection.getByLabel("Valeur retenue").fill("1750000");
+    const submitResponsePromise = page.waitForResponse((response) =>
+      isApiResponse(response, `/dation-requests/${created.id}/submit/`, "POST"),
+    );
+    await page.getByRole("button", { name: "Soumettre au circuit" }).click();
+    const submitResponse = await submitResponsePromise;
+    expect(submitResponse.status(), "la dation doit démarrer son circuit").toBe(200);
+    expect(await submitResponse.json()).toMatchObject({ id: created.id, status: "IN_APPROVAL" });
 
-  const createResponsePromise = page.waitForResponse((response) =>
-    isApiResponse(response, "/dation-requests/", "POST"),
-  );
-  await page.getByRole("button", { name: "Créer le brouillon" }).click();
-  const createResponse = await createResponsePromise;
-  expect(createResponse.status(), "le brouillon de dation doit être créé").toBe(201);
-  const created = await createResponse.json() as {
-    id: string;
-    status: string;
-    assets: Array<{ description: string; value: string }>;
-  };
-  expect(created.status).toBe("DRAFT");
-  expect(created.assets).toContainEqual(expect.objectContaining({
-    description: assetDescription,
-    value: "1750000.00",
-  }));
-
-  const submitResponsePromise = page.waitForResponse((response) =>
-    isApiResponse(response, `/dation-requests/${created.id}/submit/`, "POST"),
-  );
-  await page.getByRole("button", { name: "Soumettre au circuit" }).click();
-  const submitResponse = await submitResponsePromise;
-  expect(submitResponse.status(), "la dation doit démarrer son circuit").toBe(200);
-  expect(await submitResponse.json()).toMatchObject({ id: created.id, status: "IN_APPROVAL" });
-
-  const persisted = await browserApiGet<{ id: string; status: string; assets: Array<{ description: string }> }>(
-    page,
-    `/dation-requests/${created.id}/`,
-  );
-  expect(persisted.status).toBe("IN_APPROVAL");
-  expect(persisted.assets).toContainEqual(expect.objectContaining({ description: assetDescription }));
-  expect(apiErrors, "réponses API en erreur").toEqual([]);
-  expect(pageErrors, "erreurs JavaScript du navigateur").toEqual([]);
+    const persisted = await browserApiGet<{ id: string; status: string; assets: Array<{ description: string }> }>(
+      page,
+      `/dation-requests/${created.id}/`,
+    );
+    expect(persisted).toMatchObject({status: "IN_APPROVAL", application: app!.id,
+      cbs_total_outstanding: "1500000.00", cbs_raw: {loan_claim: loanClaim}});
+    expect(persisted.assets).toContainEqual(expect.objectContaining({ description: assetDescription }));
+    expect(calls.length, "relecture du prêt à l’aperçu, à la création et à la soumission").toBeGreaterThanOrEqual(3);
+    expect(apiErrors, "réponses API en erreur").toEqual([]);
+    expect(pageErrors, "erreurs JavaScript du navigateur").toEqual([]);
+  } finally {
+    try {
+      if (temporaryActive) await review(await patchConnector(page, temporaryId, {is_active: false}), temporaryId);
+      if (originalDisabled) await review(await patchConnector(page, originalId, {is_active: true}), originalId);
+    } finally {
+      await new Promise<void>(resolve => bank.close(() => resolve()));
+    }
+  }
 });
 
 test("contentieux : création depuis le recouvrement et persistance d'un événement juridique", async ({ page }) => {

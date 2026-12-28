@@ -42,12 +42,18 @@ def test_client_kyc_files_reject_anonymous_uuid_only(client_a, tenant_a):
     assert res_bad.status_code == 403, res_bad.content
 
     # Jeton signé valide : OK
-    token = sign_client_file_token(client_a.id, "photo")
+    from django.contrib.auth.models import Permission
+    holder = User.objects.create_user(username="kyc_reader", tenant=tenant_a, data_scope="TENANT")
+    holder.user_permissions.add(Permission.objects.get(codename="view_client", content_type__app_label="clients"))
+    token = sign_client_file_token(client_a.id, "photo", holder.pk)
     res_ok = api.get(
         f"/api/v1/clients/{client_a.id}/files/photo/?token={token}",
         HTTP_HOST="localhost",
     )
-    assert res_ok.status_code == 200, res_ok.content
+    assert res_ok.status_code == 200
+    holder.user_permissions.clear()
+    revoked = api.get(f"/api/v1/clients/{client_a.id}/files/photo/?token={token}", HTTP_HOST="localhost")
+    assert revoked.status_code == 403
 
 
 def test_safe_filename_blocks_path_traversal():
@@ -178,6 +184,7 @@ def test_delegation_revoke_scoped_to_tenant(tenant_a, tenant_b):
         HTTP_X_TENANT_ID=str(tenant_a.id),
         HTTP_HOST="localhost",
     )
-    assert res_ok.status_code == 200, res_ok.content
+    assert res_ok.status_code == 200
+
     del_a.refresh_from_db()
     assert del_a.is_active is False

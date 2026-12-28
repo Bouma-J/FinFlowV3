@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
+from tests.setup_helpers import book_test_loss, local_write_off_statement
 import pytest
 from django.contrib.auth.models import Group
 from django.contrib.contenttypes.models import ContentType
@@ -852,7 +853,7 @@ def test_patch_dation_and_formalization_not_allowed(
             guarantee=g_form, user=user, as_draft=True
         )
         with patch(
-            "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+            "apps.guarantees.process_services.dation_loan_claim",
             return_value={
                 "total_outstanding": Decimal("100000"),
                 "currency": "XOF",
@@ -887,7 +888,7 @@ def test_patch_dation_and_formalization_not_allowed(
 
 def test_write_off_clears_overdue_and_par(tenant_a, product_a, client_a):
     from apps.collections.models import WriteOff
-    from apps.collections.services import _execute_write_off
+    from apps.collections.services import approve_write_off, propose_write_off
 
     user = _staff(tenant_a, "io_wo")
     with tenant_context(tenant_a.id):
@@ -910,22 +911,16 @@ def test_write_off_clears_overdue_and_par(tenant_a, product_a, client_a):
             par_class=CollectionCase.ParClass.PAR90,
             stage=CollectionCase.Stage.LITIGATION,
         )
-        record = WriteOff.objects.create(
-            tenant=tenant_a,
-            case=case,
-            loan=loan,
-            amount=Decimal("800000"),
-            write_off_date=date.today(),
-            reason="Perte test I/O",
-            requested_by=user,
-        )
-        _execute_write_off(case, loan, record, user=user)
+        local_write_off_statement(loan)
+        record = propose_write_off(case, reason="Perte test I/O", user=user)
+        approve_write_off(record, user=_staff(tenant_a, "io_wo_approval"))
+        book_test_loss(record)
         case.refresh_from_db()
         loan.refresh_from_db()
         assert loan.status == Loan.Status.DEFAULTED
-        assert case.days_overdue == 0
-        assert case.overdue_amount == 0
-        assert case.par_class == CollectionCase.ParClass.HEALTHY
+        assert case.days_overdue == 120
+        assert case.overdue_amount == 800000
+        assert case.par_class == CollectionCase.ParClass.PAR90
         assert case.stage == CollectionCase.Stage.CLOSED
 
 
@@ -1042,12 +1037,15 @@ def test_restructure_writeoff_scoped_to_visible_cases(
         loan_a, _ = _loan_case("DOS-R1-A", ag_a)
         loan_b, _ = _loan_case("DOS-R1-B", ag_b)
         loan_wo, case_wo = _loan_case("DOS-R1-WO", ag_b)
+        local_write_off_statement(loan_a)
+        local_write_off_statement(loan_b)
         mine = propose_restructure(
             loan_a, new_duration_months=18, reason="Agence A", user=chef
         )
         other = propose_restructure(
             loan_b, new_duration_months=18, reason="Agence B"
         )
+        local_write_off_statement(loan_wo)
         other_wo = propose_write_off(case_wo, reason="Perte B")
 
     api, headers = _auth(chef, tenant_a)

@@ -51,8 +51,21 @@ done
 [[ "$TARGET" == "live" || "$TARGET" == "drill" ]] || { usage; die "--target live|drill requis"; }
 [[ -n "$SNAP" ]] || { usage; die "--snapshot DIR|ARCHIVE.gpg requis"; }
 SNAP_WORK=""
+READBACK=""
 cleanup_snapshot_temp() {
+  [[ -z "$READBACK" ]] || rm -rf "$READBACK"
   [[ -z "$SNAP_WORK" ]] || rm -rf "$SNAP_WORK"
+}
+verify_restored_bucket() {
+  local net="$1" endpoint="$2" image="$3" db_container="$4" db_user="$5" db_name="$6"
+  READBACK="$(mktemp -d "${TMPDIR:-/tmp}/finflow-readback.XXXXXX")"
+  mkdir -p "$READBACK/bucket"
+  docker run --rm --network "$net" -e MC_HOST_dst="$endpoint" --user "$(id -u):$(id -g)" \
+    -v "$(host_path "$READBACK/bucket"):/copy" --entrypoint mcli "$image" mirror "dst/${BUCKET}" /copy
+  docker exec -i "$db_container" psql -X -v ON_ERROR_STOP=1 -U "$db_user" -d "$db_name" -At \
+    < "$SCRIPT_DIR/dossier-files.sql" > "$READBACK/references.json"
+  run_python "$(host_path "$SCRIPT_DIR/objects.py")" verify "$(host_path "$SNAP")" \
+    --restored "$(host_path "$READBACK/bucket")" --references "$(host_path "$READBACK/references.json")"
 }
 trap cleanup_snapshot_temp EXIT
 if [[ -f "$SNAP" ]]; then
@@ -163,6 +176,8 @@ SQL
       --user 0:0 \
       -v "$(host_path "${SNAP}/minio"):/backup:ro" \
       --entrypoint mcli "$minio_client_image" mirror --overwrite --remove /backup "dst/${BUCKET}"
+    verify_restored_bucket "$network" "http://${minio_user}:${minio_pass}@minio:9000" "$minio_client_image" \
+      "$(compose_in "$dir" ps -q db)" "$PG_USER" "$PG_DB"
   fi
 
   if [[ "$RESTORE_SECRETS" -eq 1 && -f "${SNAP}/secrets.env.enc" ]]; then
@@ -346,12 +361,12 @@ restore_drill() {
 
   local i
   for i in $(seq 1 30); do
-    if docker exec "$db" pg_isready -U finflow >/dev/null 2>&1; then
+    if docker exec "$db" pg_isready -h 127.0.0.1 -U finflow -d finflow >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
-  docker exec "$db" pg_isready -U finflow >/dev/null
+  docker exec "$db" pg_isready -h 127.0.0.1 -U finflow -d finflow >/dev/null || die "PostgreSQL de recette indisponible."
 
   log "pg_restore → ${db}"
   docker run --rm --network "$net" \
@@ -367,7 +382,7 @@ restore_drill() {
   [[ "${tables// /}" -ge "$min_tables" ]] || die "Restore drill : trop peu de tables (${tables}, minimum ${min_tables})"
   ok "Base drill : ${tables// /} tables publiques"
 
-  if [[ -d "${SNAP}/minio" ]] && [[ "$(count_files "${SNAP}/minio")" -gt 0 ]]; then
+  if [[ -d "${SNAP}/minio" ]]; then
     docker run --rm --network "$net" \
       -e MC_HOST_dst="http://drill:drilldrill@${minio}:9000" \
       --entrypoint mcli "$minio_client_image" mb -p "dst/${BUCKET}" || true
@@ -376,15 +391,9 @@ restore_drill() {
       --user 0:0 \
       -v "$(host_path "${SNAP}/minio"):/backup:ro" \
       --entrypoint mcli "$minio_client_image" mirror --overwrite --remove /backup "dst/${BUCKET}"
-    local objects
-    objects="$(
-      docker run --rm --network "$net" \
-        -e MC_HOST_dst="http://drill:drilldrill@${minio}:9000" \
-        --entrypoint mcli "$minio_client_image" ls --recursive "dst/${BUCKET}" | wc -l | tr -d ' '
-    )"
-    ok "Bucket drill : ${objects} objets"
+    verify_restored_bucket "$net" "http://drill:drilldrill@${minio}:9000" "$minio_client_image" "$db" finflow finflow
   else
-    warn "Pas d'objets MinIO dans le snapshot"
+    warn "Ce snapshot exclut le stockage documentaire. Seule la restauration de la base peut être confirmée."
   fi
 
   if [[ -f "${SNAP}/secrets.env.enc" ]] && resolve_passphrase; then
@@ -396,7 +405,11 @@ restore_drill() {
     ok "Secrets du snapshot déchiffrables"
   fi
 
-  ok "Épreuve drill réussie (snapshot restaurable)"
+  if [[ -d "${SNAP}/minio" ]]; then
+    ok "Épreuve réussie : base et stockage documentaire restaurés et contrôlés."
+  else
+    ok "Épreuve de restauration PostgreSQL réussie (sauvegarde partielle)."
+  fi
 }
 
 if [[ "$TARGET" == "live" ]]; then

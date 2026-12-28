@@ -75,7 +75,7 @@ def store_contract_version(
 
 
 @transaction.atomic
-def record_signature(contract, *, signed_file, user, notes=None, contract_id=None):
+def record_signature(contract, *, signed_file, signature_date, user, notes=None, contract_id=None):
     application = CreditApplication.objects.select_for_update().get(pk=contract.application_id)
     engagement = None
     if contract.surety_engagement_id:
@@ -90,6 +90,24 @@ def record_signature(contract, *, signed_file, user, notes=None, contract_id=Non
     if contract is None:
         raise ValidationError("Cet acte n’est plus disponible.")
     assert_unsigned(contract)
+    if not timezone.localdate(contract.created_at) <= signature_date <= timezone.localdate():
+        raise ValidationError("La date de signature doit être comprise entre la génération de cette version et la réception du scan.")
+    from apps.clients.mandates import selected_mandates
+    for party, prefix in ((application.client, ""), (engagement.surety if engagement else None, "caution_")):
+        signers = (contract.context_snapshot or {}).get(prefix + "signataires") or []
+        if not signers:
+            continue
+        keys = []
+        for signer in signers:
+            key = signer.get("mandat_id")
+            if not key and party:
+                matches = [row["id"] for row in party.signing_mandates
+                           if row["name"] == signer.get("nom_complet") and row["reference"] == signer.get("reference_pouvoir")]
+                key = matches[0] if len(matches) == 1 else None
+            if not key:
+                raise ValidationError("Le pouvoir figurant sur cette version doit être identifié avant de constater la signature.")
+            keys.append(key)
+        selected_mandates(party, keys, as_of=signature_date)
     if contract_id is not None and str(contract_id) != str(contract.pk):
         raise ValidationError("La version affichée a changé. Actualisez le dossier.")
     if contract.category == ContractCategory.SURETY or engagement is not None:
@@ -98,13 +116,14 @@ def record_signature(contract, *, signed_file, user, notes=None, contract_id=Non
         assert_surety_contract_current(contract, engagement)
     contract.signed_file = signed_file
     contract.signed_at = timezone.now()
+    contract.signature_date = signature_date
     contract.status = GeneratedContract.Status.SIGNED
     contract.updated_by = user
     if notes is not None:
         contract.notes = notes
-    contract.save(update_fields=["signed_file", "signed_at", "status", "updated_by", "notes", "updated_at"])
-    if engagement and not engagement.signed_date:
-        engagement.signed_date = timezone.localdate(contract.signed_at)
+    contract.save(update_fields=["signed_file", "signed_at", "signature_date", "status", "updated_by", "notes", "updated_at"])
+    if engagement and engagement.signed_date != signature_date:
+        engagement.signed_date = signature_date
         engagement.save(update_fields=["signed_date", "updated_at"])
     refresh_contract_status(application, user)
     return contract

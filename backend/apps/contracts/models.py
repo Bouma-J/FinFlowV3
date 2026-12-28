@@ -242,7 +242,8 @@ class GeneratedContract(TenantScopedModel, AuthoredModel):
     signed_file = models.FileField(
         "scan signé", upload_to=signed_file_path, max_length=255, blank=True
     )
-    signed_at = models.DateTimeField("signé le", null=True, blank=True)
+    signed_at = models.DateTimeField("exemplaire signé enregistré le", null=True, blank=True)
+    signature_date = models.DateField("date de signature portée sur l’acte", null=True, blank=True)
     notes = models.TextField("observations", blank=True)
     replaces = models.ForeignKey(
         "self", on_delete=models.RESTRICT, related_name="revisions",

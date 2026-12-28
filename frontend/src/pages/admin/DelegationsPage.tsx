@@ -1,10 +1,10 @@
+import { PagedChoice } from "@/components/PagedChoice";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeftRight, Plus } from "lucide-react";
 import { useState, type FormEvent } from "react";
 
 import { api } from "@/api/client";
 import type {
-  AdminUser,
   Delegation,
   Paginated,
 } from "@/api/types";
@@ -14,7 +14,7 @@ import {
   Badge,
   Card,
   EmptyState,
-  PageHeader,
+  PageHeader, PaginationBar,
   Spinner,
   TenantScopeNotice,
 } from "@/components/ui";
@@ -28,11 +28,6 @@ function plusDaysISO(days: number) {
   const d = new Date();
   d.setDate(d.getDate() + days);
   return d.toISOString().slice(0, 10);
-}
-
-function userLabel(u: AdminUser) {
-  const name = `${u.first_name} ${u.last_name}`.trim();
-  return name || u.username;
 }
 
 export function AdminDelegationsPage() {
@@ -52,30 +47,18 @@ export function AdminDelegationsPage() {
   const [product, setProduct] = useState("");
   const [agency, setAgency] = useState("");
   const [stepKind, setStepKind] = useState("");
-  const products = useQuery({ queryKey: ["delegation-products", activeTenant], enabled: !needsTenant, queryFn: async () => (await api.get<Paginated<{ id: string; label: string }>>("/credit-products/", { params: { page_size: 300 } })).data });
-  const agencies = useQuery({ queryKey: ["delegation-agencies", activeTenant], enabled: !needsTenant, queryFn: async () => (await api.get<Paginated<{ id: string; name: string }>>("/agencies/", { params: { page_size: 300 } })).data });
   const [error, setError] = useState<string | null>(null);
-
-  const users = useQuery({
-    queryKey: ["admin-users-for-delegations", activeTenant],
-    queryFn: async () =>
-      (
-        await api.get<Paginated<AdminUser>>("/users/", {
-          params: { page_size: 300, is_active: true },
-        })
-      ).data,
-    enabled: !needsTenant,
-  });
+  const [page, setPage] = useState(1);
 
   const list = useQuery({
-    queryKey: ["admin-delegations", activeTenant, activeOnly],
+    queryKey: ["admin-delegations", activeTenant, activeOnly, page],
     queryFn: async () =>
       (
         await api.get<Paginated<Delegation>>("/delegations/", {
           params: {
             ...(activeOnly ? { is_active: true } : {}),
             ordering: "-start_date",
-            page_size: 100,
+            page_size: 50, page,
           },
         })
       ).data,
@@ -151,39 +134,11 @@ export function AdminDelegationsPage() {
           <form className="stack" onSubmit={onCreate}>
             <div className="form-grid two-col">
               <label className="field"><span>Plafond délégué dans la devise du produit ou, sans produit, de la filiale (facultatif)</span><input type="number" min={0} value={maxAmount} onChange={(event) => setMaxAmount(event.target.value)} /></label>
-              <label className="field"><span>Produit</span><select value={product} onChange={(event) => setProduct(event.target.value)}><option value="">Tous</option>{products.data?.results.map((row) => <option key={row.id} value={row.id}>{row.label}</option>)}</select></label>
-              <label className="field"><span>Agence</span><select value={agency} onChange={(event) => setAgency(event.target.value)}><option value="">Toutes les agences autorisées</option>{agencies.data?.results.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+              <PagedChoice endpoint="/credit-products/" label="Produit" empty="Tous les produits" value={product} onChange={setProduct} />
+              <PagedChoice endpoint="/agencies/" label="Agence" empty="Toutes les agences autorisées" value={agency} onChange={setAgency} />
               <label className="field"><span>Nature d'acte</span><select value={stepKind} onChange={(event) => setStepKind(event.target.value)}><option value="">Toutes</option><option value="CONSULTATIVE">Avis consultatif</option><option value="DECISIONAL">Décision</option></select></label>
-              <label className="field">
-                <span>Délégant *</span>
-                <select
-                  value={delegator}
-                  onChange={(e) => setDelegator(e.target.value)}
-                  required
-                >
-                  <option value="">— choisir —</option>
-                  {(users.data?.results ?? []).map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {userLabel(u)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span>Délégataire *</span>
-                <select
-                  value={delegate}
-                  onChange={(e) => setDelegate(e.target.value)}
-                  required
-                >
-                  <option value="">— choisir —</option>
-                  {(users.data?.results ?? []).map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {userLabel(u)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <PagedChoice endpoint="/users/" label="Délégant" value={delegator} onChange={setDelegator} required />
+              <PagedChoice endpoint="/users/" label="Délégataire" value={delegate} onChange={setDelegate} required />
               <label className="field">
                 <span>Début *</span>
                 <input
@@ -229,7 +184,7 @@ export function AdminDelegationsPage() {
           <input
             type="checkbox"
             checked={activeOnly}
-            onChange={(e) => setActiveOnly(e.target.checked)}
+            onChange={(e) => { setActiveOnly(e.target.checked); setPage(1); }}
           />
           <span>Actives seulement</span>
         </label>
@@ -244,7 +199,7 @@ export function AdminDelegationsPage() {
                 <th>Délégant</th>
                 <th>Délégataire</th>
                 <th>Période</th>
-                <th>Motif</th>
+                <th>Périmètre et motif</th>
                 <th>Statut</th>
                 <th></th>
               </tr>
@@ -257,7 +212,7 @@ export function AdminDelegationsPage() {
                   <td className="small">
                     {d.start_date} → {d.end_date}
                   </td>
-                  <td className="small">{d.reason || "—"}{d.max_amount && <div>Plafond : {d.max_amount}</div>}{d.step_kind && <div>{d.step_kind}</div>}</td>
+                  <td className="small">{d.reason || "—"}<div>Produit · {d.product_label || d.product || "Tous"}</div><div>Agence · {d.agency_name || d.agency || "Toutes les agences autorisées"}</div><div>Plafond · {d.max_amount != null ? `${d.max_amount} ${d.limit_currency ?? ""}` : "Sans plafond"}</div><div>Acte · {{ CONSULTATIVE: "Avis consultatif", DECISIONAL: "Décision" }[d.step_kind ?? ""] || "Tous"}</div></td>
                   <td>
                     <Badge
                       value={
@@ -299,6 +254,7 @@ export function AdminDelegationsPage() {
             </tbody>
           </table>
         )}
+        <PaginationBar page={page} count={list.data?.count ?? 0} pageSize={50} onPageChange={setPage} />
       </Card>
     </div>
   );

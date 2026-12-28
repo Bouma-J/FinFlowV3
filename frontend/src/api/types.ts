@@ -137,6 +137,9 @@ export interface AdminUser {
 }
 
 export interface Delegation {
+  product_label?: string;
+  agency_name?: string;
+  limit_currency?: string | null;
   max_amount?: string | null;
   product?: string | null;
   agency?: string | null;
@@ -308,6 +311,8 @@ export interface CbsRefSyncReport {
 }
 
 export interface NotificationSettings {
+  document_reminder_days?: number;
+  document_repeat_days?: number;
   id: string;
   enabled: boolean;
   notify_on_step: boolean;
@@ -316,6 +321,9 @@ export interface NotificationSettings {
   notify_on_return: boolean;
   notify_collection_email: boolean;
   notify_collection_sms: boolean;
+  sms_provider?: string;
+  sms_policy?: string;
+  sms_consent_required?: boolean;
   notify_collection_transfer: boolean;
   notify_collection_dialogue: boolean;
   from_email: string;
@@ -422,6 +430,8 @@ export interface CreditReadiness {
 }
 
 export interface NotificationLog {
+  attempts?: number;
+  retry_at?: string | null;
   id: string;
   kind: string;
   kind_display: string;
@@ -516,6 +526,7 @@ export interface GuaranteeReleaseRequest {
 }
 
 export interface ClientReceivedCredit {
+  local_statement?: { as_of: string; total_balance: string } | null;
   application_id: string;
   application_reference: string;
   application_status: string;
@@ -539,6 +550,7 @@ export interface ClientReceivedCredits {
   client_id: string;
   checked_at: string;
   received_count: number;
+  awaiting_reconciliation_count?: number;
   active_count: number;
   settled_count: number;
   defaulted_count: number;
@@ -575,6 +587,7 @@ export interface ReleaseClientContext {
 }
 
 export interface DationAsset {
+  currency: string;
   id: string;
   source: "EXISTING_GUARANTEE" | "ADDITIONAL" | string;
   source_display: string;
@@ -590,6 +603,7 @@ export interface DationAsset {
 }
 
 export interface DationFee {
+  currency: string;
   id: string;
   asset: string | null;
   fee_type: string;
@@ -726,6 +740,7 @@ export interface GuaranteeFormalizationRequest {
 }
 
 export interface GedDocument {
+  held?: boolean;
   verification_status?: "PENDING" | "VERIFIED" | "REJECTED";
   verified_by?: string | null;
   verified_at?: string | null;
@@ -797,6 +812,7 @@ export interface SigningMandate {
 }
 
 export interface Client {
+  reference_under_review?: boolean;
   custom_fields?: Record<string, unknown>;
   id: string;
   reference: string;
@@ -878,6 +894,8 @@ export interface Client {
   cbs_registration_date: string | null;
   cbs_creation_date: string | null;
   cbs_credit_limit: string | null;
+  cbs_limit_currency: string;
+  cbs_limit_as_of: string | null;
   cbs_est_valide: boolean | null;
   cbs_point_of_service_id: string;
   cbs_point_of_service_name: string;
@@ -996,7 +1014,11 @@ export interface Surety {
   /** Montant cautionné (engagement ouvert / total engagé) — liste. */
   guaranteed_amount?: string | null;
   commitment_ceiling: string;
-  total_committed: string;
+  ceiling_currency?: string;
+  additional_ceilings?: Record<string, string>;
+  available_by_currency?: Record<string, string>;
+  committed_by_currency?: Record<string, string>;
+  total_committed: string | null;
   available_ceiling: string | null;
   is_active: boolean;
   engagements?: SuretyEngagement[];
@@ -1102,6 +1124,14 @@ export interface FeesBreakdown {
 }
 
 export interface PricingQuote {
+  regulated_offer_enabled?: boolean;
+  regulated_offer?: {
+    method: string; qualification: string; currency: string; as_of: string; fingerprint: string;
+    annual_pct: string; period_pct: string; cap_pct: string; within_cap: boolean; unit: string;
+    gross: string; net_received: string; initial_for_rate: string; savings_return: string;
+    fees: { label: string; gross: string; included: string; tax: string; reason: string }[];
+    flows: { date: string; outgoing: string; returned_savings: string; for_rate: string }[];
+  };
   simulation_conventions?: import("./simulation").SimulationConventions;
   engine: "LEGACY" | "CONFIGURED"; currency: string; band: string | null;
   rates: { interest_rate: string; fees_rate: string; mandatory_savings_rate: string };
@@ -1253,6 +1283,7 @@ export interface CreditApplication {
   disbursement_requested_at?: string | null;
   settlement_detail?: string;
   loan_disbursement_status?: string | null;
+  post_loss?: WriteOff["post_loss"];
   disbursement_requested_by?: string | null;
   setup_authorization?: CreditSetupState["authorization"];
   cbs_demande_number?: string;
@@ -1506,7 +1537,7 @@ export interface FinancialAnalysis {
   // Commun — endettement existant
   existing_debt_institution: string;
   existing_debt_initial_amount: string;
-  existing_debt_monthly: string;
+  existing_debt_monthly: string | null;
   // Trésorerie prévisionnelle
   projected_monthly_inflows: string;
   projected_monthly_outflows: string;
@@ -1753,6 +1784,7 @@ export interface FieldVisit {
 }
 
 export interface SuretyEngagement {
+  currency?: string;
   id: string;
   surety: string;
   surety_display: string;
@@ -1802,6 +1834,7 @@ export interface ProductChecklistItem {
 }
 
 export interface DocumentCategory {
+  retention_days?: number | null;
   id: string;
   code: string;
   label: string;
@@ -2018,6 +2051,7 @@ export interface GuaranteeProcessBusy {
 }
 
 export interface Guarantee {
+  valuation_currency: string;
   id: string;
   reference: string;
   guarantee_type: string;
@@ -2198,6 +2232,8 @@ export const GUARANTEE_LABELS = {
     PENDING: "En attente de formalisation",
     ACTIVE: "Active",
     RELEASED: "Mainlevée",
+    AWAITING_TRANSFER: "Transfert et entrée d’actif à justifier",
+    ACQUIRED: "Bien acquis, entrée documentée",
     REALIZED: "Réalisée",
     TRANSFERRED: "Transférée",
   } as Record<string, string>,
@@ -2269,12 +2305,19 @@ export interface DashboardData {
       rejected: number;
       returned: number;
       approval_rate_pct: number | null;
+      cbs_pending?: number;
+      cbs_review?: number;
+      cbs_declined?: number;
       disbursement_rate_pct: number | null;
     };
   };
   portfolio: {
     cohorts?: {
       as_of: string;
+      score_monitoring?: { generation: string; product: string; product_id: string; currency: string; days: number;
+        scale: string | null; level: number | null; authority_exception: boolean | null; loans: number; scored: number;
+        mature: number; observed: number; late: number; losses: number; weights_known: number;
+        mean_score: string | null; mean_criterion_coverage: string | null }[];
       totals?: {
         currency: string; loans: number; active: number; par_observed: number;
         principal: string | number; principal_at_risk: string | number;
@@ -2292,8 +2335,10 @@ export interface DashboardData {
       }[];
     };
     active_loans: number;
+    loss_register?: { currency: string; authorized: string | number; booked: string | number; historical: string | number; recovered: string | number; waived: string | number; remaining: string | number }[];
     balances_by_currency?: {
       currency: string; outstanding: string | number; disbursed: string | number; active: number; loans: number;
+      local_funding_pending?:number; local_pending_principal?:string | number; local_funding_reconciled?:number;
     }[];
     total_loans: number;
     disbursed_total: string | number | null;
@@ -2429,6 +2474,7 @@ export interface ApplicableTemplate {
 }
 
 export interface GeneratedContract {
+  signature_date: string | null;
   id: string;
   application: string;
   template: string | null;
@@ -2478,7 +2524,7 @@ export type CollectionActionType =
   | "LEGAL"
   | "DATION";
 
-export type PromiseStatus = "PENDING" | "KEPT" | "BROKEN";
+export type PromiseStatus = "PENDING" | "KEPT" | "BROKEN" | "REVIEW";
 
 export type InstallmentStatus = "PENDING" | "PAID" | "PARTIAL" | "OVERDUE";
 
@@ -2506,6 +2552,8 @@ export interface PaymentPromise {
   id: string;
   case: string;
   amount: string;
+  paid_amount?: string | null;
+  remaining_amount?: string | null;
   promised_date: string;
   status: PromiseStatus;
   status_display: string;
@@ -2858,7 +2906,12 @@ export interface LoanRestructurePreview {
   cbs_note?: string;
 }
 
+export interface CollectionPosting {
+  kind: string; reference: string; source: string; value_date: string; amount: string; currency: string;
+}
+
 export interface LoanRestructure {
+  postings?: CollectionPosting[];
   id: string;
   loan?: string;
   case?: string | null;
@@ -2888,7 +2941,14 @@ export interface LoanRestructure {
 }
 
 export interface WriteOff {
+  post_loss?: {booked:string; recovered:string; waived:string; remaining:string} | null;
+  releases?: {id:string; reference:string; currency:string; amount:string; effect_on:string; evidence:string;
+    evidence_version:number; authority:string; status:"PENDING"|"APPROVED"|"REJECTED"; submitted_by:string; comment:string}[];
+  postings?: CollectionPosting[];
   id: string;
+  balance_evidence?: Partial<Record<"requested" | "approved", {
+    source: "CBS" | "LOCAL"; reference: string; as_of: string; principal: string; currency: string;
+  }>>;
   amount: string;
   write_off_date: string;
   reason: string;
@@ -2926,6 +2986,7 @@ export interface CollectionCase {
   id: string;
   loan: string;
   loan_status: string;
+  currency?: string;
   loan_principal: string;
   application_id: string;
   application_reference: string;

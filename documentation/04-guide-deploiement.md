@@ -187,7 +187,7 @@ cron : [13 — Déploiement Ubuntu §11](13-guide-deploiement-ubuntu.md).
 |----------|-------|
 | 502 sur /api | Backend down — `docker compose logs backend` |
 | Health storage KO | MinIO / credentials S3 |
-| Login MFA bloqué | `auth/mfa/disable` ou reset `mfa_secret` en admin |
+| Connexion MFA bloquée | Vérifier l’heure du téléphone et l’état MFA dans Administration → Utilisateurs. En cas de perte du facteur, orienter le titulaire vers le support de la filiale. |
 | Fichiers 404 | `STORAGE_BACKEND` et `AWS_S3_CUSTOM_DOMAIN` |
 | Worker silencieux | Redis, `CELERY_BROKER_URL`, logs worker |
 | Seed réapparaît | `SEED_DEMO` encore à 1 |

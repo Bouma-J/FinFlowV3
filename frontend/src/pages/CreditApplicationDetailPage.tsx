@@ -94,6 +94,7 @@ import { financedShare } from "@/components/financingPlan";
 import { CollateralSummaryCard } from "@/components/CollateralSummaryCard";
 import { DecisionPanel } from "@/components/DecisionPanel";
 import { CbsSettlementPanel } from "@/components/CbsSettlementPanel";
+import { RegulatedOfferPanel } from "@/components/RegulatedOfferPanel";
 import { CreditGovernancePanel } from "@/components/CreditGovernancePanel";
 import { RenewGuaranteesPanel } from "@/components/RenewGuaranteesPanel";
 import { SuretyEngagementActions } from "@/components/SuretyEngagementActions";
@@ -1630,10 +1631,12 @@ function GeneratedContractRow({
 }) {
   const [error, setError] = useState<string | null>(null);
 
+  const [signatureDate, setSignatureDate] = useState("");
   const uploadSigned = useMutation({
     mutationFn: async (file: File) => {
       const fd = new FormData();
       fd.append("signed_file", file);
+      fd.append("signature_date", signatureDate);
       return (
         await api.post(
           `/generated-contracts/${contract.id}/upload_signed/`,
@@ -1680,6 +1683,7 @@ function GeneratedContractRow({
             Télécharger
           </a>
         )}
+        {contract.signed_at && <span className="muted small">{contract.signature_date ? `Signé le ${formatDate(contract.signature_date)} · ` : "Date de signature à confirmer · "}Reçu le {formatDate(contract.signed_at)}</span>}
         {contract.signed_file && (
           <a
             className="btn btn-ghost btn-sm"
@@ -1692,13 +1696,14 @@ function GeneratedContractRow({
           </a>
         )}
         {canUpload && contract.status === "GENERATED" && !contract.signed_file && !contract.signed_at && (
+          <><label className="field">Date figurant sur l’acte<input type="date" value={signatureDate} onChange={e => setSignatureDate(e.target.value)} /></label>
           <label className="btn btn-ghost btn-sm" style={{ cursor: "pointer" }}>
             <Upload size={14} />
             Importer signé
             <input
               type="file"
               accept=".pdf,.jpg,.jpeg,.png"
-              disabled={uploadSigned.isPending}
+              disabled={!signatureDate || uploadSigned.isPending}
               hidden
               onChange={(e) => {
                 const file = e.target.files?.[0];
@@ -1706,7 +1711,7 @@ function GeneratedContractRow({
                 if (file) uploadSigned.mutate(file);
               }}
             />
-          </label>
+          </label></>
         )}
       </div>
       {error && <div className="form-error">{error}</div>}
@@ -2431,10 +2436,15 @@ export function CreditApplicationDetailPage() {
                     <span className="muted">{app.agency_display}</span>
                   )}
                 </div>
+                {app.post_loss && <p>Capital radié {formatMoney(app.post_loss.booked,app.currency)}
+                  {" · "}encaissé {formatMoney(app.post_loss.recovered,app.currency)}
+                  {" · "}remis par acte {formatMoney(app.post_loss.waived,app.currency)}
+                  {" · "}<strong>restant dû après radiation {formatMoney(app.post_loss.remaining,app.currency)}</strong></p>}
               </div>
             </div>
 
             <div className="credit-hero-actions">
+              {hasPerm(user, "customer_care.view_complaint") && <Link className="btn btn-banner" to={`/reclamations?dossier=${app.id}`}>Réclamations</Link>}
               <Link className="btn btn-banner" to="/dossiers">
                 <ArrowLeft size={15} />
                 Retour
@@ -2829,6 +2839,7 @@ export function CreditApplicationDetailPage() {
           {["CBS_PENDING", "CBS_REVIEW", "CBS_DECLINED"].includes(app.status) &&
             <CbsSettlementPanel application={app} />}
           <CreditGovernancePanel applicationId={app.id} status={app.status} />
+          {app.pricing_quote?.regulated_offer_enabled && <RegulatedOfferPanel application={app} />}
           <ViewSection
             id="sec-client-profile"
             icon={UserRound}
@@ -3319,7 +3330,7 @@ export function CreditApplicationDetailPage() {
                       )}
                     </span>
                     <span className="muted">
-                      {formatMoney(g.current_value, cur)}
+                      {formatMoney(g.current_value, g.valuation_currency || "devise à confirmer")}
                       {g.guarantee_type === "MORTGAGE" && g.ltv_ratio && (
                         <> · Valeur à considérer / crédit {(Number(g.ltv_ratio) * 100).toFixed(0)} %</>
                       )}

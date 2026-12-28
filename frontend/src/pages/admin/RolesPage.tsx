@@ -3,6 +3,7 @@ import { KeyRound, Plus } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { api } from "@/api/client";
+import { AccessReviewPanel, SensitiveChangePanel } from "@/components/SensitiveChangePanel";
 import type { BusinessCapability, Paginated, Permission, Role, RoleOption } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
 import { isFinflowAdmin } from "@/auth/routePerms";
@@ -89,6 +90,7 @@ export function AdminRolesPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["admin-roles"] });
       setSelected(null);
+      qc.invalidateQueries({ queryKey: ["sensitive-changes"] });
       void refreshUser();
     },
   });
@@ -128,6 +130,9 @@ export function AdminRolesPage() {
         subtitle="Rôles et permissions de la filiale active"
       />
 
+      {savePerms.data?.status === "PENDING" && <p role="status">{savePerms.data.detail}</p>}
+      <SensitiveChangePanel kind="ROLE" />
+      <AccessReviewPanel />
       <form
         className="inline-form row"
         onSubmit={(e) => {

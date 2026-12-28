@@ -692,6 +692,7 @@ test("un agent habilité au dépôt enregistre le scan d’un dossier de son pé
   const archived = section.locator(".generated-contract-row").filter({ hasText: "Prêt archivé" });
   await expect(archived.getByRole("link", { name: "Version signée" })).toHaveAttribute("href", signUrl);
   await expect(archived.getByLabel("Importer signé")).toHaveCount(0);
+  await current.getByLabel("Date figurant sur l’acte").fill("2026-07-20");
   await current.getByLabel("Importer signé").setInputFiles({
     name: "acte.pdf", mimeType: "application/pdf", buffer: Buffer.from("scan de recette"),
   });
@@ -740,6 +741,7 @@ test("le dépôt d’un cautionnement désigne la version affichée à l’agent
     name: "caution.pdf", mimeType: "application/pdf", buffer: Buffer.from("scan de recette"),
   });
   await expect(page.getByRole("button", { name: "Créer une nouvelle version" })).toHaveCount(0);
+  await page.getByLabel("Date figurant sur l’acte").fill("2026-07-20");
   const uploaded = page.waitForRequest((req) => req.url().endsWith("/engagement/upload_signed/"));
   await page.getByRole("button", { name: "Déposer le signé" }).click();
   expect((await uploaded).postDataBuffer()?.toString("utf8")).toContain('name="contract_id"\r\n\r\nversion-a-signer');
@@ -1642,7 +1644,7 @@ test("un engagement sélectionne une caution et transmet le montant et le type",
   await authenticateInBrowser(page, user);
   const surety = {
     id: "surety-e2e", display_name: "Entreprise de caution E2E", surety_type: "MORAL",
-    activity: "Garantie commerciale", commitment_ceiling: "1000000",
+    activity: "Garantie commerciale", commitment_ceiling: "1000000", ceiling_currency: "XOF",
     total_committed: "250000", available_ceiling: "750000",
   };
   await page.route(/\/api\/v1\/sureties\/(?=\?|$)/, async (route) => {
@@ -1688,20 +1690,20 @@ test("un engagement sélectionne une caution et transmet le montant et le type",
   });
 });
 
-test("la modification d'une caution envoie ses changements sans changer son type", async ({ page }) => {
+test("une caution historique permet de confirmer sa devise et conserve son type", async ({ page }) => {
   const user = makeUser(["sureties.view_surety", "sureties.change_surety"]);
   await authenticateInBrowser(page, user);
   const surety = {
     id: "surety-edit-e2e", display_name: "Entreprise caution recette", surety_type: "MORAL",
     company_name: "Entreprise caution recette", legal_form: "SARL", ifu: "IFU-E2E-01",
     rccm: "RCCM-E2E-01", activity: "Commerce", city: "Abidjan",
-    commitment_ceiling: "1000000", additional_phones: [],
+    commitment_ceiling: "1000000", ceiling_currency: "", additional_phones: [],
   };
   let updateBody = "";
   await page.route(/\/api\/v1\/sureties\/surety-edit-e2e\/$/, async (route) => {
     if (route.request().method() === "PATCH") {
       updateBody = (await route.request().postDataBuffer())?.toString("latin1") ?? "";
-      await route.fulfill({ json: { ...surety, city: "Dakar" } });
+      await route.fulfill({ json: { ...surety, city: "Dakar", ceiling_currency: "EUR" } });
       return;
     }
     if (route.request().method() === "GET") {
@@ -1716,6 +1718,11 @@ test("la modification d'une caution envoie ses changements sans changer son type
   await expect(page.getByRole("button", { name: "Personne physique" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Entreprise", exact: true })).toBeDisabled();
   await page.getByRole("textbox", { name: "Ville", exact: true }).fill("Dakar");
+  await expect(page.getByLabel("Devise du plafond")).toHaveValue("");
+  await page.getByLabel("Devise du plafond").fill("EUR");
+  await page.getByRole("button", { name: "Ajouter un plafond dans une autre devise" }).click();
+  await page.getByLabel("Devise complémentaire").fill("XOF");
+  await page.getByLabel("Plafond complémentaire").fill("250000");
   const updateResponse = page.waitForResponse((response) =>
     response.url().endsWith("/api/v1/sureties/surety-edit-e2e/")
       && response.request().method() === "PATCH",
@@ -1727,6 +1734,8 @@ test("la modification d'une caution envoie ses changements sans changer son type
   expect(updateBody).toContain("Dakar");
   expect(updateBody).toContain('name="surety_type"');
   expect(updateBody).toContain("MORAL");
+  expect(updateBody).toContain('{"XOF":"250000"}');
+  expect(updateBody).toMatch(/name="ceiling_currency"\r?\n\r?\nEUR/);
 });
 
 test("la modification d'une hypothèque envoie l'adresse actualisée sans changer le type", async ({ page }) => {
@@ -1759,6 +1768,12 @@ test("la modification d'une hypothèque envoie l'adresse actualisée sans change
   await expect(page.getByRole("heading", { name: "Modifier la garantie" })).toBeVisible();
   await expect(page.getByLabel("Numéro du document *")).toHaveValue("TF-E2E-EDIT");
   await page.getByLabel("Adresse du bien").fill("Dakar");
+  const currency = page.getByLabel("Devise de la garantie");
+  await expect(currency).toHaveValue("");
+  await page.getByRole("button", { name: "Enregistrer les modifications" }).click();
+  await expect(currency).toBeFocused();
+  expect(updateBody).toBe("");
+  await currency.fill("XOF");
   const updateResponse = page.waitForResponse((response) =>
     response.url().endsWith("/api/v1/guarantees/guarantee-edit-e2e/")
       && response.request().method() === "PATCH",
@@ -1768,6 +1783,7 @@ test("la modification d'une hypothèque envoie l'adresse actualisée sans change
   await expect(page).toHaveURL(/\/garanties\/guarantee-edit-e2e$/);
   expect(updateBody).toContain('name="guarantee_type"');
   expect(updateBody).toContain("MORTGAGE");
+  expect(updateBody).toMatch(/name="valuation_currency"\r?\n\r?\nXOF/);
   expect(updateBody).toContain('name="address"');
   expect(updateBody).toContain("Dakar");
 });
@@ -1996,21 +2012,26 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
     display_name: "Client dation",
   };
   let createPayload: Record<string, unknown> | null = null;
+  const loanApplication = {
+    ...editableCreditFixture, client: client.id, reference: "DOS-DATION-EUR", currency: "EUR", status: "DISBURSED",
+  };
+  const otherLoan = { ...loanApplication, id: "autre-pret", reference: "DOS-DATION-XOF", currency: "XOF" };
+  const previewRequests: URLSearchParams[] = [];
   const created = {
     id: "dation-e2e", reference: "DAT-FIL01-0001", client: client.id,
-    client_display: client.display_name, application: null, application_reference: null,
+    client_display: client.display_name, application: loanApplication.id, application_reference: loanApplication.reference,
     agency: null, cbs_client_id: client.cbs_client_id, cbs_total_outstanding: "1000000",
-    cbs_currency: "XOF", cbs_checked_at: null, cbs_raw: {},
+    cbs_currency: loanApplication.currency, cbs_checked_at: null, cbs_raw: {loan_claim:{source:"CBS", reference:"PRET-EUR-21"}},
     asset_description: "Terrain agricole", asset_value: "1500000",
     assets: [{
       id: "dation-asset-e2e", source: "ADDITIONAL", source_display: "Bien additionnel",
       asset_type: "REAL_ESTATE", asset_type_display: "Immobilier", guarantee: null,
       guarantee_reference: null, guarantee_type_display: null, description: "Terrain agricole",
-      value: "1500000", notes: "", created_at: "2026-10-25T10:00:00Z",
+      value: "1500000", currency: loanApplication.currency, notes: "", created_at: "2026-10-25T10:00:00Z",
     }],
     fees: [{
       id: "dation-fee-e2e", fee_type: "NOTARY", fee_type_display: "Notaire / acte",
-      label: "Acte notarié", amount: "25000", payer: "CLIENT", payer_display: "Client",
+      label: "Acte notarié", amount: "25000", currency: loanApplication.currency, payer: "CLIENT", payer_display: "Client",
       fee_date: null, recoverable: true, notes: "", created_at: "2026-10-25T10:00:00Z",
     }],
     assets_total_value: "1500000", fees_client_total: "25000", fees_institution_total: "0",
@@ -2028,14 +2049,26 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
   let detailDation = created;
 
   await page.route(/\/api\/v1\/clients\//, async (route) => {
-    await route.fulfill({ json: paginated([client]) });
+    await route.fulfill({ json: new URL(route.request().url()).pathname.endsWith("/" + client.id + "/") ? client : paginated([client]) });
+  });
+  await page.route(/\/api\/v1\/credit-applications\//, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/"+loanApplication.id+"/")) return route.fulfill({json:loanApplication});
+    if (url.searchParams.get("client") === client.id && url.searchParams.get("status") === "DISBURSED")
+      return route.fulfill({json:paginated([otherLoan,loanApplication])});
+    return route.fallback();
   });
   await page.route(/\/api\/v1\/dation-requests\//, async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (path.endsWith("/preview-cbs/")) {
+      const params = new URL(request.url()).searchParams;
+      previewRequests.push(params);
+      if (params.get("application") !== loanApplication.id || params.get("client") !== client.id)
+        return route.fulfill({status:400,json:{detail:"Choisissez le dossier financé concerné."}});
       await route.fulfill({
-        json: { cbs_client_id: client.cbs_client_id, total_outstanding: "1000000", currency: "XOF", breakdown: [] },
+        json: { cbs_client_id: client.cbs_client_id, total_outstanding: "1000000", currency: loanApplication.currency,
+          source:"CBS", loan_reference:"PRET-EUR-21", checked_at:"2026-10-25T10:00:00Z", breakdown: [] },
       });
     } else if (path === "/api/v1/dation-requests/" && request.method() === "POST") {
       createPayload = request.postDataJSON() as Record<string, unknown>;
@@ -2057,7 +2090,11 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
   await openPage(page, "/dations/nouvelle");
   await page.getByPlaceholder("Matricule Core Banking, nom, dénomination ou référence…").fill("Client dation");
   await page.locator(".client-ac .ac-item").click();
-  await expect(page.getByText("Créance CBS", { exact: true })).toBeVisible();
+  await expect(page.getByText("Choisissez le dossier du prêt visé pour interroger sa situation individuelle.")).toBeVisible();
+  expect(previewRequests).toHaveLength(0);
+  await page.getByRole("combobox",{name:"Dossier du prêt visé *"}).selectOption({label:loanApplication.reference});
+  await expect(page.getByText("Créance du prêt", { exact: true })).toBeVisible();
+  expect(previewRequests[0].get("application")).toBe(loanApplication.id);
   await expect(page.locator(".dation-coverage-metrics")).toContainText(/1.*000.*000/);
 
   await page.getByRole("button", { name: "Ajouter", exact: true }).first().click();
@@ -2077,10 +2114,10 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
   await page.getByRole("button", { name: "Créer le brouillon" }).click();
   await createRequest;
   expect(createPayload).toEqual({
-    client: client.id, application: null, cbs_client_id: client.cbs_client_id,
+    client: client.id, application: loanApplication.id, cbs_client_id: client.cbs_client_id,
     as_draft: true, require_full_coverage: true, guarantee_ids: [],
-    additional_assets: [{ description: "Terrain agricole", value: "1500000", asset_type: "REAL_ESTATE" }],
-    fees: [{ fee_type: "NOTARY", label: "Acte notarié", amount: "25000", payer: "CLIENT" }],
+    additional_assets: [{ description: "Terrain agricole", value: "1500000", currency:"EUR", asset_type: "REAL_ESTATE" }],
+    fees: [{ fee_type: "NOTARY", label: "Acte notarié", amount: "25000", currency:"EUR", payer: "CLIENT" }],
     comment: "Test dation",
   });
   await expect(page).toHaveURL(/\/dations\/dation-e2e$/);
@@ -2770,7 +2807,8 @@ test("l'hypothèque valide ses informations et transmet ses justificatifs", asyn
   await save.click();
   await expect(page.locator(".form-error")).toHaveText("Indiquez la valeur d'expertise.");
 
-  await page.getByLabel("Valeur expertisée (XOF)").fill("1000000");
+  await expect(page.getByLabel("Devise de la garantie")).toHaveValue("XOF");
+  await page.getByLabel(/^Valeur expertisée/).fill("1000000");
   await save.click();
   await expect(page.locator(".form-error")).toHaveText("Indiquez la date de l'expertise.");
 
@@ -2818,7 +2856,8 @@ test("le gage véhicule exige son numéro de châssis", async ({ page }) => {
   await expect(page.getByLabel("Type de document")).toHaveValue("REGISTRATION_CARD");
   await page.getByLabel("Numéro du document").fill("CG-E2E-001");
   await page.getByLabel("Date d'établissement").fill("2026-01-15");
-  await page.getByLabel("Valeur expertisée (XOF)").fill("1000000");
+  await expect(page.getByLabel("Devise de la garantie")).toHaveValue("XOF");
+  await page.getByLabel(/^Valeur expertisée/).fill("1000000");
   await page.getByLabel("Date de l'expertise").fill("2026-01-15");
   await page.getByLabel("Nom de l'expert").fill("Expert recette");
   await page.getByRole("button", { name: "Enregistrer la garantie" }).click();
@@ -2948,6 +2987,41 @@ test("la GED combine ses filtres et permet de les réinitialiser", async ({ page
   await expect(moduleFilter).toHaveValue("");
   await expect(page.getByPlaceholder("Nom de fichier, catégorie, déposant…")).toHaveValue("");
   await expect(page.getByText("Aucun document dans la GED pour ces filtres.", { exact: true })).toBeVisible();
+});
+
+test("la GED permet de prendre en charge puis de clôturer le renouvellement avec une pièce valide", async ({ page }) => {
+  const user = makeUser(["documents.view_document", "documents.change_document"]);
+  await installApiMocks(page, { user });
+  await page.addInitScript((id) => {
+    localStorage.setItem("finflow_access", "e2e-access");
+    localStorage.setItem("finflow_refresh", "e2e-refresh");
+    localStorage.setItem("finflow_tenant", id);
+  }, tenantId);
+  let claimed = false, completed = false;
+  await page.route(/\/api\/v1\/documents\/renewals\//, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/handle/")) {
+      if (route.request().postDataJSON().replacement === "preuve-2") completed = true;
+      else claimed = true;
+      await route.fulfill({ json: { detail: "OK" } });
+    } else if (url.pathname.endsWith("/candidates/")) {
+      await route.fulfill({ json: [{id: "preuve-2", name: "Attestation valide", version: 2, expiry_date: "2028-01-01"}] });
+    } else {
+      const row = { id: "renewal", name: "Attestation crédit", mandatory: true, can_claim: !claimed, due_date: "2027-01-01",
+        owner: claimed ? user.id : null, owner_name: claimed ? "Gestionnaire" : "", acknowledged_at: claimed ? "2026-12-28" : null,
+        completed_at: completed ? "2026-12-28" : null };
+      await route.fulfill({ json: paginated((url.searchParams.get("status") === "completed") === completed ? [row] : []) });
+    }
+  });
+  await openPage(page, "/documents");
+  await page.getByText("Pièces à renouveler", { exact: true }).click();
+  await page.getByRole("button", { name: "Prendre en charge" }).click();
+  await page.getByRole("button", { name: "Associer la pièce renouvelée" }).click();
+  await page.getByLabel("Pièce vérifiée").selectOption("preuve-2");
+  await page.getByRole("button", { name: "Clôturer", exact: true }).click();
+  await expect(page.getByText("Aucune pièce pour cette sélection.")).toBeVisible();
+  await page.getByLabel("Afficher les renouvellements clôturés").check();
+  await expect(page.getByRole("row").filter({hasText: "Attestation crédit"})).toContainText("Clôturé");
 });
 
 test("la GED vérifie ou rejette un document avec son commentaire", async ({ page }) => {
@@ -3089,6 +3163,37 @@ test("le simulateur envoie ses paramètres et affiche l'échéancier retourné",
   });
   await expect(page.getByText("1 échéance", { exact: false })).toBeVisible();
   await expect(page.getByText("Nombre d'échéances")).toBeVisible();
+});
+
+test("rapprocher un relevé et son versement sur un prêt local", async ({ page }) => {
+  const user = makeUser(["credits.view_loan", "documents.view_document", "collections.add_repayment", "credits.view_creditapplication"]);
+  await authenticateInBrowser(page, user);
+  await page.route("**/api/v1/loans/?**", route => route.fulfill({ json: paginated([{
+    id: "loc-1", application: "app-loc", application_reference: "DOS-LOCAL", client_display: "Client recette",
+    currency: "XOF", principal: "1000", duration_months: 1, disbursed_at: "2026-10-01",
+    status: "ACTIVE", cbs_disbursement_status: "LOCAL", local_statement_applicable: true,
+  }]) }));
+  await page.route("**/api/v1/documents/?**", route => route.fulfill({ json: paginated([
+    { id: "piece-locale", name: "Relevé vérifié", verification_status: "VERIFIED" },
+  ]) }));
+  await page.route("**/api/v1/loans/loc-1/local-statement/", route => route.fulfill({ status: 201, json: { id: "recette" } }));
+  await openPage(page, "/prets");
+  await page.getByRole("button", { name: "Rapprocher un relevé" }).click();
+  await page.getByLabel("Référence du relevé").fill("AR-01");
+  await page.getByLabel("Date du relevé").fill("2026-11-01");
+  await page.getByLabel("Justificatif du dossier").selectOption("piece-locale");
+  await page.getByLabel("Capital restant dû").fill("800");
+  await page.getByLabel("Solde total dû").fill("800");
+  await page.getByLabel("Montant en retard").fill("0");
+  await page.getByRole("button", { name: "Ajouter un versement du relevé" }).click();
+  await page.getByLabel("Référence du mouvement").fill("M1");
+  await page.getByLabel("Date de paiement").fill("2026-10-31");
+  await page.getByLabel("Montant à imputer").fill("200");
+  const sent = page.waitForRequest(r => r.url().endsWith("/local-statement/") && r.method() === "POST");
+  await page.getByRole("button", { name: "Valider le rapprochement" }).click();
+  expect((await sent).postDataJSON()).toMatchObject({ currency: "XOF", evidence: "piece-locale",
+    movements: [{ reference: "M1", amount: "200", payment_date: "2026-10-31" }] });
+  await expect(page.getByRole("status").filter({ hasText: "Relevé rapproché" })).toBeVisible();
 });
 
 test("les prêts exposent un état de chargement avant le résultat", async ({ page }) => {
@@ -3476,25 +3581,53 @@ test("un lecteur des connecteurs ne peut ni modifier ni déclencher une opérati
   expect(requests.some((request) => request.path.startsWith("/cbs-connectors/") && request.method !== "GET")).toBe(false);
 });
 
-test("la filiale sélectionne un seul connecteur CBS actif", async ({ page }) => {
-  await authenticateInBrowser(page, makeUser([
+test("la filiale sélectionne un seul connecteur CBS actif après un visa indépendant", async ({ page, browser, baseURL }) => {
+  const maker = makeUser([
     "corebanking.view_corebankingconnector", "corebanking.change_corebankingconnector", "corebanking.add_corebankingconnector",
-  ]));
+    "accounts.view_sensitivechange", "accounts.approve_sensitivechange",
+  ]);
+  const checker = {...maker, id:"visa-connecteur", username:"visa-connecteur"};
+  const checkerContext = await browser.newContext({baseURL});
+  const reviewPage = await checkerContext.newPage();
   const connectors = [
     { id: "first", name: "CBS initial", is_active: true },
     { id: "second", name: "CBS historique", is_active: true },
     { id: "third", name: "CBS de remplacement", is_active: false },
   ].map(item => ({ ...item, protocol: "REST", base_url: "https://cbs.example.test", mapping_rules: {} }));
   const changes: string[] = [];
-  await page.route(/\/api\/v1\/cbs-connectors\//, async route => {
-    if (route.request().method() === "GET") return route.fulfill({ json: paginated(connectors) });
-    const id = new URL(route.request().url()).pathname.split("/").at(-2);
-    const connector = connectors.find(item => item.id === id);
-    if (!connector || route.request().method() !== "PATCH") return route.fallback();
-    connector.is_active = route.request().postDataJSON().is_active;
-    changes.push(`${id}=${connector.is_active}`);
-    return route.fulfill({ json: connector });
-  });
+  let pending: {id:string; target:string; requested_by:string; active:boolean; subject:string} | null = null;
+  for (const [tab, actor] of [[page, maker],[reviewPage, checker]] as const) {
+    await authenticateInBrowser(tab,actor);
+    await tab.route(/\/api\/v1\/cbs-connectors\//, async route => {
+      const request = route.request();
+      if (request.method() === "GET") return route.fulfill({json:paginated(connectors)});
+      const target = new URL(request.url()).pathname.split("/").at(-2);
+      const connector = connectors.find(item => item.id === target);
+      if (!connector || request.method() !== "PATCH") return route.fallback();
+      const active = request.postDataJSON().is_active;
+      if (pending || typeof active !== "boolean") return route.fulfill({status:400,json:{detail:"Demande invalide."}});
+      pending = {id:"visa-"+connector.id,target:connector.id,requested_by:actor.id,active,subject:connector.name};
+      return route.fulfill({status:202,json:{id:pending.id,status:"PENDING",detail:"Modification soumise à un visa indépendant."}});
+    });
+    await tab.route(/\/api\/v1\/sensitive-changes\//, async route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (request.method() === "GET") {
+        const result = url.searchParams.get("kind")==="CONNECTOR" && pending
+          ? [{...pending,maker_name:maker.username,requested_at:"2026-10-25T10:00:00Z",summary:{is_active:pending.active}}] : [];
+        return route.fulfill({json:paginated(result)});
+      }
+      if (request.method()!=="POST" || !pending || !url.pathname.endsWith("/"+pending.id+"/decide/")) return route.fallback();
+      const body = request.postDataJSON();
+      if (pending.requested_by===actor.id || !body.reason?.trim() || body.approve!==true)
+        return route.fulfill({status:403,json:{detail:"Un visa indépendant motivé est nécessaire."}});
+      const connector = connectors.find(item => item.id===pending!.target)!;
+      connector.is_active=pending.active;
+      changes.push(`${connector.id}=${connector.is_active}`);
+      pending=null;
+      return route.fulfill({json:{status:"APPROVED"}});
+    });
+  }
   await openPage(page, "/admin/connecteurs");
   const deactivateButton = (name: string) => page.getByRole("row", { name: new RegExp(name) }).getByRole("button", { name: "Désactiver" });
   const activate = page.getByRole("row", { name: /CBS de remplacement/ }).getByRole("button", { name: "Activer", exact: true });
@@ -3506,14 +3639,36 @@ test("la filiale sélectionne un seul connecteur CBS actif", async ({ page }) =>
   await expect(activeField).toHaveValue("0");
   await expect(activeField.getByRole("option", { name: "Oui" })).toHaveJSProperty("disabled", true);
   await page.getByRole("button", { name: "Fermer", exact: true }).click();
+  async function approveChange(subject:string) {
+    const makerPanel = page.getByRole("region",{name:"Visas indépendants"});
+    await expect(makerPanel).toContainText(subject);
+    await expect(makerPanel.getByRole("button",{name:"Approuver"})).toHaveCount(0);
+    await openPage(reviewPage, "/admin/connecteurs");
+    const panel = reviewPage.getByRole("region",{name:"Visas indépendants"});
+    await expect(panel).toContainText(subject);
+    const approve = panel.getByRole("button",{name:"Approuver"});
+    await expect(approve).toBeDisabled();
+    await panel.getByLabel("Motif du visa").fill("Routage du crédit vérifié.");
+    await approve.click();
+    await expect(panel).toHaveCount(0);
+    await openPage(page, "/admin/connecteurs");
+  }
   await deactivateButton("CBS initial").click();
+  await expect(deactivateButton("CBS initial")).toBeVisible();
+  await expect(activate).toBeDisabled();
+  await approveChange("CBS initial");
   await expect(page.getByText("Plusieurs connecteurs sont actifs.", { exact: false })).toHaveCount(0);
   await expect(activate).toBeDisabled();
   await deactivateButton("CBS historique").click();
+  await expect(activate).toBeDisabled();
+  await approveChange("CBS historique");
   await expect(activate).toBeEnabled();
   await activate.click();
+  await expect(deactivateButton("CBS de remplacement")).toHaveCount(0);
+  await approveChange("CBS de remplacement");
   await expect(deactivateButton("CBS de remplacement")).toBeEnabled();
   expect(changes).toEqual(["first=false", "second=false", "third=true"]);
+  await checkerContext.close();
 });
 
 test("les rôles se créent et enregistrent les permissions et fonctions métier", async ({ page }) => {
@@ -3758,12 +3913,17 @@ test("une délégation transmet ses dates, son périmètre et ses intervenants",
   await page.route(/\/api\/v1\/users\//, async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/api/v1/users/") {
-      await route.fulfill({ json: paginated(users) });
+      const term = url.searchParams.get("search");
+      const second = url.searchParams.get("page") === "2";
+      const rows = term ? users.filter(u => u.first_name.includes(term)) : second ? [users[1]] : [users[0]];
+      await route.fulfill({ json: { ...paginated(rows), next: term || second ? null : "/api/v1/users/?page=2" } });
       return;
     }
     await route.fallback();
   });
 
+  await page.route(/\/api\/v1\/credit-products\//, route => route.fulfill({ json: paginated([{ id: "equipment", label: "Équipement" }]) }));
+  await page.route(/\/api\/v1\/agencies\//, route => route.fulfill({ json: paginated([{ id: "agency", name: "Agence centrale" }]) }));
   let createPayload: Record<string, unknown> | null = null;
   await page.route(/\/api\/v1\/delegations\//, async (route) => {
     if (route.request().method() === "POST" && new URL(route.request().url()).pathname === "/api/v1/delegations/") {
@@ -3771,15 +3931,20 @@ test("une délégation transmet ses dates, son périmètre et ses intervenants",
       await route.fulfill({ json: { id: "delegation-e2e", ...createPayload } });
       return;
     }
-    await route.fulfill({ json: paginated([]) });
+    await route.fulfill({ json: paginated(createPayload ? [{ id: "delegation-e2e", ...createPayload,
+      product_label: "Équipement", agency_name: "Agence centrale", limit_currency: "EUR", status: "PENDING" }] : []) });
   });
 
   await openPage(page, "/admin/delegations");
   await expect(page.getByRole("heading", { name: "Délégations" })).toBeVisible();
+  await page.getByLabel("Rechercher · Délégant", { exact: true }).fill("Mariam");
   await page.getByLabel("Délégant *").selectOption("delegator-e2e");
+  await page.getByRole("button", { name: "Afficher la suite · Délégataire" }).click();
+  await page.getByLabel("Produit", { exact: true }).selectOption("equipment");
+  await page.getByLabel("Agence", { exact: true }).selectOption("agency");
   await page.getByLabel("Délégataire *").selectOption("delegate-e2e");
   await page.getByLabel("Motif").fill("Congé planifié");
-  await page.getByLabel("Plafond délégué (vide : sans plafond supplémentaire)").fill("750000");
+  await page.getByLabel(/Plafond délégué/).fill("750000");
   await page.getByLabel("Nature d'acte").selectOption("DECISIONAL");
 
   const createResponse = page.waitForResponse((response) => response.url().endsWith("/api/v1/delegations/") && response.request().method() === "POST");
@@ -3789,6 +3954,10 @@ test("une délégation transmet ses dates, son périmètre et ses intervenants",
     delegator: "delegator-e2e", delegate: "delegate-e2e", reason: "Congé planifié",
     max_amount: "750000", step_kind: "DECISIONAL", is_active: true,
   });
+  const approval = page.getByRole("row").filter({ has: page.getByRole("button", { name: "Approuver" }) });
+  await expect(approval).toContainText("Équipement");
+  await expect(approval).toContainText("Agence centrale");
+  await expect(approval).toContainText("750000 EUR");
   expect(createPayload?.start_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
   expect(createPayload?.end_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
 });

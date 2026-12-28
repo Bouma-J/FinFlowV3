@@ -26,7 +26,7 @@ pytestmark = pytest.mark.django_db
 CBS_SETTLED = {
     "settled": True,
     "outstanding": Decimal("0"),
-    "currency": "XAF",
+    "currency": "XOF",
     "raw": {},
     "log_id": "x",
     "schedule": [],

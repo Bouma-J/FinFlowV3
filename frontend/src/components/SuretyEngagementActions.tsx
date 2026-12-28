@@ -47,6 +47,7 @@ export function SuretyEngagementActions({
   const canGenerate = canChangeContracts && hasPerm(user, "contracts.add_generatedcontract") && (!signed || canUpload);
   const [error, setError] = useState<string | null>(null);
   const [signedFile, setSignedFile] = useState<File | null>(null);
+  const [signatureDate, setSignatureDate] = useState("");
   const [templateId, setTemplateId] = useState("");
   const [extraValues, setExtraValues] = useState<Record<string, string>>({});
   const mandates = useContractSignatories(engagement.application, canGenerate);
@@ -165,6 +166,7 @@ export function SuretyEngagementActions({
     mutationFn: async () => {
       const fd = new FormData();
       if (signedFile) fd.append("signed_file", signedFile);
+      fd.append("signature_date", signatureDate);
       if (engagement.contract_id) fd.append("contract_id", engagement.contract_id);
       return (
         await api.post(
@@ -198,7 +200,7 @@ export function SuretyEngagementActions({
           value={engagement.status}
           label={engagement.status_display || engagement.status}
         />
-        <span className="num">{formatMoney(engagement.amount, currency)}</span>
+        <span className="num">{formatMoney(engagement.amount, engagement.currency || currency)}</span>
         {engagement.signed_date && (
           <span className="muted small">
             Signé le {formatDate(engagement.signed_date)}
@@ -309,6 +311,8 @@ export function SuretyEngagementActions({
             engagement.contract_status === "GENERATED" && (
               <div className="form-grid" style={{ marginTop: 10 }}>
                 <label className="field">
+                  <span>Date figurant sur l’acte</span><input type="date" value={signatureDate} onChange={(event) => setSignatureDate(event.target.value)} />
+                </label><label className="field">
                   <span>Scan signé</span>
                   <input
                     type="file"
@@ -321,7 +325,7 @@ export function SuretyEngagementActions({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={!signedFile || uploadMut.isPending}
+                  disabled={!signedFile || !signatureDate || uploadMut.isPending}
                   onClick={() => uploadMut.mutate()}
                 >
                   <FileUp size={14} />

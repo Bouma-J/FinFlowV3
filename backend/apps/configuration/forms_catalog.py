@@ -55,7 +55,8 @@ def form_defaults():
     choices = {"civility": Civility.choices, "marital_status": MaritalStatus.choices,
                "id_document_type": IdDocumentType.choices, "legal_form": LegalForm.choices}
     return {"forms": {"client_fields": [], "analysis_fields": [], "analysis_sections": []},
-            "kyc": {"required_fields": [], "required_documents": [], "check_expiry": False, "validity_days": 0, "independent_review": False},
+            "kyc": {"required_fields": [], "required_documents": [], "check_expiry": False, "validity_days": 0, "independent_review": False,
+                    "require_screening": False, "require_bic": False, "require_relations": False},
             "references": {key: [{"code": code, "label": str(label), "active": True, "cbs_code": ""}
                                   for code, label in values] for key, values in choices.items()}}
 
@@ -128,6 +129,9 @@ def validate_kyc(value):
     for key, fields in (("required_fields", native_kyc_fields()), ("required_documents", document_fields())):
         if key in value and (not isinstance(value[key], list) or any(not isinstance(item, str) or item not in fields for item in value[key])):
             raise ValidationError(f"Liste {key} invalide.")
+    for flag in ("require_screening", "require_bic", "require_relations"):
+        if flag in value and type(value[flag]) is not bool:
+            raise ValidationError("Le contrôle du registre KYC attend un booléen.")
     if "check_expiry" in value and type(value["check_expiry"]) is not bool:
         raise ValidationError("Le contrôle d'expiration attend un booléen.")
     if "independent_review" in value and type(value["independent_review"]) is not bool:

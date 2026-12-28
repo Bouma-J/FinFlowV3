@@ -1,4 +1,8 @@
 """Gestion des cautions (personnes physiques et morales)."""
+from decimal import Decimal, InvalidOperation
+import re
+
+from django.core.exceptions import ValidationError
 from django.db import models
 
 from apps.clients.models import IdDocumentType, LegalForm, MaritalStatus
@@ -10,6 +14,20 @@ def surety_file_path(instance, filename):
     """Chemin de stockage des pièces jointes d'une caution (scan, photo)."""
     surety_id = getattr(instance, "surety_id", None) or instance.id
     return f"sureties/{instance.tenant_id}/{surety_id}/{safe_filename(filename)}"
+
+
+def validate_currency_ceilings(value):
+    if not isinstance(value, dict):
+        raise ValidationError("Les plafonds complémentaires doivent être associés à leurs devises.")
+    for unit, raw in value.items():
+        if not re.fullmatch(r"[A-Z]{3}", unit):
+            raise ValidationError("Chaque devise doit comporter trois lettres majuscules.")
+        try:
+            amount = Decimal(str(raw))
+        except (TypeError, ValueError, InvalidOperation):
+            raise ValidationError(f"Montant invalide pour {unit}.")
+        if not amount.is_finite() or not 0 < amount < 10**16 or amount.as_tuple().exponent < -2:
+            raise ValidationError(f"Le plafond en {unit} doit être positif, avec au plus deux décimales.")
 
 
 class SuretyMatrimonialRegime(models.TextChoices):
@@ -167,6 +185,8 @@ class Surety(TenantScopedModel, AuthoredModel):
     commitment_ceiling = models.DecimalField(
         "plafond d'engagement", max_digits=18, decimal_places=2, default=0
     )
+    ceiling_currency = models.CharField("devise du plafond", max_length=3, blank=True, default="")
+    additional_ceilings = models.JSONField("plafonds complémentaires par devise", default=dict, blank=True, validators=[validate_currency_ceilings])
     is_active = models.BooleanField("active", default=True)
 
     class Meta:
@@ -194,6 +214,10 @@ class Surety(TenantScopedModel, AuthoredModel):
         return self.name or person or "(caution sans nom)"
 
     def save(self, *args, **kwargs):
+        if self._state.adding and not self.ceiling_currency:
+            from apps.common.tenancy import get_current_tenant_id
+            from apps.tenants.currency import tenant_currency
+            self.ceiling_currency = tenant_currency(self.tenant_id or get_current_tenant_id())
         # Synchroniser `name` pour l'affichage / la recherche.
         if self.surety_type == self.SuretyType.MORAL:
             if self.company_name:
@@ -208,22 +232,51 @@ class Surety(TenantScopedModel, AuthoredModel):
                 self.name = person
         super().save(*args, **kwargs)
 
+    def committed_by_currency(self, *, excluding=None):
+        engagements = SuretyEngagement.all_tenants.filter(tenant_id=self.tenant_id, surety_id=self.pk, status__in=["ACTIVE", "CALLED"])
+        if excluding is not None:
+            engagements = engagements.exclude(pk=excluding)
+        totals = engagements.values("application__currency").order_by().annotate(total=models.Sum("amount"))
+        return {row["application__currency"]: row["total"] for row in totals}
+
+    def comparable_total(self, totals):
+        if self.ceiling_currency and all(currency == self.ceiling_currency for currency in totals):
+            return totals.get(self.ceiling_currency, 0)
+        return None
+
+    def ceiling_limits(self):
+        limits = {unit: Decimal(str(value)) for unit, value in self.additional_ceilings.items()}
+        if self.commitment_ceiling and self.ceiling_currency:
+            limits[self.ceiling_currency] = self.commitment_ceiling
+        return limits
+
+    def exposure_error(self, totals, *, currency=None):
+        if not self.commitment_ceiling:
+            return ""
+        if not self.ceiling_currency:
+            return "Confirmez la devise du plafond historique de la caution."
+        limits = self.ceiling_limits()
+        if currency and currency not in limits:
+            return f"Aucun plafond de caution confirmé dans la devise du dossier ({currency})."
+        for unit, amount in totals.items():
+            if unit not in limits:
+                return f"Confirmez un plafond dans la devise de l’engagement ({unit}) ou rapprochez-le."
+            if amount > limits[unit]:
+                return f"Le montant dépasse le plafond disponible de la caution en {unit}."
+        return ""
+
+    def remaining_limits(self, totals):
+        if self.exposure_error(totals):
+            return {}
+        return {unit: limit - totals.get(unit, 0) for unit, limit in self.ceiling_limits().items()}
+
     @property
     def total_committed(self):
-        # ACTIVE + CALLED : l'appel en garantie garde l'exposition jusqu'à libération.
-        agg = self.engagements.filter(
-            status__in=[
-                SuretyEngagement.Status.ACTIVE,
-                SuretyEngagement.Status.CALLED,
-            ]
-        ).aggregate(models.Sum("amount"))
-        return agg["amount__sum"] or 0
+        return self.comparable_total(self.committed_by_currency())
 
     @property
     def available_ceiling(self):
-        if not self.commitment_ceiling:
-            return None
-        return self.commitment_ceiling - self.total_committed
+        return self.remaining_limits(self.committed_by_currency()).get(self.ceiling_currency)
 
 
 class SuretyDocument(TenantScopedModel):

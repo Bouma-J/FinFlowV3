@@ -14,7 +14,7 @@ from apps.common.permissions import HasModelPermission, MustChangePasswordGate
 from apps.common.storage_urls import (
     CLIENT_FILE_FIELDS,
     image_content_type,
-    verify_client_file_token,
+    client_file_token_user,
 )
 from apps.common.tenancy import get_current_tenant_id
 from apps.common.viewsets import AgencyScopedMixin, AgencyScopedViewSet
@@ -79,6 +79,9 @@ class ClientViewSet(AgencyScopedViewSet):
         # Accès fichier : JWT + view_client, ou jeton signé court (?token=).
         "photo": ["clients.view_client"],
         "files": ["clients.view_client"],
+        "controls": ["clients.view_client", "clients.validate_client_kyc", "documents.view_document"],
+        "reconcile_cbs": ["clients.view_client", "clients.validate_client_kyc", "clients.change_client"],
+        "resolve_reference": ["clients.view_client", "clients.validate_client_kyc", "clients.change_client"],
         "cbs_preview": ["clients.add_client"],
         "cbs_import": ["clients.add_client"],
         "creation_options": ["clients.add_client"],
@@ -125,7 +128,7 @@ class ClientViewSet(AgencyScopedViewSet):
         return Response(configuration)
 
     # Consultation ouverte à toute la filiale (si droit view_client).
-    TENANT_READ_ACTIONS = frozenset({"list", "retrieve", "photo", "files"})
+    TENANT_READ_ACTIONS = frozenset({"list", "retrieve"})
 
     def get_permissions(self):
         if self.action in ("photo", "files"):
@@ -152,6 +155,21 @@ class ClientViewSet(AgencyScopedViewSet):
             qs = qs.select_for_update(of=("self",))
         if self.action != "list":
             qs = qs.prefetch_related("phones")
+        if self.action == "list":
+            from django.db.models import Q
+            from rest_framework.filters import SearchFilter
+            scoped = apply_data_scope(qs, self.request.user)
+            if self.request.query_params.get("in_scope") == "1" or any(
+                self.request.query_params.get(key) for key in ("kyc_status", "city", "is_active")
+            ):
+                return scoped
+            terms = SearchFilter().get_search_terms(self.request)
+            if terms:
+                directory = qs
+                for term in terms:
+                    directory = directory.filter(Q(reference__icontains=term) | Q(first_name__icontains=term)
+                                                 | Q(last_name__icontains=term) | Q(company_name__icontains=term))
+                return qs.filter(Q(pk__in=scoped.values("pk")) | Q(pk__in=directory.values("pk")))
         if getattr(self, "action", None) in self.TENANT_READ_ACTIONS:
             return qs
         user = self.request.user
@@ -178,13 +196,15 @@ class ClientViewSet(AgencyScopedViewSet):
         authenticated = bool(user and user.is_authenticated)
 
         if token:
-            # Jeton lié à (client_id, field) — pas d'accès cross-tenant par UUID seul.
-            if not verify_client_file_token(token, pk, field):
-                return _unavailable_file_response(
-                    "Lien expiré ou invalide. Rouvrez la fiche client.",
-                    status=403,
-                )
-            client = Client.all_tenants.filter(pk=pk).first()
+            from django.contrib.auth import get_user_model
+            user_id = client_file_token_user(token, pk, field)
+            holder = get_user_model().objects.filter(pk=user_id, is_active=True).first() if user_id else None
+            if not holder or holder.must_change_password or not holder.has_perm("clients.view_client"):
+                return _unavailable_file_response("Le lien ne donne plus accès à cette pièce.", status=403)
+            scoped = Client.all_tenants.filter(pk=pk)
+            if not holder.is_group_level:
+                scoped = scoped.filter(tenant_id=holder.tenant_id)
+            client = apply_data_scope(scoped, holder).first()
         elif authenticated:
             client = self.get_queryset().filter(pk=pk).first()
         else:
@@ -224,7 +244,7 @@ class ClientViewSet(AgencyScopedViewSet):
 
         response = FileResponse(handle, content_type=content_type)
         response["Content-Disposition"] = f'inline; filename="{filename}"'
-        response["Cache-Control"] = "private, max-age=300"
+        response["Cache-Control"] = "private, no-store"
         return response
 
     @action(detail=True, methods=["get"], url_path="photo")
@@ -240,6 +260,54 @@ class ClientViewSet(AgencyScopedViewSet):
     def files(self, request, pk=None, field=None):
         """Sert un document client (scan pièce, IFU, RCCM…) via l'API."""
         return self._serve_client_file(pk, field or "")
+
+    @action(detail=True, methods=["post"], url_path="reconcile-cbs")
+    def reconcile_cbs(self, request, pk=None):
+        from .cbs_services import reconcile_client_with_cbs
+        target = reconcile_client_with_cbs(target=self.get_object(), user=request.user, data=request.data)
+        return Response(self.get_serializer(target).data)
+
+    @action(detail=True, methods=["post"], url_path="resolve-reference")
+    @transaction.atomic
+    def resolve_reference(self, request, pk=None):
+        from apps.tenants.models import Tenant
+        target = self.get_object()
+        Tenant.objects.select_for_update().only("pk").get(pk=target.tenant_id)
+        target = Client.all_tenants.select_for_update().get(pk=target.pk)
+        if not target.reference_under_review:
+            raise ValidationError("Ce client ne présente aucun conflit de matricule à résoudre.")
+        if Client.all_tenants.filter(tenant_id=target.tenant_id, reference=target.reference).exclude(pk=target.pk).exists():
+            target.reference = target._generate_reference()
+        target.reference_under_review = False
+        target.updated_by = request.user
+        target.save(update_fields=["reference", "reference_under_review", "updated_at", "updated_by"])
+        return Response(self.get_serializer(target).data)
+
+    @action(detail=True, methods=["get", "post"], url_path="controls")
+    @transaction.atomic
+    def controls(self, request, pk=None):
+        from .registry import ControlReading, create_control
+        from .models import ClientControlEntry
+
+        client = self.get_object()
+        if request.method == "POST":
+            if not request.user.has_perm("clients.change_client") or not request.user.has_perm("documents.view_document"):
+                raise PermissionDenied("La modification du client et la lecture de la preuve GED sont requises.")
+            client = Client.all_tenants.select_for_update().get(pk=client.pk)
+            return Response(ControlReading(create_control(client, request.user, request.data)).data, status=201)
+        from apps.credits.models import CreditApplication
+        from django.db.models import Q
+        apps = apply_data_scope(CreditApplication.all_tenants.filter(tenant_id=client.tenant_id), request.user)
+        if not request.user.has_perm("credits.view_creditapplication"):
+            apps = apps.none()
+        entries = ClientControlEntry.all_tenants.filter(tenant_id=client.tenant_id).filter(
+            Q(client=client) | Q(person=client, kind__in=["MEMBER", "OWNER"])
+        ).select_related("person", "client").filter(Q(application__isnull=True) | Q(application__in=apps))
+        people = apply_data_scope(Client.all_tenants.filter(tenant_id=client.tenant_id), request.user)
+        entries = entries.filter(client__in=people).filter(Q(person__isnull=True) | Q(person__in=people))
+        page = self.paginate_queryset(entries)
+        return self.get_paginated_response(ControlReading(page, many=True).data)
+
     @action(detail=False, methods=["post"], url_path="cbs-preview")
     def cbs_preview(self, request):
         """Prévisualise un adhérent CBS (type physique / morale obligatoire)."""

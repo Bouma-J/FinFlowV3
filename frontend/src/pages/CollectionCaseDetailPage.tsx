@@ -1,3 +1,4 @@
+import { SmsTracking } from "@/components/SmsTracking";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CircleDollarSign, Download, Mail, MessageSquare } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
@@ -417,8 +418,9 @@ export function CollectionCaseDetailPage() {
       (
         await api.post(`/collection-cases/${id}/send-reminder/`, { channel })
       ).data,
-    onSuccess: (data: { reminder?: { status?: string } }) => {
-      setSuccess(`Relance : ${data.reminder?.status || "OK"}`);
+    onSuccess: (data: { reminder?: { status?: string; reason?:string; dispatch_id?:string } }) => {
+      setSuccess(data.reminder?.reason || (data.reminder?.dispatch_id ? "Bordereau disponible dans le suivi des remises SMS." : `Relance : ${data.reminder?.status || "OK"}`));
+      void qc.invalidateQueries({queryKey:["sms-tracking"]});
       setError(null);
       invalidate();
     },
@@ -532,7 +534,7 @@ export function CollectionCaseDetailPage() {
                   <Badge value={c.par_class} label={c.par_class_display} />
                 )}
                 <span className="muted">
-                  {c.days_overdue} j · Impayé {formatMoney(c.overdue_amount)}
+                  {c.days_overdue} j · Impayé {formatMoney(c.overdue_amount, c.currency)}
                 </span>
                 {c.agency_name && (
                   <span className="muted">{c.agency_name}</span>
@@ -638,7 +640,7 @@ export function CollectionCaseDetailPage() {
             </div>
             <div>
               <dt>Capital prêt</dt>
-              <dd>{formatMoney(c.loan_principal)}</dd>
+              <dd>{formatMoney(c.loan_principal, c.currency)}</dd>
             </div>
             <div>
               <dt>Statut prêt</dt>
@@ -690,12 +692,12 @@ export function CollectionCaseDetailPage() {
               <dd>{c.days_overdue}</dd>
             </div>
             <div>
-              <dt>Montant impayé</dt>
-              <dd>{formatMoney(c.overdue_amount)}</dd>
+              <dt>{c.loan_status === "DEFAULTED" ? "Dernier impayé avant radiation" : "Montant impayé"}</dt>
+              <dd>{formatMoney(c.overdue_amount, c.currency)}</dd>
             </div>
             <div>
-              <dt>Capital restant dû</dt>
-              <dd>{c.outstanding_principal == null ? "À rapprocher" : formatMoney(c.outstanding_principal)}</dd>
+              <dt>Capital au bilan estimé sur l’échéancier</dt>
+              <dd>{c.outstanding_principal == null ? "À rapprocher" : formatMoney(c.outstanding_principal, c.currency)}</dd>
             </div>
             <div>
               <dt>Prochaine échéance</dt>
@@ -942,7 +944,7 @@ export function CollectionCaseDetailPage() {
                     {" "}
                     — {new Date(d.created_at).toLocaleDateString("fr-FR")}
                     {d.residual_balance && Number(d.residual_balance) > 0
-                      ? ` · résiduel ${d.residual_balance}`
+                      ? ` · résiduel estimé à la décision ${d.residual_balance}`
                       : ""}
                   </span>
                 </li>
@@ -992,9 +994,9 @@ export function CollectionCaseDetailPage() {
                 <tr key={i.id}>
                   <td>{i.number}</td>
                   <td>{i.due_date}</td>
-                  <td className="num">{formatMoney(i.total_due)}</td>
-                  <td className="num">{formatMoney(i.amount_paid)}</td>
-                  <td className="num">{formatMoney(i.balance)}</td>
+                  <td className="num">{formatMoney(i.total_due, c.currency)}</td>
+                  <td className="num">{formatMoney(i.amount_paid, c.currency)}</td>
+                  <td className="num">{formatMoney(i.balance, c.currency)}</td>
                   <td>
                     <Badge value={i.status_display} />
                   </td>
@@ -1266,6 +1268,8 @@ export function CollectionCaseDetailPage() {
                 <tr>
                   <th>Date</th>
                   <th className="num">Montant</th>
+                  <th className="num">Imputé</th>
+                  <th className="num">Reste promis</th>
                   <th>Statut</th>
                   <th>Saisi par</th>
                   {canWrite && <th></th>}
@@ -1275,28 +1279,17 @@ export function CollectionCaseDetailPage() {
                 {c.promises.map((p) => (
                   <tr key={p.id}>
                     <td>{p.promised_date}</td>
-                    <td className="num">{formatMoney(p.amount)}</td>
+                    <td className="num">{formatMoney(p.amount, c.currency)}</td>
+                    <td className="num">{p.paid_amount == null ? "—" : formatMoney(p.paid_amount, c.currency)}</td>
+                    <td className="num">{p.remaining_amount == null ? "—" : formatMoney(p.remaining_amount, c.currency)}</td>
                     <td>
                       <Badge value={p.status_display} />
                     </td>
                     <td className="muted small">{p.created_by_name || "—"}</td>
                     {canWrite && (
                       <td>
-                        {p.status === "PENDING" && p.can_edit && (
+                        {(p.status === "PENDING" || p.status === "REVIEW") && p.can_edit && (
                           <div className="row-actions" style={{ gap: 4 }}>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              disabled={promiseStatusMutation.isPending}
-                              onClick={() =>
-                                promiseStatusMutation.mutate({
-                                  promiseId: p.id,
-                                  status: "KEPT",
-                                })
-                              }
-                            >
-                              Tenue
-                            </button>
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
@@ -1326,10 +1319,7 @@ export function CollectionCaseDetailPage() {
         {canWrite && canManageCase && (
         <Card title="Relances">
           <p className="muted small" style={{ marginBottom: 10 }}>
-            Envoi immédiat (force les préférences filiale).
-            {smsEnabled
-              ? " SMS disponible si un provider est configuré."
-              : " Canal SMS désactivé (FEATURE_SMS=0)."}
+            L’e-mail part immédiatement. {smsEnabled ? "Le SMS prépare un bordereau pour le prestataire de la filiale." : "Le canal SMS est désactivé."}
           </p>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
@@ -1347,13 +1337,15 @@ export function CollectionCaseDetailPage() {
                 disabled={reminderMutation.isPending || c.stage === "CLOSED"}
                 onClick={() => reminderMutation.mutate("SMS")}
               >
-                <MessageSquare size={14} /> Relancer SMS
+                <MessageSquare size={14} /> Préparer la relance SMS
               </button>
             )}
           </div>
         </Card>
         )}
 
+        <SmsTracking key={c.id} id={c.id} enabled={smsEnabled && c.stage!=="CLOSED"} operate={canManageCase &&
+          (canWrite || (c.stage==="CLOSED" && hasPerm(user,"notifications.change_smsdispatch")))}/>
         {(canCollect && canRestructure && c.loan_status === "ACTIVE" && c.stage !== "CLOSED") ||
         canDecideRestructure ||
         (c.restructures?.length ?? 0) > 0 ? (
@@ -1362,7 +1354,7 @@ export function CollectionCaseDetailPage() {
               origin="COLLECTION"
               loanId={c.loan}
               caseId={c.id}
-              currency=""
+              currency={c.currency || ""}
               outstanding={c.outstanding_principal}
               currentDuration={12}
               currentRate=""
@@ -1396,7 +1388,7 @@ export function CollectionCaseDetailPage() {
             <Card title="Passage en perte">
               <WriteOffRequestPanel
                 caseId={c.id}
-                currency=""
+                currency={c.currency || ""}
                 writeOffs={c.write_offs || []}
                 canPropose={canCollect && canWriteOff}
                 canDecide={canDecideWriteOff}

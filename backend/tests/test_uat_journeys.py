@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+from tests.setup_helpers import book_test_loss, local_write_off_statement
 import pytest
 from django.contrib.auth.models import Group
 from rest_framework.test import APIClient
@@ -247,6 +248,7 @@ def test_uat_collection_restructure_and_writeoff(tenant_a, product_a, client_a):
         case = refresh_loan_overdue(
             loan,
             cbs_status={
+                "currency": "XOF",
                 "settled": False,
                 "days_overdue": 40,
                 "overdue_amount": Decimal("1000000"),
@@ -255,6 +257,7 @@ def test_uat_collection_restructure_and_writeoff(tenant_a, product_a, client_a):
         assert case.days_overdue == 40
         assert case.overdue_amount == Decimal("1000000")
 
+        local_write_off_statement(loan)
         record = propose_restructure(
             loan, new_duration_months=18, reason="UAT mensualités", user=ca
         )
@@ -295,18 +298,21 @@ def test_uat_collection_restructure_and_writeoff(tenant_a, product_a, client_a):
         wo_case = refresh_loan_overdue(
             wo_loan,
             cbs_status={
+                "currency": "XOF",
                 "settled": False,
                 "days_overdue": 180,
                 "overdue_amount": Decimal("800000"),
             },
         )
+        local_write_off_statement(wo_loan)
         wo = propose_write_off(wo_case, reason="Perte UAT", user=ca)
         done = approve_write_off(wo, user=chef, comment="Perte actée")
-        assert done.status == done.Status.APPLIED
+        assert done.status == done.Status.AUTHORIZED
+        book_test_loss(done)
         wo_loan.refresh_from_db()
         wo_case.refresh_from_db()
         assert wo_loan.status == Loan.Status.DEFAULTED
-        assert wo_case.overdue_amount == 0
+        assert wo_case.overdue_amount == 800000
         assert wo_case.stage == wo_case.Stage.CLOSED
 
     api, headers = _auth(ca, tenant_a)

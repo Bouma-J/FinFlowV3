@@ -784,6 +784,7 @@ export function AdminBusinessReferentialsPage() {
                     <th>Code</th>
                     <th>Libellé</th>
                     <th>Expiration</th>
+                    <th>Conservation après retrait (jours)</th>
                     <th>Actif</th>
                     <th />
                   </tr>
@@ -808,6 +809,8 @@ export function AdminBusinessReferentialsPage() {
                           }
                         />
                       </td>
+                      <td><input type="number" min={0} aria-label={`Conservation de ${c.label}`} placeholder="Délai général" title="Vide pour le délai général, zéro pour conserver sans purge automatique" defaultValue={c.retention_days ?? ""} disabled={!canChangeGed}
+                        onBlur={e => { const raw = e.target.value; const value = raw === "" ? null : Number(raw); if (e.target.validity.valid && value !== (c.retention_days ?? null)) patchGed.mutate({id:c.id, data:{retention_days:value}}); }} /></td>
                       <td>
                         <input
                           type="checkbox"

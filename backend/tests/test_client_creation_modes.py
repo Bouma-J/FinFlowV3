@@ -27,7 +27,7 @@ CBS_URL = "https://cbs.example.test"
 def api_for(tenant, username, *permissions, administrator=False):
     user = User.objects.create_user(username=username, tenant=tenant, data_scope="TENANT")
     if administrator:
-        role = TenantRole.objects.create(tenant=tenant, name="Administration", group=Group.objects.create(name=username))
+        role = TenantRole.objects.create(tenant=tenant, name="Administration " + username, group=Group.objects.create(name=username))
         role.group.permissions.add(Permission.objects.get(content_type__app_label="accounts", codename="business_tenant_admin"))
         user.groups.add(role.group)
     for permission in permissions:
@@ -50,7 +50,22 @@ def admin(tenant_a):
 
 
 @pytest.fixture
-def connector(admin):
+def checker(tenant_a):
+    return api_for(tenant_a, "visa-cbs", "accounts.approve_sensitivechange", "corebanking.add_corebankingconnector",
+                   "corebanking.change_corebankingconnector", "corebanking.view_corebankingconnector", administrator=True)
+
+
+def decided(response, checker):
+    if response.status_code != 202:
+        return response
+    decision = checker.post(f"/api/v1/sensitive-changes/{response.data['id']}/decide/",
+                            {"approve": True, "reason": "Visa de configuration de recette"}, format="json")
+    assert decision.status_code == 200, decision.data
+    return decision
+
+
+@pytest.fixture
+def connector(admin, checker, tenant_a):
     # Décaissement local, consultation d'identité par HTTP.
     response = admin.post(CONNECTORS, {
         "name": "CBS création", "base_url": CBS_URL, "protocol": "REST",
@@ -60,10 +75,14 @@ def connector(admin):
         }},
         "auth_config": {"username": "compte_test", "password": "fictif"},
     }, format="json")
-    assert response.status_code == 201, response.data
-    assert response.data["client_import_mode"] == "CBS"
-    assert "auth_config" not in response.data
-    return CONNECTORS + str(response.data["id"]) + "/"
+    assert response.status_code == 202, response.data
+    decided(response, checker)
+    connector = CoreBankingConnector.all_tenants.get(tenant=tenant_a, name="CBS création")
+    url = CONNECTORS + str(connector.pk) + "/"
+    result = admin.get(url)
+    assert result.status_code == 200 and result.data["client_import_mode"] == "CBS"
+    assert "auth_config" not in result.data
+    return url
 
 
 @pytest.fixture
@@ -139,9 +158,9 @@ def test_import_keeps_cbs_identity_and_kyc_approval_under_server_control(agent, 
 
 
 @pytest.mark.parametrize("enabled,profile", [(True, "INDIVIDUAL"), (False, "CORPORATE"), (False, "PROFESSIONAL")])
-def test_manual_creation_without_cbs_code_or_traffic(agent, admin, connector, cbs_http, enabled, profile):
+def test_manual_creation_without_cbs_code_or_traffic(agent, admin, checker, connector, cbs_http, enabled, profile):
     if not enabled:
-        response = admin.patch(connector, {"client_import_mode": "DISABLED"}, format="json")
+        response = decided(admin.patch(connector, {"client_import_mode": "DISABLED"}, format="json"), checker)
         assert response.status_code == 200, response.data
     options = agent.get(OPTIONS)
     assert options.status_code == 200 and options.data["cbs_import_enabled"] is enabled
@@ -155,9 +174,9 @@ def test_manual_creation_without_cbs_code_or_traffic(agent, admin, connector, cb
     cbs_http.assert_not_called()
 
 
-def test_disabling_after_preview_blocks_import_and_further_lookups(agent, admin, connector, cbs_http):
+def test_disabling_after_preview_blocks_import_and_further_lookups(agent, admin, checker, connector, cbs_http):
     assert agent.post(PREVIEW, LOOKUP, format="json").status_code == 200
-    assert admin.patch(connector, {"client_import_mode": "DISABLED"}, format="json").status_code == 200
+    assert decided(admin.patch(connector, {"client_import_mode": "DISABLED"}, format="json"), checker).status_code == 200
     for url in (IMPORT, PREVIEW):
         result = agent.post(url, LOOKUP, format="json")
         assert result.status_code == 400, result.data
@@ -166,21 +185,21 @@ def test_disabling_after_preview_blocks_import_and_further_lookups(agent, admin,
 
 
 @pytest.mark.parametrize("replace_connector", [False, True], ids=["mode-modifie", "connecteur-remplace"])
-def test_changed_source_requires_another_preview(tenant_a, agent, admin, connector, cbs_http, replace_connector):
+def test_changed_source_requires_another_preview(tenant_a, agent, admin, checker, connector, cbs_http, replace_connector):
     # Le mode de décaissement local hérité donne un aperçu de démonstration.
-    assert admin.patch(connector, {"client_import_mode": "INHERIT"}, format="json").status_code == 200
+    assert decided(admin.patch(connector, {"client_import_mode": "INHERIT"}, format="json"), checker).status_code == 200
     preview = agent.post(PREVIEW, LOOKUP, format="json")
     assert preview.status_code == 200, preview.data
     source = preview.data["lookup_source"]
     assert isinstance(source, str) and source
     if replace_connector:
-        assert admin.patch(connector, {"is_active": False}, format="json").status_code == 200
+        assert decided(admin.patch(connector, {"is_active": False}, format="json"), checker).status_code == 200
         with tenant_context(tenant_a.id):
             CoreBankingConnector.objects.create(
                 tenant=tenant_a, name="Second simulateur", protocol="REST", mapping_rules={"force_simulate": True},
             )
     else:
-        assert admin.patch(connector, {"client_import_mode": "CBS"}, format="json").status_code == 200
+        assert decided(admin.patch(connector, {"client_import_mode": "CBS"}, format="json"), checker).status_code == 200
     result = agent.post(IMPORT, {**LOOKUP, "lookup_source": source}, format="json")
     assert result.status_code == 400, result.data
     assert not Client.all_tenants.exists()
@@ -188,7 +207,7 @@ def test_changed_source_requires_another_preview(tenant_a, agent, admin, connect
     cbs_http.assert_not_called()
 
 
-def test_conflicting_connectors_block_routing_and_allow_manual_creation(tenant_a, agent, admin, connector, cbs_http):
+def test_conflicting_connectors_block_routing_and_allow_manual_creation(tenant_a, agent, admin, checker, connector, cbs_http):
     from django.core.exceptions import ValidationError
     from apps.corebanking.services import CoreBankingError, resolve_active_connector
 
@@ -210,10 +229,10 @@ def test_conflicting_connectors_block_routing_and_allow_manual_creation(tenant_a
     assert agent.post(PREVIEW, LOOKUP, format="json").status_code == 400
     manual = agent.post(CLIENTS, {"client_type": "INDIVIDUAL", "last_name": "Diallo", "first_name": "Fatou"}, format="json")
     assert manual.status_code == 201, manual.data
-    assert admin.patch(path, {"is_active": False}, format="json").status_code == 200
+    assert decided(admin.patch(path, {"is_active": False}, format="json"), checker).status_code == 200
     assert agent.get(OPTIONS).data["cbs_import_enabled"]
-    assert admin.patch(connector, {"is_active": False}, format="json").status_code == 200
-    assert admin.patch(path, {"is_active": True}, format="json").status_code == 200
+    assert decided(admin.patch(connector, {"is_active": False}, format="json"), checker).status_code == 200
+    assert decided(admin.patch(path, {"is_active": True}, format="json"), checker).status_code == 200
     assert resolve_active_connector(tenant_a.pk).pk == second.pk
     cbs_http.assert_not_called()
 
@@ -303,7 +322,7 @@ def test_existing_simulated_connector_and_inactive_connector(tenant_a, agent, cb
     ({"protocol": "BATCH"}, "protocol"),
     ({"base_url": "adresse sans protocole"}, "base_url"),
 ])
-def test_live_lookup_configuration_requires_rest_endpoint(admin, changes, field):
+def test_live_lookup_configuration_requires_rest_endpoint(admin, checker, changes, field):
     response = admin.post(CONNECTORS, {
         "name": "Configuration incomplète", "base_url": CBS_URL,
         "protocol": "REST", "client_import_mode": "CBS", **changes,

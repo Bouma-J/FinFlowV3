@@ -127,6 +127,8 @@ class CreditExposureObservationViewSet(TenantScopedViewSet):
             raise PermissionDenied("Le vérificateur doit être distinct de l'auteur et du dernier rédacteur.")
         if not obj.completeness_confirmed:
             raise ValidationError("Confirmez que la situation couvre tous les engagements externes, y compris le CBS, à sa date.")
+        from apps.documents.models import Document
+        obj.evidence = Document.including_deleted.select_for_update().get(pk=obj.evidence_id, tenant_id=obj.tenant_id)
         if not evidence_matches_client(obj) or obj.evidence.verification_status != "VERIFIED" or obj.evidence.is_deleted or not obj.evidence.file or (obj.evidence.expiry_date and obj.evidence.expiry_date < timezone.localdate()):
             raise ValidationError("Le justificatif doit être vérifié et non expiré.")
         obj.status, obj.verified_by, obj.verified_at = "VERIFIED", request.user, timezone.now()

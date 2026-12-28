@@ -27,6 +27,10 @@ app.conf.beat_schedule = {
         "task": "apps.collections.tasks.notify_hearing_reminders",
         "schedule": crontab(hour=7, minute=30),
     },
+    "retry-workflow-notifications": {
+        "task": "apps.notifications.tasks.retry_workflow_notifications",
+        "schedule": crontab(minute="*/5"),
+    },
     "retry-cbs-integrations": {
         "task": "apps.corebanking.tasks.retry_cbs_integrations",
         "schedule": crontab(minute="*/10"),

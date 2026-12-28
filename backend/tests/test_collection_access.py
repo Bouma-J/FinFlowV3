@@ -86,6 +86,7 @@ def _case(tenant, product, client_obj, *, days, ref, submitted_by=None, agency=N
     case = refresh_loan_overdue(
         loan,
         cbs_status={
+            "currency": "XOF",
             "settled": False,
             "days_overdue": days,
             "overdue_amount": Decimal("20000"),

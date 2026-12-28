@@ -1,6 +1,6 @@
 """Clients particuliers, professionnels et entreprises (avec KYC)."""
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from apps.common.files import safe_filename
@@ -58,6 +58,7 @@ class Client(TenantScopedModel, AuthoredModel):
         REJECTED = "REJECTED", "Rejeté"
         EXPIRED = "EXPIRED", "Expiré"
 
+    reference_under_review = models.BooleanField(default=False, editable=False)
     reference = models.CharField(
         "matricule", max_length=30, blank=True, db_index=True,
         help_text="Généré automatiquement à la création.",
@@ -269,6 +270,8 @@ class Client(TenantScopedModel, AuthoredModel):
         "date de création CBS", null=True, blank=True,
         help_text="dateCreation",
     )
+    cbs_limit_currency = models.CharField("devise du plafond CBS", max_length=3, blank=True)
+    cbs_limit_as_of = models.DateField("date du plafond dans le CBS", null=True, blank=True)
     cbs_credit_limit = models.DecimalField(
         "limite de crédit CBS",
         max_digits=18,
@@ -329,6 +332,10 @@ class Client(TenantScopedModel, AuthoredModel):
     class Meta:
         verbose_name = "client"
         verbose_name_plural = "clients"
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "reference"], condition=models.Q(reference_under_review=False) & ~models.Q(reference=""),
+                                    name="unique_confirmed_client_reference")
+        ]
         permissions = [("validate_client_kyc", "Peut apposer le visa KYC indépendant")]
         ordering = ["-created_at"]
         indexes = [
@@ -383,9 +390,51 @@ class Client(TenantScopedModel, AuthoredModel):
             current = get_current_tenant_id()
             if current is not None:
                 self.tenant_id = current
-        if not self.reference:
-            self.reference = self._generate_reference()
+        if self._state.adding and self.tenant_id:
+            from apps.tenants.models import Tenant
+            from django.core.exceptions import ValidationError
+            with transaction.atomic():
+                Tenant.objects.select_for_update().only("pk").get(pk=self.tenant_id)
+                if not self.reference:
+                    self.reference = self._generate_reference()
+                elif Client.all_tenants.filter(tenant_id=self.tenant_id, reference=self.reference).exists():
+                    raise ValidationError({"reference": "Ce matricule est déjà utilisé dans cette filiale."})
+                return super().save(*args, **kwargs)
         super().save(*args, **kwargs)
+
+
+class ClientControlEntry(TenantScopedModel, AuthoredModel):
+    class Kind(models.TextChoices):
+        MEMBER = "MEMBER", "Membre du groupement"
+        OWNER = "OWNER", "Bénéficiaire effectif"
+        SCREENING = "SCREENING", "Résultat du filtrage"
+        CONSENT = "CONSENT", "Consentement au BIC"
+        REPORT = "REPORT", "Rapport du BIC"
+        CORRECTION = "CORRECTION", "Rectification BIC"
+
+    class Outcome(models.TextChoices):
+        CONFIRMED = "CONFIRMED", "Confirmé"
+        REVIEW = "REVIEW", "À examiner"
+        WITHDRAWN = "WITHDRAWN", "Retiré ou clôturé"
+
+    client = models.ForeignKey(Client, on_delete=models.PROTECT, related_name="control_entries")
+    person = models.ForeignKey(Client, null=True, blank=True, on_delete=models.PROTECT, related_name="related_registrations")
+    application = models.ForeignKey("credits.CreditApplication", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    outcome = models.CharField(max_length=12, choices=Outcome.choices)
+    effective_on = models.DateField()
+    valid_until = models.DateField(null=True, blank=True)
+    source_reference = models.CharField(max_length=180)
+    evidence = models.ForeignKey("documents.Document", on_delete=models.PROTECT, related_name="client_controls")
+    evidence_version = models.PositiveIntegerField()
+    evidence_sha256 = models.CharField(max_length=64)
+    detail = models.TextField()
+    solidarity_terms = models.TextField(blank=True)
+    member_debts = models.JSONField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-effective_on", "-created_at", "-pk"]
+        indexes = [models.Index(fields=["tenant", "client", "kind", "effective_on"], name="client_control_date_idx")]
 
 
 class ClientPhone(TenantScopedModel):

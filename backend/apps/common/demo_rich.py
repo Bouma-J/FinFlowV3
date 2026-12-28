@@ -869,6 +869,7 @@ def seed_rich_operational_data(*, tenant, agency, product, user, stdout=None):
             case = refresh_loan_overdue(
                 loan,
                 cbs_status={
+                    "currency": "XOF",
                     "settled": False,
                     "days_overdue": days_overdue,
                     "overdue_amount": Decimal(principal),

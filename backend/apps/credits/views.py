@@ -78,6 +78,8 @@ class CreditApplicationViewSet(CreditWriteReceiptMixin, AgencyScopedViewSet):
         "reconcile_cbs": ["credits.authorize_setup_creditapplication", "documents.view_document"],
         "setup_review": ["credits.view_creditapplication"],
         "authorize_setup": ["credits.authorize_setup_creditapplication"],
+        "record_offer_receipt": ["credits.change_creditapplication", "documents.view_document"],
+        "offer_quote": ["credits.view_creditapplication"],
         "revoke_setup_authorization": ["credits.authorize_setup_creditapplication"],
         "request_setup_complements": ["credits.review_setup_creditapplication"],
         "reexamine": ["credits.change_creditapplication"],
@@ -554,6 +556,9 @@ class CreditApplicationViewSet(CreditWriteReceiptMixin, AgencyScopedViewSet):
             currency = serializers.CharField(max_length=10, required=False)
             first_due = serializers.DateField(required=False)
             maturity = serializers.DateField(required=False)
+            net_received = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=0, required=False)
+            fees_charged = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=0, required=False)
+            schedule_verified = serializers.BooleanField(required=False)
             payments = serializers.IntegerField(min_value=1, required=False)
             bank_loan_reference = serializers.CharField(max_length=100, required=False, allow_blank=True)
             comment = serializers.CharField(max_length=2000)
@@ -635,6 +640,74 @@ class CreditApplicationViewSet(CreditWriteReceiptMixin, AgencyScopedViewSet):
                 "approved_at": application.decision_date,
                 "approval_captured_at": approval.get("captured_at"), **state,
             })
+
+    @action(detail=True, methods=["get"], url_path="offer-quote")
+    def offer_quote(self, request, pk=None):
+        from rest_framework import serializers
+        from .pricing import quote_pricing
+
+        application = self.get_object()
+        loan = getattr(application, "loan", None)
+        if loan:
+            saved = application.offer_receipts.filter(terms__as_of=loan.disbursed_at.isoformat()).order_by("-created_at").first()
+            if saved and saved.terms.get("pricing"):
+                terms = dict(saved.terms)
+                quote = dict(terms.pop("pricing"), regulated_offer=terms)
+                return Response({"quote":quote, "received_on":saved.received_on, "recorded":True})
+        funding_on = serializers.DateField().run_validation(
+            request.query_params.get("funding_on", timezone.localdate().isoformat()))
+        quote = quote_pricing(application, as_of=funding_on)
+        offer = quote.get("regulated_offer")
+        receipt = application.offer_receipts.filter(fingerprint=offer["fingerprint"]).order_by("-created_at").first() if offer else None
+        return Response({"quote": quote, "received_on": receipt.received_on if receipt else None})
+
+    @action(detail=True, methods=["post"], url_path="offer-receipt")
+    @transaction.atomic
+    def record_offer_receipt(self, request, pk=None):
+        from rest_framework import serializers
+        from apps.documents.access import visible_documents
+        from apps.documents.models import Document
+        from apps.credits.models import CreditOfferReceipt
+        from apps.documents.verification import independent_verifier
+        from .pricing import quote_pricing
+
+        class ReceiptData(serializers.Serializer):
+            document = serializers.UUIDField()
+            received_on = serializers.DateField()
+            funding_on = serializers.DateField(default=timezone.localdate)
+            fingerprint = serializers.CharField(max_length=64)
+
+        entry = ReceiptData(data=request.data)
+        entry.is_valid(raise_exception=True)
+        data = entry.validated_data
+        application = self.get_queryset().select_for_update(of=("self",)).get(pk=self.get_object().pk)
+        if application.status not in {"APPROVED","CONTRACT_GENERATED","DISBURSEMENT_PENDING"}:
+            raise ValidationError("Seule une offre approuvée en attente de mise en place peut être remise.")
+        quote = quote_pricing(application, as_of=data["funding_on"])
+        offer = quote.get("regulated_offer")
+        if quote["failures"] or not offer or offer["fingerprint"] != data["fingerprint"]:
+            raise ValidationError("Consultez l’offre actualisée et ses conditions avant d’enregistrer la remise.")
+        if data["funding_on"] < timezone.localdate() or data["received_on"] > timezone.localdate() or (
+            application.decision_date and data["received_on"] < application.decision_date
+        ) or data["received_on"].isoformat() < offer["valid_from"]:
+            raise ValidationError("Vérifiez la date réelle de remise, la décision et la date prévue de mise en place.")
+        evidence = visible_documents(Document.objects.select_for_update(of=("self",)), application.tenant_id, request.user).filter(
+            pk=data["document"], category__code="OFFRE_CREDIT", content_type=ContentType.objects.get_for_model(application),
+            object_id=application.pk, verification_status="VERIFIED").first()
+        if (not evidence or not evidence.file or not evidence.sha256 or not independent_verifier(evidence, evidence.verified_by_id)
+                or evidence.verified_by_id == request.user.pk or evidence.expiry_date and evidence.expiry_date < data["funding_on"]):
+            raise ValidationError("Joignez le récépissé ou l’offre signée de catégorie OFFRE_CREDIT, vérifiés par une autre personne.")
+        receipt, created = CreditOfferReceipt.objects.get_or_create(tenant=application.tenant, application=application,
+            document=evidence, version=evidence.version, fingerprint=offer["fingerprint"], defaults={
+                "sha256":evidence.sha256,"terms":{**offer, "pricing":{k:v for k,v in quote.items() if k != "regulated_offer"}},
+                "received_on":data["received_on"],"recorded_by":request.user})
+        if not created and receipt.received_on != data["received_on"]:
+            raise ValidationError("Le même justificatif de remise a déjà été enregistré à une autre date.")
+        if created:
+            from apps.audit.events import log_workflow_event
+            log_workflow_event(application, "OFFER_RECEIVED", user=request.user,
+                               detail=f"Remise le {receipt.received_on} · offre {receipt.fingerprint} · pièce {evidence.pk} v{evidence.version}")
+        return Response({"id":str(receipt.pk), "received_on":receipt.received_on}, status=201 if created else 200)
 
     @action(detail=True, methods=["post"], url_path="authorize-setup")
     def authorize_setup(self, request, pk=None):
@@ -833,6 +906,9 @@ class CreditApplicationViewSet(CreditWriteReceiptMixin, AgencyScopedViewSet):
         from decimal import Decimal
         from .pricing import simulation_pricing
         pricing = simulation_pricing(data, request.user)
+        if pricing.get("regulated_offer") and not data.get("first_due_date") and pricing["simulation_conventions"]["engine"] == "LEGACY":
+            from .services import _add_periods, _next_business_day
+            data["first_due_date"] = _next_business_day(_add_periods(data["simulation_date"], data["periodicity"], 1))
         try:
             schedule = compute_amortization_schedule(
                 data["amount"], pricing["rates"]["interest_rate"], data["months"],
@@ -1236,6 +1312,13 @@ class LoanViewSet(TenantScopedReadOnlyViewSet):
         "application", "application__client", "collection_case"
     ).prefetch_related("installments").all()
     serializer_class = LoanSerializer
+    action_method_perms = {"local_statement": {
+        "GET": ["credits.view_loan", "collections.view_repayment"],
+        "POST": ["credits.view_loan", "collections.add_repayment", "documents.view_document"],
+    }, "local_funding":{
+        "GET":["credits.view_loan"],
+        "POST":["credits.view_loan","collections.reconcile_financialposting","documents.view_document"],
+    }}
     action_perms = {
         "preview_restructure": ["collections.add_loanrestructure"],
         "restructure": ["collections.add_loanrestructure"],
@@ -1288,6 +1371,25 @@ class LoanViewSet(TenantScopedReadOnlyViewSet):
         if before:
             qs = qs.filter(disbursed_at__lte=before)
         if self.action == "list":
+            from django.db.models import OuterRef, Subquery
+            from .local_statement_models import LocalLoanStatement
+
+            currency = query_param(self.request, "currency")
+            if currency:
+                qs = qs.filter(application__currency=currency.upper())
+            latest = LocalLoanStatement.objects.filter(loan_id=OuterRef("pk"))
+            qs = qs.annotate(last_local_statement_on=Subquery(latest.values("as_of")[:1]))
+            from django.db.models import Exists
+            from apps.collections.models import CollectionFinancialPosting
+            qs = qs.annotate(local_funding_verified=Exists(CollectionFinancialPosting.objects.filter(local_loan_id=OuterRef("pk"))))
+            funding_filter = query_param(self.request, "local_funding")
+            if funding_filter in {"pending","reconciled"}:
+                qs = qs.filter(cbs_disbursement_status="LOCAL", local_funding_verified=funding_filter=="reconciled")
+            if query_param(self.request, "local_observation") == "missing":
+                from django.db.models import Q
+                qs = qs.filter(cbs_disbursement_status="LOCAL", status=Loan.Status.ACTIVE,
+                               core_banking_reference="", cbs_contract_number="", cbs_demande_ref="", cbs_external_id="").filter(
+                    Q(last_local_statement_on__isnull=True) | Q(last_local_statement_on__lt=timezone.localdate()))
             return qs.select_related(
                 "application", "application__client"
             ).prefetch_related(None)
@@ -1301,6 +1403,32 @@ class LoanViewSet(TenantScopedReadOnlyViewSet):
             "write_offs__approved_by",
             "application__dation_requests",
         )
+
+    @action(detail=True, methods=["get","post"], url_path="local-funding")
+    def local_funding(self, request, pk=None):
+        from .local_funding import InitialFundingInput, funds_status, reconcile_funding
+        loan = self.get_object()
+        if loan.cbs_disbursement_status != "LOCAL":
+            raise ValidationError("Ce prêt n’a pas été mis en place localement.")
+        if request.method == "GET":
+            return Response(funds_status(loan, request.user))
+        data = InitialFundingInput(data=request.data)
+        data.is_valid(raise_exception=True)
+        posting, created = reconcile_funding(loan,request.user,data.validated_data)
+        return Response({"id":str(posting.pk),"state":"RECONCILED"},status=201 if created else 200)
+
+    @action(detail=True, methods=["get", "post"], url_path="local-statement")
+    def local_statement(self, request, pk=None):
+        from .local_statements import StatementHistory, StatementInput, reconcile_statement
+        loan = self.get_object()
+        if request.method == "GET":
+            rows = self.paginate_queryset(loan.local_statements.all())
+            return self.get_paginated_response(StatementHistory(rows, many=True).data)
+        serializer = StatementInput(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        statement, created = reconcile_statement(loan, request.user, serializer.validated_data)
+        return Response({"id": str(statement.pk), "reference": statement.reference, "as_of": statement.as_of},
+                        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="preview-restructure")
     def preview_restructure(self, request, pk=None):

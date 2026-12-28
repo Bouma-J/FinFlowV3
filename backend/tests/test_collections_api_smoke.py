@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
 
+from tests.setup_helpers import book_test_loss, local_write_off_statement
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -83,6 +84,7 @@ def _loan_case(tenant, product, client_obj, *, days=40, principal="20000", ref="
     case = refresh_loan_overdue(
         loan,
         cbs_status={
+            "currency": "XOF",
             "settled": False,
             "days_overdue": days,
             "overdue_amount": Decimal(principal),
@@ -311,6 +313,7 @@ def test_service_restructure_then_second_litigation(tenant_a, product_a, client_
             tenant_a, product_a, client_a, days=45, principal="12000", ref="REF-FLOW"
         )
         assert case.days_overdue >= 31
+        local_write_off_statement(loan)
         apply_restructure(case, new_duration_months=4, reason="Test smoke")
         loan.refresh_from_db()
         assert loan.status == Loan.Status.ACTIVE
@@ -342,7 +345,12 @@ def test_service_write_off_stops_active_loan(tenant_a, product_a, client_a):
         loan, case = _loan_case(
             tenant_a, product_a, client_a, days=120, principal="8000", ref="REF-WO-API"
         )
-        write_off_case(case, reason="Smoke write-off")
+        local_write_off_statement(loan)
+        from tests.setup_helpers import loss_actors
+        from apps.collections.services import approve_write_off
+        maker, checker = loss_actors(loan)
+        approved = approve_write_off(write_off_case(case, reason="Smoke write-off", user=maker), user=checker)
+        book_test_loss(approved)
         loan.refresh_from_db()
         case.refresh_from_db()
         assert loan.status == Loan.Status.DEFAULTED

@@ -18,6 +18,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api } from "@/api/client";
+import { apiErrorMessage } from "@/utils/apiError";
 import type {
   ApprovalTask,
   Client,
@@ -28,6 +29,8 @@ import type {
   Guarantee,
   Paginated,
 } from "@/api/types";
+import { PagedChoice } from "@/components/PagedChoice";
+import { DationSettlementLedger } from "@/components/DationSettlementLedger";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
 import {
@@ -85,6 +88,9 @@ type DraftFee = {
 };
 
 type CbsPreview = {
+  loan_reference: string;
+  source: "CBS" | "LOCAL_STATEMENT";
+  checked_at: string;
   cbs_client_id: string;
   total_outstanding: string;
   currency: string;
@@ -166,7 +172,7 @@ export function DationsPage() {
         <PageHeader
           icon={HandCoins}
           title="Dations en paiement"
-          subtitle="Biens, frais, pièces jointes, couverture CBS et circuit paramétrable"
+          subtitle="Biens proposés, situation du prêt et décisions de dation"
           actions={
             canInitiate ? (
               <Link className="btn btn-primary" to="/dations/nouvelle">
@@ -237,7 +243,7 @@ export function DationsPage() {
                   <tr>
                     <th>Référence</th>
                     <th>Client</th>
-                    <th className="num">Créance CBS</th>
+                    <th className="num">Créance enregistrée</th>
                     <th className="num">Valeur biens</th>
                     <th>Couverture</th>
                     <th>Statut</th>
@@ -300,11 +306,12 @@ export function DationNewPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user } = useAuth();
-  const applicationId = searchParams.get("application") || "";
+  const [applicationId, setApplicationId] = useState(searchParams.get("application") || "");
   const clientFromQuery = searchParams.get("client") || "";
   const guaranteeFromQuery = searchParams.get("guarantee") || "";
   const [clientId, setClientId] = useState("");
   const [clientLabel, setClientLabel] = useState("");
+  const [applicationCurrency, setApplicationCurrency] = useState("");
   const [applicationRef, setApplicationRef] = useState("");
   const [cbsClientId, setCbsClientId] = useState("");
   const [selectedGuaranteeIds, setSelectedGuaranteeIds] = useState<string[]>(
@@ -328,23 +335,23 @@ export function DationNewPage() {
   });
 
   const cbsPreview = useQuery({
-    queryKey: ["dation-cbs-preview", cbsClientId],
+    queryKey: ["dation-cbs-preview", clientId, cbsClientId, applicationId, applicationCurrency],
     queryFn: async () =>
       (
         await api.get<CbsPreview>("/dation-requests/preview-cbs/", {
-          params: { cbs_client_id: cbsClientId },
+          params: { application: applicationId, client: clientId, cbs_client_id: cbsClientId || undefined },
         })
       ).data,
-    enabled: !!cbsClientId.trim(),
+    enabled: !!clientId && !!applicationId,
     retry: false,
   });
 
-  const currency = cbsPreview.data?.currency || "XOF";
+  const currency = cbsPreview.data?.currency || applicationCurrency;
   const claim = Number(cbsPreview.data?.total_outstanding || 0);
 
   const selectedTotal = useMemo(() => {
     const fromGuarantees = (guarantees.data?.results ?? [])
-      .filter((g) => selectedGuaranteeIds.includes(g.id))
+      .filter((g) => selectedGuaranteeIds.includes(g.id) && g.valuation_currency === currency)
       .reduce(
         (sum, g) =>
           sum +
@@ -358,7 +365,7 @@ export function DationNewPage() {
       0,
     );
     return fromGuarantees + fromExtra;
-  }, [guarantees.data, selectedGuaranteeIds, extraAssets]);
+  }, [guarantees.data, selectedGuaranteeIds, extraAssets, currency]);
 
   const clientFeesTotal = useMemo(
     () =>
@@ -380,8 +387,8 @@ export function DationNewPage() {
     selectedGuaranteeIds.length +
     extraAssets.filter((a) => a.description.trim()).length;
   const canSubmit =
-    !!clientId &&
-    !!cbsClientId.trim() &&
+    !!cbsPreview.data && !!currency && !!clientId &&
+    !!applicationId &&
     (selectedGuaranteeIds.length > 0 ||
       extraAssets.some((a) => a.description.trim()));
 
@@ -400,6 +407,7 @@ export function DationNewPage() {
             .map((a) => ({
               description: a.description.trim(),
               value: a.value || null,
+              currency,
               asset_type: a.asset_type || "OTHER",
             })),
           fees: fees
@@ -408,6 +416,7 @@ export function DationNewPage() {
               fee_type: f.fee_type,
               label: f.label.trim(),
               amount: f.amount,
+              currency,
               payer: f.payer,
             })),
           comment,
@@ -425,7 +434,7 @@ export function DationNewPage() {
           ? raw
           : Array.isArray(raw)
             ? raw.map(String).join(" · ")
-            : "Création impossible (contrôle CBS, biens ou circuit manquant).",
+            : "Création impossible. Vérifiez la situation du prêt, les biens et le circuit.",
       );
     },
   });
@@ -440,13 +449,13 @@ export function DationNewPage() {
   }
 
   useEffect(() => {
-    if (!applicationId && !clientFromQuery) {
+    if (!applicationId && (clientId || !clientFromQuery)) {
       return;
     }
     let cancelled = false;
     (async () => {
       try {
-        let nextClientId = clientFromQuery;
+        let nextClientId = applicationId ? "" : clientFromQuery;
         if (applicationId) {
           const app = (
             await api.get<CreditApplication>(
@@ -455,6 +464,7 @@ export function DationNewPage() {
           ).data;
           if (cancelled) return;
           setApplicationRef(app.reference || "");
+          setApplicationCurrency(app.currency);
           if (!nextClientId) {
             nextClientId = app.client;
           }
@@ -478,14 +488,14 @@ export function DationNewPage() {
 
   useEffect(() => {
     if (!guaranteeFromQuery) return;
-    const ids = (guarantees.data?.results ?? []).map((g) => g.id);
+    const ids = (guarantees.data?.results ?? []).filter((g) => currency && g.valuation_currency === currency && (!g.application || g.application === applicationId) && !g.process_busy).map((g) => g.id);
     if (!ids.includes(guaranteeFromQuery)) return;
     setSelectedGuaranteeIds((prev) =>
       prev.includes(guaranteeFromQuery)
         ? prev
         : [...prev, guaranteeFromQuery],
     );
-  }, [guaranteeFromQuery, guarantees.data]);
+  }, [guaranteeFromQuery, guarantees.data, currency]);
 
   function toggleGuarantee(id: string) {
     setSelectedGuaranteeIds((prev) =>
@@ -510,7 +520,7 @@ export function DationNewPage() {
       <PageHeader
         icon={HandCoins}
         title="Nouvelle dation en paiement"
-        subtitle="Garanties Fin Flow du client + créance CBS (matricule Core Banking)"
+        subtitle="Biens du client et situation individuelle du prêt à rapprocher"
         actions={
           <Link className="btn btn-ghost" to="/dations">
             <ArrowLeft />
@@ -528,10 +538,8 @@ export function DationNewPage() {
             setError("Sélectionnez un client dans les suggestions.");
             return;
           }
-          if (!cbsClientId.trim()) {
-            setError(
-              "Ce client n’a pas de matricule Core Banking. Renseignez-le sur la fiche client.",
-            );
+          if (!applicationId) {
+            setError("Choisissez le prêt dont la créance doit être rapprochée.");
             return;
           }
           if (!canSubmit) {
@@ -553,9 +561,8 @@ export function DationNewPage() {
                 <div className="form-section-heading">
                   <span className="form-section-title">1. Client</span>
                   <span className="form-section-desc">
-                    Saisissez pour trouver le client. Le matricule Core Banking
-                    est repris automatiquement ; la créance vient du CBS, les
-                    garanties de Fin Flow.
+                    Sélectionnez le client puis le dossier du prêt. La créance provient
+                    de la situation bancaire ou de l’arrêté local vérifié du jour.
                   </span>
                 </div>
               </div>
@@ -564,11 +571,13 @@ export function DationNewPage() {
                   <span>Client</span>
                   <ClientAutocomplete
                     value={clientId}
-                    onChange={onClientPicked}
+                    onChange={(id, label, selected) => { setApplicationId(""); setApplicationRef(""); setApplicationCurrency(""); onClientPicked(id, label, selected); }}
                     initialLabel={clientLabel}
                     required
                   />
                 </label>
+                {clientId && <PagedChoice label="Dossier du prêt visé" endpoint={`/credit-applications/?client=${clientId}&status=DISBURSED`} value={applicationId}
+                  onChange={id => { setApplicationCurrency(""); setApplicationId(id); }} required />}
                 <div className="field">
                   <span>Matricule Core Banking (CBS)</span>
                   <div
@@ -588,11 +597,9 @@ export function DationNewPage() {
                   </div>
                 </div>
               </div>
-              {clientId && !cbsClientId && (
+              {clientId && !applicationId && (
                 <p className="form-error" style={{ marginTop: 10 }}>
-                  Impossible d’interroger le CBS sans matricule. Complétez le
-                  champ « Matricule du client (Core Banking) » sur la fiche
-                  client.
+                  Choisissez le dossier du prêt visé pour interroger sa situation individuelle.
                 </p>
               )}
             </section>
@@ -601,8 +608,7 @@ export function DationNewPage() {
               <section className="card form-section dation-compose-empty">
                 <HandCoins size={28} />
                 <p>
-                  Recherchez un client pour charger ses garanties Fin Flow et
-                  la créance CBS.
+                  Recherchez un client pour consulter ses garanties et choisir le prêt.
                 </p>
               </section>
             ) : (
@@ -635,9 +641,9 @@ export function DationNewPage() {
                     <EmptyState message="Aucune garantie active pour ce client dans Fin Flow." />
                   ) : (
                     <div className="dation-guarantee-list" role="list">
-                      {(guarantees.data?.results ?? []).map((g) => {
+                      {(guarantees.data?.results ?? []).filter(g => !g.application || g.application === applicationId).map((g) => {
                         const checked = selectedGuaranteeIds.includes(g.id);
-                        const busy = Boolean(g.process_busy);
+                        const busy = Boolean(g.process_busy) || !g.valuation_currency || g.valuation_currency !== currency;
                         const val =
                           g.current_value ||
                           g.value_to_consider ||
@@ -673,7 +679,7 @@ export function DationNewPage() {
                               )}
                             </span>
                             <span className="dation-guarantee-meta">
-                              <strong>{formatMoney(val, currency)}</strong>
+                              <strong>{formatMoney(val, g.valuation_currency || "devise à confirmer")}</strong>
                               <Badge value={g.status} />
                             </span>
                           </label>
@@ -994,32 +1000,32 @@ export function DationNewPage() {
             <div className={`dation-coverage panel tone-${coverageTone}`}>
               <div className="dation-coverage-head">
                 <Banknote size={18} />
-                <strong>Créance CBS</strong>
+                <strong>Situation du prêt</strong>
               </div>
 
               {!clientId ? (
                 <p className="muted small">
-                  Sélectionnez un client pour interroger le CBS.
+                  Sélectionnez le client titulaire du prêt.
                 </p>
-              ) : !cbsClientId.trim() ? (
+              ) : !applicationId ? (
                 <p className="muted small">
-                  Matricule Core Banking manquant sur la fiche client.
+                  Sélectionnez le prêt à rapprocher.
                 </p>
               ) : cbsPreview.isFetching ? (
-                <p className="muted small">Interrogation du Core Banking…</p>
+                <p className="muted small">Consultation de la situation du prêt…</p>
               ) : cbsPreview.isError ? (
                 <p className="form-error" style={{ margin: 0 }}>
-                  Encours CBS indisponible pour le matricule{" "}
-                  <code>{cbsClientId}</code>.
+                  {apiErrorMessage(cbsPreview.error, "Situation individuelle du prêt à rapprocher.")}
                 </p>
               ) : cbsPreview.data ? (
                 <>
                   <p className="muted small" style={{ marginTop: 0 }}>
-                    Matricule CBS <code>{cbsClientId}</code>
+                    {cbsPreview.data.source === "LOCAL_STATEMENT" ? "Arrêté local vérifié" : "Situation CBS"}{" "}
+                    <code>{cbsPreview.data.loan_reference}</code> · {formatDate(cbsPreview.data.checked_at)}
                   </p>
                   <div className="dation-coverage-metrics">
                     <div>
-                      <span className="label">Créance (CBS)</span>
+                      <span className="label">Créance du prêt</span>
                       <strong>
                         {formatMoney(
                           cbsPreview.data.total_outstanding,
@@ -1081,7 +1087,7 @@ export function DationNewPage() {
                 disabled={create.isPending || !canSubmit}
               >
                 {create.isPending
-                  ? "Vérification CBS…"
+                  ? "Vérification du prêt…"
                   : "Créer le brouillon"}
               </button>
               <Link className="btn btn-ghost" to="/dations">
@@ -1166,7 +1172,7 @@ export function DationDetailPage() {
     mutationFn: async () =>
       (await api.post(`/dation-requests/${id}/retry_cbs/`)).data,
     onSuccess: () => invalidateAll(),
-    onError: (e) => setActionError(errMsg(e, "Échec retry CBS.")),
+    onError: (e) => setActionError(errMsg(e, "La situation du prêt reste à rapprocher.")),
   });
 
   const submit = useMutation({
@@ -1194,7 +1200,7 @@ export function DationDetailPage() {
       setActionError(null);
       invalidateAll();
     },
-    onError: (e) => setActionError(errMsg(e, "Rafraîchissement CBS impossible.")),
+    onError: (e) => setActionError(errMsg(e, "Actualisation de la situation du prêt impossible.")),
   });
 
   const addFee = useMutation({
@@ -1204,6 +1210,7 @@ export function DationDetailPage() {
           fee_type: feeType,
           label: feeLabel,
           amount: feeAmount,
+          currency: detail.data?.cbs_currency,
           payer: feePayer,
         })
       ).data,
@@ -1258,7 +1265,8 @@ export function DationDetailPage() {
       />
     );
   const r = detail.data;
-  const cur = r.cbs_currency || "XOF";
+  const cur = r.cbs_currency || "";
+  const loanProof = r.cbs_raw?.loan_claim as { source?: string; reference?: string } | undefined;
   const editable = r.status === "DRAFT" || r.status === "RETURNED";
   const canCancel =
     canInitiate &&
@@ -1266,9 +1274,9 @@ export function DationDetailPage() {
   const canRefreshCbs =
     canInitiate &&
     !["COMPLETED", "CANCELLED", "REJECTED"].includes(r.status);
-  const canUploadDocs =
-    canInitiate &&
-    !["COMPLETED", "CANCELLED", "REJECTED"].includes(r.status);
+  const canUploadDocs = r.status === "COMPLETED"
+    ? hasPerm(user, "guarantees.add_dationsettlement") && hasPerm(user, "documents.add_document")
+    : canInitiate && !["CANCELLED", "REJECTED"].includes(r.status);
   const myTask =
     myTasks?.results.find(
       (t) => t.target_meta?.kind === "DATION" && t.target_meta.id === r.id,
@@ -1278,11 +1286,7 @@ export function DationDetailPage() {
   const assetsTotal = Number(r.assets_total_value ?? r.asset_value ?? 0);
   const claimToCover = Number(r.claim_to_cover ?? r.cbs_total_outstanding ?? 0);
   const coveragePct =
-    claimToCover > 0
-      ? Math.min(100, Math.round((assetsTotal / claimToCover) * 100))
-      : assetsTotal > 0
-        ? 100
-        : 0;
+    r.covers_claim != null && claimToCover > 0 ? Math.min(100, Math.round((assetsTotal / claimToCover) * 100)) : undefined;
   const coverageTone =
     r.covers_claim == null ? "neutral" : r.covers_claim ? "ok" : "warn";
   const cancelled = ["CANCELLED", "REJECTED"].includes(r.status);
@@ -1376,7 +1380,7 @@ export function DationDetailPage() {
                 disabled={refreshCbs.isPending}
               >
                 <RefreshCw size={15} />
-                Rafraîchir CBS
+                Actualiser la situation
               </button>
             )}
             {canCancel && (
@@ -1391,7 +1395,7 @@ export function DationDetailPage() {
                     !window.confirm(
                       r.status === "IN_APPROVAL"
                         ? "Annuler cette dation en cours de validation ? Le circuit sera interrompu."
-                        : "Annuler cette dation bloquée CBS ?",
+                        : "Annuler cette dation en attente de rapprochement ?",
                     )
                   ) {
                     return;
@@ -1411,7 +1415,7 @@ export function DationDetailPage() {
                 disabled={retry.isPending}
               >
                 <RefreshCw size={15} />
-                Retenter CBS
+                Reprendre le rapprochement
               </button>
             )}
             {canInitiate && editable && (
@@ -1439,8 +1443,8 @@ export function DationDetailPage() {
       )}
       {r.status === "BLOCKED" && (
         <div className="form-error">
-          Dossier bloqué côté CBS. Utilisez « Rafraîchir CBS » ou « Retenter
-          CBS », ou annulez la demande.
+          Dossier en attente de rapprochement. Vérifiez la situation individuelle du prêt,
+          les biens et le motif renseigné avant de reprendre la décision.
         </div>
       )}
       {r.status === "IN_APPROVAL" && !myTask && (
@@ -1475,7 +1479,7 @@ export function DationDetailPage() {
           },
           {
             n: 3,
-            label: "Exécution CBS",
+            label: "Contrôle de la créance",
             hint:
               r.status === "BLOCKED"
                 ? "Bloquée"
@@ -1488,7 +1492,7 @@ export function DationDetailPage() {
           },
           {
             n: 4,
-            label: "Clôture",
+            label: "Décision de dation",
             hint: stepClosed ? "Terminée" : "En attente",
             done: stepClosed,
           },
@@ -1508,6 +1512,8 @@ export function DationDetailPage() {
         ))}
       </div>
 
+      {stepClosed && <p>Décision de dation clôturée. Le registre des biens distingue le transfert documenté, la dette effectivement éteinte et le produit d’une cession.</p>}
+      {stepClosed && hasPerm(user, "guarantees.view_dationsettlement") && <DationSettlementLedger key={r.id} request={r} />}
       <div className="detail-sections">
         <div className="detail-sections-row">
           <Card
@@ -1616,7 +1622,7 @@ export function DationDetailPage() {
           >
             <div className={`dation-coverage panel tone-${coverageTone}`}>
               <div className="dation-coverage-head">
-                <strong>Synthèse de couverture</strong>
+                <strong>Couverture estimée à la décision</strong>
                 {r.covers_claim == null ? (
                   <Badge value="DRAFT" label="À calculer" />
                 ) : r.covers_claim ? (
@@ -1627,7 +1633,7 @@ export function DationDetailPage() {
               </div>
               <div className="dation-coverage-metrics">
                 <div>
-                  <span className="label">Créance CBS</span>
+                  <span className="label">{loanProof ? "Créance individuelle du prêt" : "Créance historique à rapprocher"}</span>
                   <strong>
                     {formatMoney(r.cbs_total_outstanding, cur)}
                   </strong>
@@ -1654,13 +1660,13 @@ export function DationDetailPage() {
                   </strong>
                 </div>
                 <div>
-                  <span className="label">Solde résiduel</span>
+                  <span className="label">Solde résiduel estimé</span>
                   <strong>
                     {formatMoney(r.residual_balance ?? null, cur)}
                   </strong>
                 </div>
                 <div>
-                  <span className="label">Trop-value</span>
+                  <span className="label">Excédent estimé à la décision</span>
                   <strong>
                     {formatMoney(r.surplus_amount ?? null, cur)}
                   </strong>
@@ -1675,11 +1681,11 @@ export function DationDetailPage() {
               >
                 <span
                   className="dation-coverage-fill"
-                  style={{ width: `${coveragePct}%` }}
+                  style={{ width: `${coveragePct ?? 0}%` }}
                 />
               </div>
               <p className="dation-coverage-status">
-                Couverture estimée : {coveragePct}%
+                {coveragePct === undefined ? "Couverture indéterminée" : `Couverture estimée : ${coveragePct}%`}
                 {r.coverage_gap && Number(r.coverage_gap) > 0
                   ? ` · Écart ${formatMoney(r.coverage_gap, cur)}`
                   : ""}
@@ -1693,14 +1699,15 @@ export function DationDetailPage() {
                 </dd>
               </div>
               <div>
-                <dt>Vérifié CBS le</dt>
+                <dt>{loanProof?.source === "LOCAL_STATEMENT" ? "Arrêté local vérifié" : "Situation du prêt consultée"}</dt>
                 <dd>
                   {r.cbs_checked_at ? formatDate(r.cbs_checked_at) : "—"}
                 </dd>
               </div>
+              {loanProof?.reference && <div><dt>Référence de la situation</dt><dd>{loanProof.reference}</dd></div>}
               <div>
                 <dt>Devise</dt>
-                <dd>{cur}</dd>
+                <dd>{cur || "À rapprocher"}</dd>
               </div>
               <div>
                 <dt>Couverture complète exigée</dt>
@@ -1758,7 +1765,7 @@ export function DationDetailPage() {
                       )}
                     </div>
                     <div className="dation-asset-meta">
-                      <strong>{formatMoney(a.value, cur)}</strong>
+                      <strong>{formatMoney(a.value, a.currency || "devise à confirmer")}</strong>
                       {editable && canInitiate && (
                         <button
                           type="button"
@@ -1796,7 +1803,7 @@ export function DationDetailPage() {
                     </span>
                     <span className="row-actions">
                       <span className="num">
-                        {formatMoney(f.amount, cur)}
+                        {formatMoney(f.amount, f.currency || "devise à confirmer")}
                       </span>
                       {editable && canInitiate && (
                         <button

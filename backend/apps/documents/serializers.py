@@ -8,7 +8,7 @@ from .models import Document, DocumentCategory
 class DocumentCategorySerializer(serializers.ModelSerializer):
     class Meta:
         model = DocumentCategory
-        fields = ["id", "code", "label", "description", "tracks_expiry", "is_active"]
+        fields = ["id", "code", "label", "description", "tracks_expiry", "retention_days", "is_active"]
         read_only_fields = ["id"]
 
 
@@ -21,6 +21,10 @@ class DocumentSerializer(serializers.ModelSerializer):
     related_label = serializers.SerializerMethodField()
     related_path = serializers.SerializerMethodField()
     file_url = serializers.SerializerMethodField()
+    held = serializers.SerializerMethodField()
+
+    def get_held(self, obj):
+        return bool(obj.hold_reason)
 
     class Meta:
         model = Document
@@ -50,6 +54,7 @@ class DocumentSerializer(serializers.ModelSerializer):
             "uploaded_by_name",
             "origin_key",
             "is_deleted",
+            "held",
             "deleted_at",
             "created_at",
         ]

@@ -211,7 +211,8 @@ manifest = {
     "secrets_format": "dotenv-full-v1" if secrets_included == "1" else None,
     "files": {
         "postgres.dump": {"sha256": pg_sha, "bytes": int(pg_bytes)},
-        "minio": {"bytes": int(minio_bytes or 0), "objects": int(minio_files or 0)},
+        "minio": {"included": os.path.isdir(os.path.join(snap, "minio")),
+                  "bytes": int(minio_bytes or 0), "objects": int(minio_files or 0)},
     },
 }
 if sec_sha:
@@ -222,6 +223,9 @@ with open(path, "w", encoding="utf-8") as fh:
     fh.write("\n")
 print(path)
 PY
+if [[ -d "${SNAP}/minio" ]]; then
+  run_python "$(host_path "${SCRIPT_DIR}/objects.py")" record "$(host_path "$SNAP")"
+fi
 
 chmod 600 "${SNAP}/manifest.json" "${SNAP}/postgres.dump" 2>/dev/null || true
 [[ -f "${SNAP}/secrets.env.enc" ]] && chmod 600 "${SNAP}/secrets.env.enc"

@@ -522,7 +522,7 @@ def cancel_application(application, user=None):
     return application
 
 
-def _assert_disbursement_prerequisites(application, *, check_review=True):
+def _assert_disbursement_prerequisites(application, *, check_review=True, funding_on=None):
     """Contrôles communs avant demande ou exécution de la mise en place."""
     from apps.contracts.services import (
         missing_required_contracts,
@@ -537,6 +537,10 @@ def _assert_disbursement_prerequisites(application, *, check_review=True):
     from apps.catalog.cbs_mapping import assert_application_cbs_mapping, lock_application_cbs_mapping
     from apps.corebanking.services import CoreBankingError
 
+    from .collateral import assert_surety_limits
+    from .regulated_offer import require_delivered_offer
+    require_delivered_offer(application, funding_on=funding_on)
+    assert_surety_limits(application)
     try:
         lock_application_cbs_mapping(application)
         assert_application_cbs_mapping(application)
@@ -660,6 +664,7 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
     from apps.corebanking.services import CoreBankingError, resolve_active_connector
 
     app_id = application.pk
+    disburse_date = disburse_date or timezone.localdate()
 
     with transaction.atomic():
         application = (
@@ -698,7 +703,7 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
                 "Le dossier doit être approuvé ou en attente de validation "
                 "de la mise en place."
             )
-        _assert_disbursement_prerequisites(application)
+        _assert_disbursement_prerequisites(application, funding_on=disburse_date)
         from .setup_authorization import assert_setup_authorization
 
         assert_setup_authorization(application, user=user)
@@ -717,7 +722,6 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
 
     # Éliminer les erreurs de conventions ou de dates avant tout effet dans
     # le CBS. Le même résultat est réutilisé après confirmation de celui-ci.
-    disburse_date = disburse_date or timezone.localdate()
     from .simulation import prepare_setup_schedule, setup_terms
     from django.core.exceptions import ValidationError as DjangoValidationError
     try:
@@ -772,7 +776,7 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
 
         # Une révocation ou modification pendant l'appel HTTP interdit une
         # confirmation locale avec une autorisation devenue obsolète.
-        _assert_disbursement_prerequisites(application)
+        _assert_disbursement_prerequisites(application, funding_on=disburse_date)
         assert_setup_authorization(application, user=user)
         try:
             current_connector = resolve_active_connector(application.tenant_id, expected=connector)
@@ -861,6 +865,13 @@ def book_confirmed_loan(application, prepared_schedule, disburse_date, cbs_resul
         "executed_mode": mode,
         "local_override": False,
     }
+    if mode == "LOCAL":
+        from .pricing import quote_pricing
+        fees = quote_pricing(application, as_of=disburse_date)["fees"]
+        application.setup_authorization["local_funding_terms"] = {
+            "principal":str(principal), "currency":application.currency, "value_date":str(disburse_date),
+            "net":fees["net_after_fees"], "fees":fees["total"],
+        }
     app_update_fields = [
         "status",
         "disbursed_at",

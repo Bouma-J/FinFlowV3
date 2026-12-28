@@ -195,12 +195,8 @@ export function SuretiesPage() {
                               : "—"}
                           </td>
                           <td className="num">
-                            {s.guaranteed_amount
-                              ? formatMoney(
-                                  s.guaranteed_amount,
-                                  s.credit_currency || "XOF",
-                                )
-                              : "—"}
+                            {Object.entries(s.committed_by_currency || {}).map(([currency, amount]) =>
+                              formatMoney(amount, currency)).join(" · ") || "—"}
                           </td>
                           <td>{s.activity || "—"}</td>
                           <td>{s.phone || "—"}</td>

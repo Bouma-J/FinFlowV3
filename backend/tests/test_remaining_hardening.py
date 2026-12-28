@@ -31,6 +31,8 @@ def test_health_hides_error_detail_when_not_debug(settings):
 
     health_mod._check_storage = boom
     try:
+        live = api.get("/api/v1/health/live/")
+        assert live.status_code == 200 and live.data == {"status": "ok"}
         resp = api.get("/api/v1/health/")
         assert resp.status_code == 503
         err = resp.data["checks"]["storage"].get("error")

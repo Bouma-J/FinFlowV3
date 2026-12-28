@@ -21,7 +21,7 @@ pytestmark = pytest.mark.django_db
 
 CBS_DATION = {
     "total_outstanding": Decimal("100000"),
-    "currency": "XAF",
+    "currency": "XOF",
     "breakdown": [],
     "raw": {},
     "log_id": "x",
@@ -29,7 +29,7 @@ CBS_DATION = {
 CBS_SETTLED = {
     "settled": True,
     "outstanding": Decimal("0"),
-    "currency": "XAF",
+    "currency": "XOF",
     "raw": {},
     "log_id": "x",
     "schedule": [],
@@ -78,7 +78,7 @@ def _guarantee(tenant, client_obj, application=None):
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_DATION,
 )
 def test_open_dation_blocks_formalization_and_release(
@@ -123,7 +123,7 @@ def test_open_formalization_blocks_dation(tenant_a, client_a, product_a, agent):
         g = _guarantee(tenant_a, client_a, app)
         initiate_formalization_request(guarantee=g, user=agent, as_draft=True)
         with patch(
-            "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+            "apps.guarantees.process_services.dation_loan_claim",
             return_value=CBS_DATION,
         ):
             with pytest.raises(ProcessError, match="formalisation"):

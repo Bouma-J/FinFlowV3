@@ -67,6 +67,7 @@ FILIALE_ADMIN_APP_LABELS = (
     "contracts",
     "corebanking",
     "collections",
+    "customer_care",
     "audit",
     "notifications",
     "reporting",
@@ -101,6 +102,7 @@ _VIEW_CREDIT = (
 )
 
 _VIEW_GUARANTEES = (
+    ("guarantees", "view_dationsettlement"),
     ("guarantees", "view_guarantee"),
     ("guarantees", "view_guaranteemovement"),
     ("guarantees", "view_guaranteereleaserequest"),
@@ -387,6 +389,8 @@ _READ_METIER = (
 )
 
 _CHARGE_AFFAIRE_PERMS = (
+    ("customer_care", "view_complaint"),
+    ("customer_care", "add_complaint"),
     *_VIEW_CLIENTS,
     *_VIEW_CREDIT,
     *_VIEW_GUARANTEES,
@@ -428,6 +432,11 @@ _RESP_CREDIT_PERMS = (
 )
 
 _RESP_EXPLOITATION_PERMS = (
+    ("customer_care", "view_complaint"),
+    ("customer_care", "respond_complaint"),
+    ("customer_care", "export_complaint"),
+    ("customer_care", "view_complaintpolicy"),
+    ("customer_care", "add_complaintpolicy"),
     *_READ_METIER,
     *_WRITE_COLLECTION_OPERATE,
     ("credits", "add_financialanalysis"),
@@ -509,6 +518,7 @@ _ASSISTANT_OPERATIONS_PERMS = (
 )
 
 _RESP_JURIDIQUE_PERMS = (
+    ("collections", "add_writeoffrelease"), ("collections", "authorize_writeoffrelease"),
     # Vue transverse type exploitation + recouvrement, écriture juridique / contentieux.
     *_READ_METIER,
     *_WRITE_LEGAL,
@@ -517,6 +527,7 @@ _RESP_JURIDIQUE_PERMS = (
 )
 
 _ASSISTANT_JURIDIQUE_PERMS = (
+    ("collections", "add_writeoffrelease"),
     *_READ_METIER,
     *_WRITE_LEGAL_ASSIST,
     *_WRITE_LEGAL_CONTENTIEUX_ASSIST,
@@ -524,6 +535,7 @@ _ASSISTANT_JURIDIQUE_PERMS = (
 )
 
 _RESP_RECOUVREMENT_PERMS = (
+    ("notifications", "change_smsdispatch"),
     *_VIEW_CLIENTS,
     *_VIEW_CREDIT,
     *_VIEW_COLLECTIONS,
@@ -551,6 +563,10 @@ _WRITE_CONTROLE_VISIT = (
 )
 
 _RESP_CONTROLE_PERMS = (
+    ("customer_care", "view_complaint"),
+    ("customer_care", "export_complaint"),
+    ("customer_care", "view_complaintpolicy"),
+    ("customer_care", "approve_complaintpolicy"),
     *_READ_METIER,
     *_WRITE_CONTROLE_VISIT,
 )
@@ -579,11 +595,17 @@ _LECTEUR_PERMS = (
 
 # Finance / comptabilité : encaissements, lecture prêts & clients.
 _WRITE_COMPTA = (
+    ("guarantees", "add_dationsettlement"),
+    ("reporting", "view_portfolioclose"),
+    ("reporting", "add_portfolioclose"),
+    ("collections", "reconcile_financialposting"),
     ("collections", "add_repayment"),
     ("collections", "change_repayment"),
 )
 
 _WRITE_COMPTA_CHEF = (
+    ("guarantees", "verify_dationsettlement"),
+    ("reporting", "approve_portfolioclose"),
     *_WRITE_COMPTA,
     ("collections", "delete_repayment"),
     ("collections", "view_collectioncase"),
@@ -617,6 +639,7 @@ _CHEF_COMPTABLE_PERMS = (
 
 # RAF / DAF : consultation recouvrement + dialogue (pas d'écriture opérationnelle).
 _RESP_ADMIN_FINANCIER_PERMS = (
+    ("guarantees", "verify_dationsettlement"),
     *_READ_METIER,
     ("audit", "view_auditlog"),
     ("collections", "change_loanrestructure"),

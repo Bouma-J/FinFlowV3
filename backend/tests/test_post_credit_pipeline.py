@@ -126,7 +126,7 @@ def test_dation_checks_final_balance_and_requires_approval(tenant_a, client_a, m
     def outstanding(*args, **kwargs):
         return {"total_outstanding": Decimal("100"), "currency": "XOF", "raw": {}}
 
-    monkeypatch.setattr(process_services, "assert_client_outstanding_for_dation", outstanding)
+    monkeypatch.setattr(process_services, "dation_loan_claim", outstanding)
     api, user = admin_api(tenant_a)
     with tenant_context(tenant_a.pk):
         agency = Agency.objects.create(tenant=tenant_a, name="Agence", code="AG")
@@ -143,7 +143,7 @@ def test_dation_checks_final_balance_and_requires_approval(tenant_a, client_a, m
         assert draft.require_full_coverage is False
         draft.status, draft.require_full_coverage = DationRequest.Status.APPROVED, True
         draft.save()
-        monkeypatch.setattr(process_services, "assert_client_outstanding_for_dation", lambda *a, **k:
+        monkeypatch.setattr(process_services, "dation_loan_claim", lambda *a, **k:
             {"total_outstanding": Decimal("160"), "currency": "XOF", "raw": {}})
         process_services.complete_dation_request(draft)
         assert draft.status == DationRequest.Status.BLOCKED

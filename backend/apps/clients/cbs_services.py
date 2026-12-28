@@ -382,6 +382,9 @@ def map_preview_to_client_fields(
     """
     raw = preview.get("raw") if isinstance(preview.get("raw"), dict) else {}
     code = _blank(preview.get("code_adherent"))
+    limit_currency = _blank(raw.get("limitCreditCurrency") or raw.get("codeDevise")).upper()
+    if len(limit_currency) != 3 or not limit_currency.isascii() or not limit_currency.isalpha():
+        limit_currency = ""
 
     fields = {
         "tenant_id": tenant_id or get_current_tenant_id(),
@@ -409,6 +412,8 @@ def map_preview_to_client_fields(
         "cbs_registration_date": _parse_date(preview.get("date_inscription")),
         "cbs_creation_date": _parse_date(preview.get("date_creation")),
         "cbs_credit_limit": _parse_decimal(preview.get("limit_credit")),
+        "cbs_limit_currency": limit_currency,
+        "cbs_limit_as_of": _parse_date(raw.get("limitCreditAsOf") or raw.get("dateSituation")),
         "cbs_est_valide": (
             bool(preview.get("est_valide"))
             if preview.get("est_valide") is not None
@@ -517,6 +522,60 @@ def _import_fields(preview, tenant_id, user):
     return fields
 
 
+def ensure_distinct_identity(tenant_id, fields, *, exclude_pk=None):
+    from django.db.models import Q
+    legal = fields.get("client_type") in (Client.ClientType.CORPORATE, Client.ClientType.PROFESSIONAL)
+    keys = ("rccm", "ifu") if legal else ("national_id",)
+    criteria = Q()
+    for key in keys:
+        value = str(fields.get(key) or "").strip()
+        if value:
+            criteria |= Q(**{key + "__iexact": value})
+    clients = Client.all_tenants.filter(tenant_id=tenant_id)
+    if exclude_pk:
+        clients = clients.exclude(pk=exclude_pk)
+    if criteria and clients.filter(criteria).exists():
+        raise ValidationError({"detail": "Cet identifiant officiel existe déjà dans la filiale. Faites rapprocher les identités avant de créer une nouvelle fiche."})
+
+
+def reconcile_client_with_cbs(*, target, user, data):
+    from apps.tenants.models import Tenant
+
+    code = _blank(data.get("code_adherent"))
+    if not code:
+        raise ValidationError("Le matricule CBS à rapprocher est requis.")
+    preview = preview_client_from_cbs(tenant_id=target.tenant_id, data={"client_type": target.client_type, "code_adherent": code})
+    if not preview["can_import"] or _blank(preview.get("code_adherent")) != code:
+        raise ValidationError("L'identité renvoyée par le CBS est incomplète ou son matricule diffère.")
+    fields = _import_fields(preview, target.tenant_id, user)
+    with transaction.atomic():
+        Tenant.objects.select_for_update().only("pk").get(pk=target.tenant_id)
+        client = Client.all_tenants.select_for_update().get(pk=target.pk)
+        from apps.common.access import apply_data_scope
+        from apps.accounts.models import User
+        actor = User.objects.get(pk=user.pk)
+        if not apply_data_scope(Client.all_tenants.filter(pk=client.pk), actor).exists():
+            raise PermissionDenied("Le client ne fait plus partie de votre périmètre.")
+        if client.cbs_client_id and client.cbs_client_id != code or client.reference_under_review:
+            raise ValidationError("Un rapprochement différent est déjà en place ou le matricule local reste litigieux.")
+        if client.client_type != preview["client_type"]:
+            raise ValidationError("Le type du client a changé. Reprenez le rapprochement.")
+        if Client.all_tenants.filter(tenant_id=client.tenant_id, cbs_client_id=code).exclude(pk=client.pk).exists():
+            raise ValidationError("Ce matricule CBS est déjà associé à une autre fiche.")
+        keys = ("rccm", "ifu") if client.is_legal_entity else ("national_id",)
+        pairs = [(_blank(getattr(client, key)).casefold(), _blank(fields.get(key)).casefold()) for key in keys]
+        available = [(local, external) for local, external in pairs if local and external]
+        if not available or any(local != external for local, external in available):
+            raise ValidationError("La pièce d'identité, l'identifiant fiscal ou le RCCM doit correspondre au CBS.")
+        ensure_distinct_identity(client.tenant_id, fields, exclude_pk=client.pk)
+        for key, value in fields.items():
+            if key.startswith("cbs_"):
+                setattr(client, key, value)
+        client.updated_by = actor
+        client.save(update_fields=[key for key in fields if key.startswith("cbs_")] + ["updated_by", "updated_at"])
+    return client
+
+
 def _editable_kyc_fields(serializer):
     reserved = {"client_type", "agency", "kyc_status", "configuration_application", "independent_review"}
     return {key for key, field in serializer.fields.items()
@@ -578,6 +637,7 @@ def import_client_from_cbs(*, tenant_id, user, data: dict, request=None) -> tupl
     Tenant.objects.select_for_update().only("pk").get(pk=tenant_id)
     if Client.all_tenants.filter(tenant_id=tenant_id, cbs_client_id=code).exists():
         raise ValidationError({"detail": f"Un client avec le matricule CBS « {code} » existe déjà dans cette filiale."})
+    ensure_distinct_identity(tenant_id, fields)
     fields["kyc_prepared_by"] = fields["created_by"]
     if not changes:
         return Client.objects.create(**fields), preview

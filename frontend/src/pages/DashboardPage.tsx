@@ -1,3 +1,4 @@
+import { PortfolioCloses } from "@/components/PortfolioCloses";
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -370,6 +371,11 @@ function FunnelStrip({
           </div>
         ))}
       </div>
+      {funnel.cbs_pending !== undefined && (
+        <p className="muted small">
+          Décaissement CBS · {funnel.cbs_pending} en attente · {funnel.cbs_review} à rapprocher · {funnel.cbs_declined} refusés
+        </p>
+      )}
       <div className="dash-funnel-rates">
         <span>
           Taux d&apos;approbation{" "}
@@ -397,6 +403,7 @@ function FunnelStrip({
 }
 
 function PortfolioCohorts({ data }: { data: NonNullable<DashboardData["portfolio"]["cohorts"]> }) {
+  const [days, setDays] = useState(90);
   const profiles: Record<string, string> = {
     INDIVIDUAL: "Particulier, profil non renseigné", CORPORATE: "Entreprise", PROFESSIONAL: "Groupement",
     SALARIE: "Salarié", MIXTE: "Revenus mixtes", INDEPENDANT: "Indépendant",
@@ -407,7 +414,7 @@ function PortfolioCohorts({ data }: { data: NonNullable<DashboardData["portfolio
     <details className="card">
       <summary className="card-title">Qualité du portefeuille par mois d’octroi, produit et profil</summary>
       <div className="card-body">
-        <p>Situation au {data.as_of}. Le PAR à plus de 30 jours rapporte le capital restant dû des prêts actifs en retard de plus de 30 jours au capital des prêts actifs observés dans le CBS ce jour. Une couverture incomplète limite le taux aux seuls prêts observés.</p>
+        <p>Situation au {data.as_of}. Le PAR à plus de 30 jours rapporte le capital restant dû des prêts actifs en retard de plus de 30 jours au capital des prêts actifs couverts à cette date par une situation CBS ou un relevé local rapproché. Une couverture incomplète limite le taux aux seuls prêts observés.</p>
         <p>Le premier impayé compte les premières échéances payées en retard ou constatées impayées après leur date. Une échéance soldée sans date de règlement reste indéterminée. Les filtres de dates du tableau de bord portent sur la création du dossier.</p>
         {data.totals?.map(total => <p key={total.currency}>
           <strong>Total {total.currency}</strong> · PAR observé {rate(total.par30_observed_pct)} ·
@@ -429,7 +436,23 @@ function PortfolioCohorts({ data }: { data: NonNullable<DashboardData["portfolio
             <td>{r.first_observed} / {r.first_due}</td><td>{r.first_due_unknown}</td>
           </tr>)}</tbody>
         </table></div> : <p>Aucun prêt dans le périmètre sélectionné.</p>}
-        <p className="muted small">Les situations CBS mesurent la dette. La comparaison du chiffre d’affaires ou de la trésorerie d’exploitation prévus et réalisés nécessite des flux d’activité vérifiés.</p>
+        {!!data.score_monitoring?.length && <details><summary>Score initial et interventions exceptionnelles à ancienneté comparable</summary>
+          <p>Les générations correspondent au mois du décaissement. À 90, 180 et 365 jours, le retard compte les prêts dépassant 30 jours d’impayé sur un état daté du jour exact. Les pertes comptabilisées sont cumulées jusqu’à cet âge. Une observation absente ou un horizon futur laisse le résultat indéterminé.</p>
+          <label className="field"><span>Ancienneté après décaissement</span><select value={days} onChange={event => setDays(Number(event.target.value))}>
+            {[90, 180, 365].map(value => <option key={value} value={value}>{value} jours</option>)}</select></label>
+          <div style={{ overflowX: "auto" }}><table className="table"><thead><tr><th>Génération</th><th>Produit / devise</th><th>Classe initiale / barème</th>
+            <th>Autorité exceptionnelle</th><th>Note moyenne / 100</th><th>Critères documentés en poids</th><th>Horizon</th>
+            <th>Assez anciens / prêts</th><th>États datés / assez anciens</th><th>Retards / observés</th><th>Radiations comptabilisées</th></tr></thead>
+            <tbody>{data.score_monitoring.filter(r => r.days === days).map((r, index) => <tr key={index}><td>{r.generation}</td><td>{r.product} · {r.currency}</td>
+              <td>{r.level ?? "Inconnue"} · {r.scale || "Barème non identifié"}</td>
+              <td>{r.authority_exception === null ? "Non documentée" : r.authority_exception ? "Documentée" : "Aucune au cycle d’accord"}</td>
+              <td>{r.mean_score ?? "Inconnue"} · {r.scored}/{r.loans}</td><td>{rate(r.mean_criterion_coverage)} · {r.weights_known}/{r.loans}</td>
+              <td>{r.days} jours</td><td>{r.mature}/{r.loans}</td><td>{r.observed}/{r.mature}</td>
+              <td>{r.observed ? `${r.late}/${r.observed} · ${rate(100*r.late/r.observed)}` : "Indisponible"}</td>
+              <td>{r.mature ? r.losses : "Horizon à venir"}</td></tr>)}</tbody></table></div>
+          <p>Le registre identifie les interventions exceptionnelles motivées sur les pouvoirs de décision. Les effectifs, la couverture et le barème permettent d’apprécier chaque comparaison.</p>
+        </details>}
+        <p className="muted small">Les situations CBS et les relevés locaux rapprochés documentent la dette. La comparaison du chiffre d’affaires ou de la trésorerie d’exploitation prévus et réalisés nécessite des flux d’activité vérifiés.</p>
       </div>
     </details>
   );
@@ -760,13 +783,20 @@ export function DashboardPage() {
             />
             <StatCard
               icon={Banknote}
-              label="Solde de l’échéancier local"
+              label="Solde des échéanciers des prêts actifs"
               value={data.portfolio.balances_by_currency?.length
                 ? data.portfolio.balances_by_currency.map(balance => `${compactMoney(balance.outstanding)} ${balance.currency}`).join(" · ")
                 : data.portfolio.active_loans ? "Ventilation indisponible" : "0"}
               hint={`${data.portfolio.active_loans} prêt(s) actif(s)`}
               action={kpiConsult({ user, anyOf: PERM_CREDITS, to: "/prets" })}
             />
+            {data.portfolio.balances_by_currency?.filter(row => row.local_funding_pending || row.local_funding_reconciled).map(row =>
+              <StatCard key={row.currency} icon={Banknote} label={`Versements locaux à rapprocher · ${row.currency}`}
+                value={row.local_funding_pending ?? 0} hint={`Capital en attente ${compactMoney(row.local_pending_principal ?? 0)} · ${row.local_funding_reconciled ?? 0} rapproché(s)`}
+                action={kpiConsult({ user, anyOf: PERM_CREDITS, to: `/prets?local_funding=pending&currency=${encodeURIComponent(row.currency)}` })} />)}
+            {data.portfolio.loss_register?.map(row => <StatCard key={row.currency} icon={Scale}
+              label={`Radiations comptabilisées · ${row.currency}`} value={compactMoney(row.booked)}
+              hint={`Autorisées à rapprocher ${compactMoney(row.authorized)} · historiques à justifier ${compactMoney(row.historical)} · capital récupéré ${compactMoney(row.recovered)} · remis par acte ${compactMoney(row.waived)} · restant après radiation ${compactMoney(row.remaining)}`} />)}
             <StatCard
               icon={AlertTriangle}
               label="Échéances en retard"
@@ -1231,6 +1261,7 @@ export function DashboardPage() {
           </div>
         </>
       )}
+      <PortfolioCloses />
     </div>
   );
 }

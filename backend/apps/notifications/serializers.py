@@ -34,12 +34,13 @@ class TenantNotificationSettingsSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "enabled",
-            "notify_on_step",
+            "notify_on_step", "document_reminder_days", "document_repeat_days",
             "notify_on_completion",
             "notify_on_rejection",
             "notify_on_return",
             "notify_collection_email",
             "notify_collection_sms",
+            "sms_provider", "sms_policy", "sms_consent_required",
             "notify_collection_transfer",
             "notify_collection_dialogue",
             "from_email",
@@ -64,6 +65,8 @@ class TenantNotificationSettingsSerializer(serializers.ModelSerializer):
             "effective_from_email",
         ]
         extra_kwargs = {
+            "document_reminder_days": {"min_value": 0, "max_value": 365},
+            "document_repeat_days": {"min_value": 0, "max_value": 365},
             "reply_to": {"required": False, "allow_blank": True},
             "from_email": {"required": False, "allow_blank": True},
             "smtp_host": {"required": False, "allow_blank": True},
@@ -83,6 +86,10 @@ class TenantNotificationSettingsSerializer(serializers.ModelSerializer):
         return (value or "").strip()
 
     def validate(self, attrs):
+        if attrs.get("notify_collection_sms", getattr(self.instance,"notify_collection_sms",False)):
+            for field in ("sms_provider", "sms_policy"):
+                if not attrs.get(field, getattr(self.instance, field, "")).strip():
+                    raise serializers.ValidationError({field:"Renseignez le prestataire et la politique de contact pour activer les SMS."})
         port = attrs.get(
             "smtp_port",
             getattr(self.instance, "smtp_port", 587),
@@ -148,7 +155,7 @@ class NotificationLogSerializer(serializers.ModelSerializer):
             "status_display",
             "subject",
             "recipients",
-            "body_preview",
+            "body_preview", "attempts", "retry_at",
             "error_message",
             "workflow_instance_id",
             "approval_task_id",

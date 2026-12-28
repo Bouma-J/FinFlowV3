@@ -35,6 +35,11 @@ class DialogueInline(admin.TabularInline):
 class PromiseInline(admin.TabularInline):
     model = PaymentPromise
     extra = 0
+    readonly_fields = ["amount", "promised_date", "status"]
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
 
 
 class StageHistoryInline(admin.TabularInline):
@@ -65,6 +70,9 @@ class CollectionCaseAdmin(admin.ModelAdmin):
 class RepaymentAdmin(admin.ModelAdmin):
     list_display = ["loan", "amount", "payment_date", "created_by", "tenant"]
     list_filter = ["tenant"]
+
+    def has_change_permission(self, request, obj=None):
+        return not (obj and hasattr(obj, "statement_posting")) and super().has_change_permission(request, obj)
 
 
 @admin.register(CollectionDialogueMessage)
@@ -179,6 +187,15 @@ class LitigationCostAdmin(admin.ModelAdmin):
 
 @admin.register(LoanRestructure)
 class LoanRestructureAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
     list_display = [
         "loan", "status", "origin", "request_kind", "effective_date",
         "new_duration_months", "outstanding_principal", "tenant",
@@ -188,6 +205,15 @@ class LoanRestructureAdmin(admin.ModelAdmin):
 
 @admin.register(WriteOff)
 class WriteOffAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
     list_display = [
         "loan", "status", "amount", "write_off_date", "approved_by", "tenant",
     ]

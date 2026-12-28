@@ -46,6 +46,8 @@ DETAIL_SCHEMAS = {
         "outstanding": "amount", "max_days_late": "amount",
         "bureau_checked": "text", "bureau_date": "date",
         "incidents": "text", "incidents_detail": "text",
+        "payment_frequency": "text", "period_payment": "amount",
+        "service_evidence": "text", "next_payment_date": "date", "next_payment_amount": "amount",
     },
     "institution_credit_flows": {
         "month": "month", "amount": "amount",
@@ -145,7 +147,7 @@ DETAIL_CHOICES = {
 def _identifies_external_loan(row):
     return isinstance(row, dict) and (
         any(str(row.get(key) or "").strip() for key in ("institution", "grant_date", "final_due_date"))
-        or any((_statement_amount(row.get(key)) or 0) > 0 for key in ("initial_amount", "monthly_payment", "outstanding"))
+        or any((_statement_amount(row.get(key)) or 0) > 0 for key in ("initial_amount", "monthly_payment", "period_payment", "outstanding"))
     )
 
 
@@ -153,7 +155,107 @@ def external_loan_count(details, fallback):
     rows = (details or {}).get("external_credits")
     if not isinstance(rows, list):
         return fallback
-    return sum(1 for row in rows if _identifies_external_loan(row) and row.get("status") != "CLOSED")
+    return sum(1 for row in rows if isinstance(row, dict) and row.get("status") != "CLOSED" and
+               (row.get("status") == "ACTIVE" or _identifies_external_loan(row)))
+
+
+EXTERNAL_PAYMENTS_PER_YEAR = {"WEEKLY": 52, "FORTNIGHTLY": 26, "MONTHLY": 12,
+                              "QUARTERLY": 4, "SEMIANNUAL": 2, "ANNUAL": 1}
+
+
+def external_monthly_service(row):
+    frequency = row.get("payment_frequency")
+    if frequency:
+        amount = _statement_amount(row.get("period_payment"))
+        times = EXTERNAL_PAYMENTS_PER_YEAR.get(frequency)
+        if amount is None or amount < 0 or times is None:
+            return None
+        return (amount * times / 12).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    monthly = _statement_amount(row.get("monthly_payment"))
+    return monthly if monthly is not None and monthly >= 0 else None
+
+
+def external_service_summary(rows):
+    total, dated, missing = Decimal("0"), {}, []
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            missing.append(index)
+            continue
+        if row.get("status") == "CLOSED":
+            continue
+        if not _identifies_external_loan(row):
+            if row.get("status") == "ACTIVE":
+                missing.append(index)
+            continue
+        monthly = external_monthly_service(row)
+        if monthly == 0:
+            try:
+                day = date.fromisoformat(str(row.get("next_payment_date")))
+                grant = date.fromisoformat(str(row["grant_date"])) if row.get("grant_date") else None
+                final = date.fromisoformat(str(row["final_due_date"])) if row.get("final_due_date") else None
+                dated_payment = (not grant or day >= grant) and (not final or day <= final)
+            except (TypeError, ValueError):
+                dated_payment = False
+            payment = _statement_amount(row.get("next_payment_amount"))
+            if not dated_payment or not payment or payment <= 0 or not str(row.get("service_evidence") or "").strip():
+                monthly = None
+            else:
+                month = day.strftime("%Y-%m")
+                dated[month] = dated.get(month, Decimal("0")) + payment
+        if monthly is None:
+            missing.append(index)
+        else:
+            total += monthly
+    return total if not missing else None, missing, dated
+
+
+def debt_service_metrics(details, declared, outstanding, active_count):
+    """Service rapproché de la dette courante et des anciens tableaux de dettes."""
+    metrics = {}
+    rows = details.get("external_credits")
+    legacy = details.get("debts")
+    if isinstance(rows, list) and (rows or not legacy):
+        service, missing, dated = external_service_summary(rows)
+        metrics.update(
+            detailed_debt_monthly=service,
+            debt_details_complete=not missing,
+            debt_service_reconciled=None if missing else service == declared,
+            external_service_missing_rows=missing,
+            external_dated_service=dated,
+            external_service_unverified_rows=[
+                i for i, row in enumerate(rows, 1) if _identifies_external_loan(row)
+                and row.get("status") != "CLOSED" and not str(row.get("service_evidence") or "").strip()
+            ],
+        )
+        if external_loan_count(details, 0) == 0 and (outstanding or active_count) and not declared:
+            metrics.update(detailed_debt_monthly=None, debt_service_reconciled=None, debt_details_complete=False)
+    elif legacy:
+        if not isinstance(legacy, list) or not all(isinstance(row, dict) for row in legacy):
+            return {"debt_details_complete": False, "debt_service_reconciled": None, "detailed_debt_monthly": None}
+        for target, column in (("detailed_debt_outstanding", "outstanding"), ("detailed_debt_monthly", "monthly_payment"),
+                               ("detailed_debt_arrears", "arrears")):
+            amounts = [_statement_amount(row.get(column)) for row in legacy]
+            metrics[target] = sum(amounts, Decimal("0")) if all(v is not None and v >= 0 for v in amounts) else None
+        missing = []
+        for i, row in enumerate(legacy, 1):
+            balance = _statement_amount(row.get("outstanding"))
+            payment = _statement_amount(row.get("monthly_payment"))
+            if balance is None or balance < 0 or payment is None or payment < 0 or (balance > 0 and payment == 0):
+                missing.append(i)
+        metrics["debt_details_complete"] = not missing
+        if missing:
+            metrics["external_service_missing_rows"] = missing
+            metrics["detailed_debt_monthly"] = None
+        monthly = metrics["detailed_debt_monthly"]
+        metrics["debt_service_reconciled"] = (
+            monthly is not None and declared is not None and abs(monthly - declared) <= Decimal("0.01")
+        )
+        balance = metrics["detailed_debt_outstanding"]
+        gap = balance - outstanding if balance is not None and outstanding is not None else None
+        metrics.update(outstanding_gap=gap, outstanding_reconciled=abs(gap) <= Decimal("0.01") if gap is not None else None)
+    elif (active_count or outstanding) and not declared:
+        metrics.update(debt_details_complete=False, debt_service_reconciled=None)
+    return metrics
 
 
 def informal_service_without_goods(application, details):
@@ -468,6 +570,8 @@ def validate_details(value):
                 if start and end and end < start:
                     raise ValidationError({key: f"Ligne {index + 1} : la fin est antérieure au début."})
             if key == "external_credits":
+                if row.get("payment_frequency") and row["payment_frequency"] not in EXTERNAL_PAYMENTS_PER_YEAR:
+                    raise ValidationError({key: f"Ligne {index + 1} : périodicité de remboursement inconnue."})
                 if row.get("status") not in (None, "", "ACTIVE", "CLOSED"):
                     raise ValidationError({key: f"Ligne {index + 1} : situation d’engagement inconnue."})
                 if row.get("status") and not _identifies_external_loan(row):
@@ -480,6 +584,9 @@ def validate_details(value):
                     raise ValidationError({key: f"Ligne {index + 1} : indiquez la date de consultation."})
                 grant = str(row.get("grant_date") or "")
                 final = str(row.get("final_due_date") or "")
+                next_due = str(row.get("next_payment_date") or "")
+                if next_due and ((grant and next_due < grant) or (final and next_due > final)):
+                    raise ValidationError({key: f"Ligne {index + 1} : le prochain règlement doit se situer dans la durée du crédit externe."})
                 if grant and final and final < grant:
                     raise ValidationError({key: f"Ligne {index + 1} : la dernière échéance est antérieure à la date d'octroi."})
                 delay = row.get("max_days_late")
@@ -887,30 +994,10 @@ def detail_metrics(analysis):
         declared = analysis.stock_value if analysis.is_corporate else analysis.activity_stock_value if analysis.is_individual else None
         metrics["stock_gap"] = metrics["inventory_net_value"] - Decimal(str(declared)) if declared is not None and complete else None
         metrics["stock_reconciled"] = abs(metrics["stock_gap"]) <= Decimal("0.01") if metrics["stock_gap"] is not None else None
-    external_credits = details.get("external_credits")
-    if isinstance(external_credits, list):
-        service = Decimal("0")
-        for row in external_credits:
-            if not isinstance(row, dict) or row.get("status") == "CLOSED" or row.get("monthly_payment") in (None, ""):
-                continue
-            service += Decimal(str(row["monthly_payment"]))
-        metrics["debt_service_reconciled"] = abs(service - Decimal(str(analysis.existing_debt_monthly or 0))) <= Decimal("0.01")
-    elif details.get("debts"):
-        metrics["debt_details_complete"] = all(all(row.get(key) not in (None, "") for key in ("outstanding", "monthly_payment")) for row in details["debts"])
-        for target, column in (
-            ("detailed_debt_outstanding", "outstanding"),
-            ("detailed_debt_monthly", "monthly_payment"),
-            ("detailed_debt_arrears", "arrears"),
-        ):
-            complete = all(row.get(column) not in (None, "") for row in details["debts"])
-            metrics[target] = sum(
-                (number(row, column) for row in details["debts"]), Decimal("0")
-            ) if complete else None
-        metrics["debt_service_reconciled"] = (
-            metrics["detailed_debt_monthly"] is not None and abs(metrics["detailed_debt_monthly"] - analysis.existing_debt_monthly) <= Decimal("0.01")
-        )
-        metrics["outstanding_gap"] = metrics["detailed_debt_outstanding"] - analysis.ongoing_credit_balance if metrics["detailed_debt_outstanding"] is not None else None
-        metrics["outstanding_reconciled"] = abs(metrics["outstanding_gap"]) <= Decimal("0.01") if metrics["outstanding_gap"] is not None else None
+    metrics.update(debt_service_metrics(
+        details, analysis.existing_debt_monthly,
+        getattr(analysis, "ongoing_credit_balance", 0), getattr(analysis, "active_loans_count", 0),
+    ))
     if details.get("cashflow"):
         rows = sorted(details["cashflow"], key=lambda row: row.get("month") or "")
         months = [row.get("month") for row in rows]

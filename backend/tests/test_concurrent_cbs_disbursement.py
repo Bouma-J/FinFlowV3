@@ -53,9 +53,10 @@ def test_parallel_requests_transmit_once_and_book_once(approved_app, cbs_connect
 
     def confirm():
         try:
+            from tests.test_cbs_disbursement import bank_cash_flows
             response = APIClient().post(
                 f"/api/v1/cbs/callbacks/crd/{approved_app.pk}/",
-                {"status": "FUNDED", "numDemande": "REC", "numContrat": "C-REC"},
+                {"status": "FUNDED", "numDemande": "REC", "numContrat": "C-REC", **bank_cash_flows(approved_app)},
                 format="json", HTTP_X_CBS_CALLBACK_SECRET="test-callback-secret",
             )
             assert response.status_code == 200, response.data

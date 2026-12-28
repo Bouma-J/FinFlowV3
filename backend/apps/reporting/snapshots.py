@@ -58,10 +58,15 @@ def get_fresh_snapshot(*, scope: str, tenant_id, kind: str, params) -> dict | No
     if age > snapshot_max_age_seconds():
         return None
     data = dict(snap.payload)
+    # Les agrégats précédents omettaient des accords pendant le traitement CBS.
+    if data.pop("_credit_decision_version", None) != 5:
+        return None
     # Les instantanés antérieurs totalisaient ensemble les devises de crédit.
     if kind == "dashboard" and "amounts_by_currency" not in data.get("credits", {}):
         return None
     if kind.startswith("breakdown:") and any("currency" not in row for row in data.get("rows", [])):
+        return None
+    if kind == "dashboard" and "loss_register" not in data.get("portfolio", {}):
         return None
     data["_snapshot"] = {
         "computed_at": snap.computed_at.isoformat(),
@@ -73,7 +78,7 @@ def get_fresh_snapshot(*, scope: str, tenant_id, kind: str, params) -> dict | No
 
 def upsert_snapshot(*, scope: str, tenant_id, kind: str, params, payload: dict):
     ph = params_hash(params)
-    defaults = {"payload": _json_safe(payload)}
+    defaults = {"payload": {**_json_safe(payload), "_credit_decision_version": 5}}
     if scope == ReportingSnapshot.Scope.TENANT:
         obj, _ = ReportingSnapshot.objects.update_or_create(
             scope=scope,

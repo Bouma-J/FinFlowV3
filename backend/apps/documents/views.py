@@ -41,9 +41,13 @@ class DocumentViewSet(TenantScopedViewSet):
         "upload_url": ["documents.add_document"],
         "expiring_soon": ["documents.view_document"],
         "restore": ["documents.change_document"],
+        "renewals": ["documents.view_document"],
+        "renewal": ["documents.change_document"],
+        "renewal_candidates": ["documents.view_document"],
         "verify": ["documents.change_document"],
+        "preservation_hold": ["documents.hold_document"],
     }
-    filterset_fields = ["category", "content_type", "object_id", "category__code"]
+    filterset_fields = ["category", "content_type", "object_id", "category__code", "verification_status"]
     search_fields = [
         "name",
         "category__label",
@@ -62,16 +66,87 @@ class DocumentViewSet(TenantScopedViewSet):
             qs = apply_document_list_filters(qs, self.request)
         return qs
 
+    @action(detail=False, methods=["get"])
+    def renewals(self, request):
+        from .models import DocumentRenewal
+        from .renewals import can_follow
+        rows = DocumentRenewal.objects.filter(document__in=self.get_queryset()).select_related("document", "owner")
+        if request.query_params.get("status") == "completed":
+            rows = rows.filter(completed_at__isnull=False)
+        else:
+            rows = rows.filter(completed_at__isnull=True)
+        if request.query_params.get("mine") == "1":
+            rows = rows.filter(owner=request.user)
+        page = self.paginate_queryset(rows)
+        data = [{
+            "id": item.pk, "document": item.document_id, "name": item.document.name,
+            "due_date": item.due_date, "mandatory": item.mandatory, "owner": item.owner_id,
+            "owner_name": (item.owner.get_full_name() or item.owner.username) if item.owner else "",
+            "acknowledged_at": item.acknowledged_at, "completed_at": item.completed_at,
+            "can_claim": not item.completed_at and (not item.acknowledged_at or
+                (item.owner_id != request.user.pk and not can_follow(item.document, item.owner))),
+        } for item in (page if page is not None else rows)]
+        return self.get_paginated_response(data) if page is not None else Response(data)
+
+    @action(detail=False, methods=["get"], url_path=r"renewals/(?P<item_id>[0-9a-f-]{36})/candidates")
+    def renewal_candidates(self, request, item_id=None):
+        from django.shortcuts import get_object_or_404
+        from .models import DocumentRenewal
+        from .renewals import valid_replacement
+        visible = self.get_queryset()
+        item = get_object_or_404(DocumentRenewal.objects.filter(document__in=visible), pk=item_id)
+        doc = item.document
+        candidates = visible.filter(content_type_id=doc.content_type_id, object_id=doc.object_id,
+                                    category_id=doc.category_id, verification_status="VERIFIED",
+                                    expiry_date__gt=max(item.due_date, timezone.localdate())).order_by("-expiry_date")
+        if not doc.object_id:
+            candidates = candidates.filter(pk=doc.pk)
+        return Response([{"id": d.pk, "name": d.name, "version": d.version, "expiry_date": d.expiry_date}
+                         for d in candidates if valid_replacement(item, d)])
+
+    @action(detail=False, methods=["post"], url_path=r"renewals/(?P<item_id>[0-9a-f-]{36})/handle")
+    def renewal(self, request, item_id=None):
+        from rest_framework import serializers
+        from .renewals import handle_renewal
+        replacement = request.data.get("replacement")
+        if replacement is not None:
+            replacement = serializers.UUIDField().run_validation(replacement)
+        handle_renewal(self.get_queryset(), item_id, request.user, replacement)
+        return Response({"detail": "Renouvellement mis à jour."})
+
+    @transaction.atomic
     def perform_create(self, serializer):
+        from .renewals import track_expiry
         if not get_current_tenant_id():
             raise ValidationError("Choisissez la filiale du document.")
-        serializer.save(uploaded_by=self.request.user, tenant_id=get_current_tenant_id())
+        track_expiry(serializer.save(uploaded_by=self.request.user, tenant_id=get_current_tenant_id()))
 
     def _editable_evidence(self, pk):
         doc = Document.objects.select_for_update().get(pk=pk)
-        if hasattr(doc, "committee_task") or doc.credit_conditions.exists():
-            raise ValidationError("Cette pièce a servi à une décision ou à la levée d'une réserve. Déposez une nouvelle pièce pour toute correction.")
+        from .preservation import preservation_reason
+        reason = preservation_reason(doc)
+        if reason:
+            raise ValidationError(f"{reason} Déposez une nouvelle pièce pour la compléter.")
         return doc
+
+    @action(detail=True, methods=["post"], url_path="preservation-hold")
+    @transaction.atomic
+    def preservation_hold(self, request, pk=None):
+        from apps.audit.models import AuditLog
+        doc = visible_documents(Document.including_deleted.select_for_update(of=("self",)),
+                                get_current_tenant_id(), request.user).filter(pk=pk).first()
+        if doc is None:
+            raise Http404()
+        reason = str(request.data.get("reason") or "").strip()
+        state = request.data.get("held")
+        if type(state) is not bool or not reason or len(reason) > 1000:
+            raise ValidationError("Précisez l’action et un motif de 1 à 1 000 caractères.")
+        if bool(doc.hold_reason) != state:
+            doc.hold_reason = reason if state else ""
+            doc.save(update_fields=["hold_reason", "updated_at"])
+            AuditLog.objects.create(tenant_id=doc.tenant_id, user=request.user, action="UPDATE",
+                model_label="documents.Document", object_id=str(doc.pk), changes={"preservation": "HOLD" if state else "RELEASE", "reason": reason})
+        return Response({"held": bool(doc.hold_reason)})
 
     @transaction.atomic
     def perform_destroy(self, instance):
@@ -79,6 +154,8 @@ class DocumentViewSet(TenantScopedViewSet):
         doc = self._editable_evidence(instance.pk)
         if doc.origin_key.startswith("credits.CreditDocument:"):
             raise ValidationError("Retirez cette pièce depuis le dossier de crédit.")
+        if doc.renewals.filter(completed_at__isnull=True).exists():
+            raise ValidationError("Traitez le renouvellement ouvert avant de retirer cette pièce.")
         doc.soft_delete(user=self.request.user)
 
     @transaction.atomic
@@ -92,7 +169,8 @@ class DocumentViewSet(TenantScopedViewSet):
             provenance["last_file_author"] = self.request.user
             if not serializer.instance.uploaded_by_id:
                 provenance["uploaded_by"] = self.request.user
-        serializer.save(verification_status="PENDING", verified_by=None, verified_at=None, verification_comment="", **provenance)
+        from .renewals import track_expiry
+        track_expiry(serializer.save(verification_status="PENDING", verified_by=None, verified_at=None, verification_comment="", **provenance))
 
     @action(detail=True, methods=["post"])
     def verify(self, request, pk=None):
@@ -129,7 +207,7 @@ class DocumentViewSet(TenantScopedViewSet):
     @transaction.atomic
     def restore(self, request, pk=None):
         """Restaure un document soft-deleted (droit change_document)."""
-        doc = visible_documents(Document.including_deleted.select_for_update().filter(pk=pk), get_current_tenant_id(), request.user).first()
+        doc = visible_documents(Document.including_deleted.select_for_update(of=("self",)).filter(pk=pk), get_current_tenant_id(), request.user).first()
         if doc is None:
             raise Http404()
         if not doc.is_deleted:

@@ -1,3 +1,4 @@
+import { formatSuretyCommitted, formatSuretyAvailable } from "@/components/suretyAmounts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Building2,
@@ -21,7 +22,7 @@ import {
   appendFreeDocuments,
   type FreeDocumentDraft,
 } from "@/components/FreeDocumentsEditor";
-import { Card, formatMoney } from "@/components/ui";
+import { Card } from "@/components/ui";
 
 type SuretyKind = "PHYSICAL" | "MORAL";
 
@@ -107,10 +108,12 @@ const fromSurety = (s: Surety): TextState => {
 
 export function SuretyForm({
   initial,
+  defaultCurrency,
   onSuccess,
   onCancel,
 }: {
   initial?: Surety;
+  defaultCurrency?: string;
   onSuccess: (surety: Surety) => void;
   onCancel: () => void;
 }) {
@@ -129,6 +132,13 @@ export function SuretyForm({
   );
   const [docDrafts, setDocDrafts] = useState<FreeDocumentDraft[]>([]);
   const [deletedDocIds, setDeletedDocIds] = useState<string[]>([]);
+  const [ceilingCurrency, setCeilingCurrency] = useState(initial?.ceiling_currency ?? defaultCurrency ?? "");
+  const [extraLimits, setExtraLimits] = useState(
+    Object.entries(initial?.additional_ceilings ?? {}).map(([unit, value]) => ({ unit, value })),
+  );
+  function amendLimit(index: number, patch: { unit?: string; value?: string }) {
+    setExtraLimits(rows => rows.map((row, i) => i === index ? { ...row, ...patch } : row));
+  }
   const [ceiling, setCeiling] = useState(
     initial?.commitment_ceiling != null
       ? String(initial.commitment_ceiling)
@@ -175,6 +185,12 @@ export function SuretyForm({
       if (JSON.stringify(signingMandates) !== JSON.stringify(initial?.signing_mandates ?? [])) {
         fd.append("signing_mandates", JSON.stringify(signingMandates));
       }
+      const units = extraLimits.map(row => row.unit);
+      if (units.includes(ceilingCurrency) || new Set(units).size !== units.length) {
+        throw new Error("Chaque plafond doit utiliser une devise distincte.");
+      }
+      fd.append("additional_ceilings", JSON.stringify(Object.fromEntries(extraLimits.map(row => [row.unit, row.value]))));
+      if (ceilingCurrency) fd.append("ceiling_currency", ceilingCurrency);
       fd.append("commitment_ceiling", ceiling.trim() || "0");
       appendFreeDocuments(fd, docDrafts, deletedDocIds);
 
@@ -373,7 +389,7 @@ export function SuretyForm({
         </p>
         <div className="form-grid two-col">
           <label className="field">
-            <span>Plafond (XOF)</span>
+            <span>Plafond</span>
             <input
               type="number"
               min={0}
@@ -382,15 +398,39 @@ export function SuretyForm({
               onChange={(e) => setCeiling(e.target.value)}
             />
           </label>
+          <label className="field">
+            <span>Devise du plafond</span>
+            <input value={ceilingCurrency} onChange={(e) => setCeilingCurrency(e.target.value.toUpperCase())}
+              maxLength={3} pattern="[A-Z]{3}" required={Number(ceiling) > 0}
+              placeholder="Ex. XOF, EUR" />
+          </label>
+          {extraLimits.map((row, index) => (
+            <div key={index} className="field">
+              <label>Devise complémentaire
+                <input maxLength={3} pattern="[A-Z]{3}" required value={row.unit}
+                  onChange={e => amendLimit(index, { unit: e.target.value.toUpperCase() })} />
+              </label>
+              <label>Plafond complémentaire
+                <input type="number" step="0.01" min="0.01" required value={row.value}
+                  onChange={e => amendLimit(index, { value: e.target.value })} />
+              </label>
+              <button type="button" className="btn btn-ghost btn-sm"
+                onClick={() => setExtraLimits(rows => rows.filter((_, i) => i !== index))}>Retirer cette devise</button>
+            </div>
+          ))}
+          <div>
+            <button type="button" disabled={Number(ceiling) <= 0 || !ceilingCurrency} className="btn btn-ghost btn-sm"
+              onClick={() => setExtraLimits(rows => [...rows, { unit: "", value: "" }])}>Ajouter un plafond dans une autre devise</button>
+          </div>
           {isEdit && initial && (
             <>
               <div className="field">
                 <span>Déjà engagé</span>
-                <strong>{formatMoney(initial.total_committed)}</strong>
+                <strong>{formatSuretyCommitted(initial)}</strong>
               </div>
               <div className="field">
                 <span>Disponible</span>
-                <strong>{initial.available_ceiling == null ? "Sans plafond" : formatMoney(initial.available_ceiling)}</strong>
+                <strong>{formatSuretyAvailable(initial)}</strong>
               </div>
             </>
           )}

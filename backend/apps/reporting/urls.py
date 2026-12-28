@@ -1,4 +1,6 @@
 from django.urls import path
+from rest_framework.routers import SimpleRouter
+from .closes import PortfolioCloseViewSet
 
 from .views import (
     AfterSalesHubView,
@@ -25,3 +27,7 @@ urlpatterns = [
         name="group-breakdown",
     ),
 ]
+
+router = SimpleRouter()
+router.register("reporting/portfolio-closes", PortfolioCloseViewSet, basename="portfolio-close")
+urlpatterns += router.urls

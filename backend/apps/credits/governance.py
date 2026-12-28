@@ -43,7 +43,7 @@ def snapshot(application):
         "documents": list(Document.all_tenants.filter(content_type=ct, object_id=application.pk).values("id", "name", "sha256", "version", "verification_status", "expiry_date")),
         "guarantees": list(application.guarantees.values()),
         "sureties": list(application.surety_engagements.values()),
-        "contracts": list(application.generated_contracts.values("id", "template_name", "status", "signed_at", "signed_file", "file", "context_snapshot")),
+        "contracts": list(application.generated_contracts.values("id", "template_name", "status", "signature_date", "signed_at", "signed_file", "file", "context_snapshot")),
     }
     if (application.configuration_snapshot or {}).get("schema_version", 1) >= 2:
         from .eligibility import assess_rules
@@ -58,7 +58,7 @@ def snapshot(application):
     if "kyc" in (application.configuration_snapshot or {}):
         from apps.clients.models import Client
         from apps.clients.compliance import kyc_evidence
-        result["kyc_evidence"] = kyc_evidence(application.client, application.configuration_snapshot)
+        result["kyc_evidence"] = kyc_evidence(application.client, application.configuration_snapshot, application)
         result["kyc_evidence"]["documents"] = list(Document.all_tenants.filter(tenant_id=application.tenant_id,
                 content_type=ContentType.objects.get_for_model(Client), object_id=application.client_id,
             ).order_by("id").values("id", "sha256", "version", "verification_status", "expiry_date"))
@@ -75,7 +75,7 @@ def snapshot(application):
     return plain(result)
 
 
-def fingerprint(application):
+def fingerprint(application, *, pricing_on=None):
     # Les preuves de signature et formalisation peuvent être complétées après
     # accord ; les termes financiers approuvés doivent rester identiques.
     from .amounts import reference_amount
@@ -96,7 +96,10 @@ def fingerprint(application):
     data["extra_fees"] = list(application.extra_fees.order_by("sort_order", "id").values("id", "label", "mode", "value"))
     if (application.configuration_snapshot or {}).get("schema_version", 1) >= 3:
         from .pricing import quote_pricing
-        data["pricing_quote"] = quote_pricing(application)
+        approved_offer = (application.approval_snapshot or {}).get("pricing_quote", {}).get("regulated_offer") or {}
+        if pricing_on is None and approved_offer.get("as_of"):
+            pricing_on = date.fromisoformat(approved_offer["as_of"])
+        data["pricing_quote"] = quote_pricing(application, as_of=pricing_on)
     reference = FinancialAnalysis.reference_for(application)
     if reference:
         data["analysis"] = reference.__class__.all_tenants.filter(pk=reference.pk).values().get()
@@ -113,6 +116,14 @@ def freeze_approval(application):
     from .collateral import build_collateral_summary
 
     application.approval_snapshot = snapshot(application)
+    from .scoring import score_at_decision
+    from apps.workflow.models import ApprovalTask
+    approved = application.approval_snapshot
+    score_review = score_at_decision(approved.get("analysis"), approved.get("rules_evaluation"),
+                                     application.configuration_snapshot or {})
+    tasks = ApprovalTask.all_tenants.filter(tenant_id=application.tenant_id, instance_id=approved.get("approval_cycle"), status="APPROVED")
+    score_review["exception"] = (tasks.filter(decision_snapshot__has_key="authority_exception").exists() if tasks.exists() else None)
+    approved["score_review"] = score_review
     application.approval_snapshot["required_contract_revisions"] = freeze_requirements(application)
     application.approval_snapshot["retained_guarantees"] = {
         row["id"]: row["retained_value"] for row in build_collateral_summary(application)["guarantees"]
@@ -120,7 +131,7 @@ def freeze_approval(application):
     # Évite l'imbrication des photographies précédentes.
     application.approval_snapshot["application"].pop("approval_snapshot", None)
     application.approval_snapshot["application"].pop("setup_review", None)
-    application.approval_fingerprint = fingerprint(application)
+    application.approval_fingerprint = fingerprint(application, pricing_on=timezone.localdate())
     application.setup_review = {}
     application.setup_authorization = {}
     application.save(update_fields=["approval_snapshot", "approval_fingerprint", "setup_review", "setup_authorization", "updated_at"])

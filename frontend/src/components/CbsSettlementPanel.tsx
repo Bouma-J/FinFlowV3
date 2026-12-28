@@ -28,7 +28,8 @@ export function CbsSettlementPanel({ application }: { application: CreditApplica
       comment: data.get("comment"), funded,
       ...(funded ? { principal: data.get("principal"), currency: data.get("currency"),
         first_due: data.get("first_due"), maturity: data.get("maturity"), payments: data.get("payments"),
-        bank_loan_reference: data.get("bank_loan_reference") } : {}),
+        net_received: data.get("net_received"), fees_charged: data.get("fees_charged"),
+        schedule_verified: data.get("schedule_verified") === "on", bank_loan_reference: data.get("bank_loan_reference") } : {}),
     }),
     onSuccess: () => {
       setNotice("Rapprochement enregistré.");
@@ -56,11 +57,14 @@ export function CbsSettlementPanel({ application }: { application: CreditApplica
       </select></label>
       {funded && <fieldset className="form-grid two-col"><legend>Conditions constatées sur le relevé bancaire</legend>
         <label>Référence du crédit ou de la demande CBS<input name="bank_loan_reference" maxLength={100}
-          required={!!(application.cbs_contract_number || application.cbs_demande_number || application.cbs_demande_ref)} /></label>
+          required /></label>
         <label>Capital versé<input name="principal" type="number" step="0.01" min="0.01" required /></label>
         <label>Devise<input name="currency" required maxLength={10} /></label>
         <label>Première échéance<input name="first_due" type="date" required /></label>
         <label>Dernière échéance<input name="maturity" type="date" required /></label>
+        <label>Net versé au client<input name="net_received" type="number" step="0.01" min="0" required /></label>
+        <label>Frais prélevés, taxes incluses<input name="fees_charged" type="number" step="0.01" min="0" required /></label>
+        <label><input name="schedule_verified" type="checkbox" required />J’ai rapproché les dates, le capital, les intérêts et l’épargne de chaque échéance avec le justificatif.</label>
         <label>Nombre de paiements<input name="payments" type="number" min="1" step="1" required /></label>
       </fieldset>}
       <label>Référence du mouvement ou du constat bancaire<input name="reference" required maxLength={100} /></label>

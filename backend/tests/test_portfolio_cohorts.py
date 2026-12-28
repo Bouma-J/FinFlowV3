@@ -15,10 +15,46 @@ from apps.reporting.performance import portfolio_cohorts, record_observation
 pytestmark = pytest.mark.django_db
 
 
+def test_initial_score_uses_exact_maturity_documented_weights_and_exception(tenant_a, client_a, product_a):
+    from apps.credits.scoring import score_at_decision
+    from apps.reporting.score_performance import score_cohorts
+
+    today = timezone.localdate()
+    start = today - timedelta(days=100)
+    details = {"risk_cutoffs": [80, 65, 50, 35],
+               "components": [{"score": 80, "weight": 60}, {"score": None, "weight": 40, "missing": True}]}
+    grid = {"weighting": "abc"}
+    initial = score_at_decision({}, {"score": "77.50", "score_breakdown": details}, {"scoring": {"grid": grid}})
+    assert initial["level"] == 2 and initial["criterion_coverage_pct"] == "60.00"
+    with tenant_context(tenant_a.pk):
+        exceptional = make_loan(tenant_a, client_a, product_a)
+        missing = make_loan(tenant_a, client_a, product_a)
+        ordinary = make_loan(tenant_a, client_a, product_a)
+        imported = make_loan(tenant_a, client_a, product_a, cbs_disbursement_status="IMPORTED")
+        Loan.all_tenants.filter(pk__in=[exceptional.pk, missing.pk, ordinary.pk, imported.pk]).update(disbursed_at=start)
+        for loan in (exceptional, missing, ordinary):
+            loan.application.approval_snapshot = {"score_review": initial | {"exception": loan != ordinary}}
+            loan.application.save(update_fields=["approval_snapshot"])
+        for offset, delay in [(90, 41), (91, 0)]:
+            LoanPerformanceObservation.objects.create(loan=exceptional, source_log=uuid4(), observed_at=timezone.now(),
+                observed_on=start + timedelta(days=offset), days_overdue=delay, principal_balance=50)
+        LoanPerformanceObservation.objects.create(loan=ordinary, source_log=uuid4(), observed_at=timezone.now(),
+            observed_on=start + timedelta(days=90), days_overdue=30, principal_balance=50)
+        rows = score_cohorts(Loan.objects.all(), today)
+        row, = [r for r in rows if r["authority_exception"] is True and r["days"] == 90]
+        assert (row["loans"], row["mature"], row["observed"], row["late"]) == (2, 2, 1, 1)
+        assert row["mean_score"] == "77.50" and row["mean_criterion_coverage"] == "60.00"
+        assert all(r["mature"] == 0 and r["observed"] == 0 for r in rows if r["days"] > 90)
+        unknown, = [r for r in rows if r["level"] is None and r["days"] == 90]
+        assert unknown["authority_exception"] is None and unknown["scored"] == 0
+        normal, = [r for r in rows if r["authority_exception"] is False and r["days"] == 90]
+        assert (normal["observed"], normal["late"]) == (1, 0)
+
+
 def make_loan(tenant, client, product, amount=100, **fields):
     today = timezone.localdate()
     app = CreditApplication.objects.create(tenant=tenant, client=client, product=product,
-        reference=str(uuid4()), amount_requested=amount, duration_months=2, status="DISBURSED",
+        reference=uuid4().hex[:30], amount_requested=amount, duration_months=2, status="DISBURSED",
         decision_date=today - timedelta(days=70), currency="XOF",
         approval_snapshot={"analysis": {"individual_profile": "MIXTE"}})
     return Loan.objects.create(tenant=tenant, application=app, principal=amount, duration_months=2,
@@ -26,7 +62,7 @@ def make_loan(tenant, client, product, amount=100, **fields):
 
 
 def observation(loan, delay, principal, **overrides):
-    return {"currency": "XOF", "observation_source": "CBS", "log_id": uuid4(),
+    return {"currency": "XOF", "source_as_of": timezone.localdate().isoformat(), "source_ref_confirmed": True, "observation_source": "CBS", "log_id": uuid4(),
             "days_overdue": delay, "overdue_amount": 1 if delay else 0,
             "oldest_due": loan.first_due_date if delay == 35 else None,
             "observed_at": timezone.now(), "schedule": [{"capitalRestantDu": principal}],

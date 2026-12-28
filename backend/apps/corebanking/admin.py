@@ -3,6 +3,7 @@ from django import forms
 from django.db import connection
 
 from apps.tenants.models import Tenant
+from apps.accounts.sensitive_changes import live_routing_change
 
 from .models import CoreBankingConnector, IntegrationLog
 
@@ -14,6 +15,10 @@ class ConnectorAdminForm(forms.ModelForm):
         if tenant and connection.in_atomic_block:
             # L'administration Django conserve cette transaction jusqu'à la sauvegarde.
             Tenant.objects.select_for_update().get(pk=tenant.pk)
+        changed = {k:values[k] for k in self.changed_data if k in values and k != "tenant"}
+        obj = None if self.instance._state.adding else self.instance
+        if tenant and live_routing_change(obj, changed, tenant.pk):
+            raise forms.ValidationError("Soumettez cette modification dans les paramètres CBS de FinFlow pour visa.")
         return values
 
 
@@ -26,6 +31,9 @@ class CoreBankingConnectorAdmin(admin.ModelAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         return ("tenant",) if obj else ()
+
+    def has_delete_permission(self, request, obj=None):
+        return bool(obj and not (obj.is_active and obj.base_url) and super().has_delete_permission(request, obj))
 
 
 @admin.register(IntegrationLog)

@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
+from django.utils import timezone
 
 from .models import CoreBankingConnector, IntegrationLog
 from .perfect_defaults import (
@@ -528,8 +529,16 @@ class RestAdapter(BaseAdapter):
             return self._crd_situation(payload)
         if operation == OP_LIST_OVERDUE_CREDITS:
             return self._crd_impayes(payload)
-        # Autres ops REST : non encore branchées → simulation locale.
-        return SimulatedAdapter(self.connector).send(operation, payload)
+        if operation == OP_GET_CLIENT_OUTSTANDING:
+            client = payload["cbs_client_id"]
+            raw = self._adh_situation({"codeAdherent": client})["raw"]
+            total = confirmed_bank_balance(
+                raw, currency=payload["currency"], reference_key="codeAdherent",
+                reference=client, amount_keys=("encoursTotalClient", "total_outstanding"),
+            )
+            return {"status": "ACK", "total_outstanding": str(total),
+                    "currency": payload["currency"], "external_reference": client, "raw": raw}
+        raise CoreBankingError(f"Opération bancaire non disponible sur ce connecteur : {operation}.")
 
     def _ssl_verify(self) -> bool:
         """Vérification TLS (défaut True). Désactivable via mapping_rules.verify_ssl."""
@@ -702,11 +711,7 @@ class RestAdapter(BaseAdapter):
 
         settled, outstanding = _normalize_credit_schedule(data, loan_ref=ref)
         selected_rows = _credit_situation_rows(data, ref)
-        currency = (
-            str(data.get("codeDevise") or payload.get("currency") or "XOF")
-            .strip()
-            .upper()
-        )
+        currency = _bank_reported_currency(data, selected_rows)
         external = str(
             data.get("numContrat")
             or data.get("refDemande")
@@ -1355,6 +1360,23 @@ def _cbs_amount(value, label):
     return amount
 
 
+def confirmed_bank_balance(row, *, currency, reference_key, reference, amount_keys):
+    """Valider une situation identifiée et datée avant une décision financière."""
+    if (row.get("simulated") or not reference
+            or str(row.get(reference_key) or "").strip() != str(reference).strip()):
+        raise CoreBankingError("La situation bancaire ne correspond pas à la référence demandée.")
+    reported_currency = str(row.get("currency") or row.get("devise") or row.get("codeDevise") or "").strip().upper()
+    if reported_currency != currency:
+        raise CoreBankingError("La devise du solde bancaire est absente ou différente de celle du dossier.")
+    as_of = str(row.get("dateSituation") or row.get("as_of") or "")
+    if as_of != timezone.localdate().isoformat():
+        raise CoreBankingError("Une situation bancaire datée du jour est nécessaire.")
+    value = _cbs_amount(_first_present(row, *amount_keys), "capital ou encours attesté")
+    if value >= 10**16 or value != value.quantize(Decimal(".01")):
+        raise CoreBankingError("Le montant bancaire dépasse la précision prise en charge.")
+    return value
+
+
 def _installment_balance(row):
     token = _normalize_status_token(str(row.get("statut") or row.get("status") or ""))
     if token in _PAID_STATUSES:
@@ -1642,17 +1664,20 @@ def default_simulated_overdue_portfolio() -> list[dict]:
                 "numContrat": contrat,
                 "codeAdherent": code,
                 "nomAdherent": name,
-                "montant": float(principal),
+                "montant": float(principal), "capitalInitial": principal,
+                "currency": "XOF", "idProduitCrd": "DEMO-CREDIT", "idPointService": "DEMO-PS",
+                "dureeMois": 12, "dateDeblocage": (due - timedelta(days=30)).isoformat(),
+                "datePremiereEcheance": due.isoformat(), "taux": "0", "tauxEpargneObligatoire": "0",
+                "periodicity": "MONTHLY", "repayment_mechanism": "CONSTANT",
                 "montantImpaye": float(impaye),
                 "encours": float(impaye),
                 "joursRetard": days,
                 "datas": [
-                    {
-                        "echeance": 1,
-                        "date": due.isoformat(),
-                        "montantTotal": float(impaye),
-                        "statut": "En attente",
-                    }
+                    {"echeance": 1, "date": due.isoformat(), "montantCapital": impaye, "montantInteret": 0,
+                     "montantTotal": impaye, "statut": "En attente"},
+                    {"echeance": 2, "date": (due + timedelta(days=330)).isoformat(),
+                     "montantCapital": str(Decimal(principal) - Decimal(impaye)), "montantInteret": 0,
+                     "montantTotal": str(Decimal(principal) - Decimal(impaye)), "statut": "En attente"},
                 ],
             }
         )
@@ -1690,6 +1715,7 @@ def _situation_from_portfolio_row(row: dict, loan_ref: str) -> dict:
         # indicateurs explicites. Ne pas fabriquer une échéance échue.
         datas = [row] if _datas_looks_like_loans([row]) else []
     return {
+        **row,
         "simulated": True,
         "responseCode": 200,
         "refDemande": snap.get("ref_demande") or loan_ref,
@@ -1748,21 +1774,7 @@ def credit_snapshot_from_cbs_row(row: dict) -> dict:
         )
     except (InvalidOperation, TypeError, ValueError):
         overdue_amount = Decimal("0")
-    try:
-        principal = Decimal(
-            str(
-                _first_present(
-                    row,
-                    "principal",
-                    "montantCredit",
-                    "montantDemande",
-                    "montant",
-                    default=overdue_amount,
-                )
-            )
-        )
-    except (InvalidOperation, TypeError, ValueError):
-        principal = overdue_amount
+    principal = _first_present(row, "principal", "montantCredit", "capitalInitial")
     return {
         "loan_ref": loan_ref,
         "ref_demande": _first_text(row.get("refDemande"), row.get("ref_demande"), loan_ref),
@@ -1791,7 +1803,7 @@ def credit_snapshot_from_cbs_row(row: dict) -> dict:
         ),
         "days_overdue": max(days, 0),
         "overdue_amount": str(overdue_amount),
-        "principal": str(principal),
+        "principal": str(principal) if principal is not None else None,
         "outstanding": (
             str(_first_present(row, *_CBS_OUTSTANDING_FIELDS))
             if _first_present(row, *_CBS_OUTSTANDING_FIELDS) is not None
@@ -1821,16 +1833,8 @@ def normalize_cbs_credit_rows(payload) -> list[dict]:
         )
     if not isinstance(rows, list):
         rows = []
-    out = []
-    seen = set()
-    for row in rows:
-        snap = credit_snapshot_from_cbs_row(row if isinstance(row, dict) else {})
-        ref = snap.get("loan_ref")
-        if not ref or ref in seen:
-            continue
-        seen.add(ref)
-        out.append(snap)
-    return out
+    # Preserve the bank's line count, including unresolved and duplicate records.
+    return [credit_snapshot_from_cbs_row(row.get("raw") or row if isinstance(row, dict) else {}) for row in rows]
 
 
 def list_cbs_outstanding_credits(
@@ -1847,7 +1851,7 @@ def list_cbs_outstanding_credits(
         {"overdue_only": overdue_only},
     )
     payload = _require_success(log, OP_LIST_OVERDUE_CREDITS)
-    credits = normalize_cbs_credit_rows(payload)
+    credits = normalize_cbs_credit_rows(payload.get("raw") or payload)
     seen = {row["loan_ref"] for row in credits}
     for ref in extra:
         ref = str(ref or "").strip()
@@ -1862,6 +1866,50 @@ def list_cbs_outstanding_credits(
         "raw": payload.get("raw") or payload,
         "external_reference": log.external_reference,
     }
+
+
+def _confirmed_payments(raw, loan_ref, currency):
+    """Mouvements explicitement confirmés par la banque pour ce prêt."""
+    rows = raw.get("reglementsConfirmes", [])
+    if not isinstance(rows, list):
+        raise CoreBankingError("La liste des règlements CBS confirmés est invalide.")
+    payments = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise CoreBankingError("Mouvement CBS invalide.")
+        reference = str(row.get("reference") or "").strip()
+        if (not reference or len(reference) > 100 or row.get("refDemande") != loan_ref
+                or row.get("devise") != currency or row.get("statut") != "CONFIRME"):
+            raise CoreBankingError("Règlement CBS non identifié, non confirmé ou dans une autre devise.")
+        value = _cbs_amount(row.get("montant"), "règlement")
+        if not 0 < value < 10**16 or value != value.quantize(Decimal(".01")):
+            raise CoreBankingError("Montant de règlement CBS invalide.")
+        try:
+            day = date.fromisoformat(str(row.get("dateValeur") or ""))
+        except ValueError as exc:
+            raise CoreBankingError("Date de valeur du règlement CBS invalide.") from exc
+        movement = {"reference": reference, "amount": value, "date": day}
+        if day > timezone.localdate() or payments.get(reference, movement) != movement:
+            raise CoreBankingError("Date future ou données contradictoires sur un règlement CBS.")
+        payments[reference] = movement
+    return sorted(payments.values(), key=lambda entry: (entry["date"], entry["reference"]))
+
+
+def _bank_reported_currency(raw, rows):
+    """La devise doit provenir de la banque sur la situation ou chaque ligne de prêt."""
+    def stated(values):
+        return {str(values[k]).strip().upper() for k in ("currency", "codeDevise", "devise")
+                if values.get(k) not in (None, "")}
+
+    header = stated(raw)
+    line_codes = [stated(row) for row in rows]
+    units = header.union(*line_codes)
+    if len(units) > 1:
+        raise CoreBankingError("Plusieurs devises incompatibles figurent sur la situation bancaire.")
+    if not units or (not header and any(not codes for codes in line_codes)):
+        return ""
+    currency = units.pop()
+    return currency if len(currency) == 3 and currency.isascii() and currency.isalpha() else ""
 
 
 def get_loan_status(
@@ -1887,7 +1935,8 @@ def get_loan_status(
         raise CoreBankingError(
             "Référence prêt CBS manquante : impossible de vérifier le solde."
         )
-    currency = (currency or "").strip().upper() or tenant_currency(tenant_id)
+    requested_currency = (currency or "").strip().upper()
+    currency = requested_currency or tenant_currency(tenant_id)
     op_payload = {
         "loan_ref": loan_ref,
         "refDemande": loan_ref,
@@ -1905,6 +1954,17 @@ def get_loan_status(
     payload = _require_success(log, OP_GET_LOAN_STATUS)
     raw = payload.get("raw") or payload
     schedule = _credit_situation_rows(raw, loan_ref)
+    reported_currency = _bank_reported_currency(raw, schedule)
+    if raw.get("simulated") and not reported_currency:
+        reported_currency = currency
+    if not reported_currency:
+        raise CoreBankingError("La situation du prêt ne contient pas de devise bancaire confirmée.")
+    if requested_currency and requested_currency != reported_currency:
+        raise CoreBankingError("La devise de la situation bancaire diffère de celle du prêt.")
+    bank_dates = {str(record[key]).strip() for record in (raw, *schedule)
+                  for key in ("as_of", "dateSituation") if record.get(key)}
+    bank_refs = {str(record[key]).strip() for record in (raw, *schedule)
+                 for key in _CBS_LOAN_REFERENCE_FIELDS if record.get(key)}
     overdue = compute_cbs_overdue(raw, loan_ref=loan_ref)
     if overdue["outstanding"] is None or (overdue["outstanding"] == 0 and not overdue["overdue_status_known"]):
         raise CoreBankingError("Solde non confirmé. La situation renvoyée par le CBS est incomplète.")
@@ -1914,9 +1974,12 @@ def get_loan_status(
     from .disbursement import disbursement_mode
     return {
         **overdue,
+        "confirmed_payments": _confirmed_payments(raw, loan_ref, reported_currency) if not raw.get("simulated") else [],
         "observation_source": "LOCAL" if raw.get("simulated") else disbursement_mode(connector),
         "observed_at": getattr(log, "updated_at", None),
-        "currency": payload.get("currency") or currency,
+        "currency": reported_currency,
+        "source_as_of": next(iter(bank_dates)) if len(bank_dates) == 1 else None,
+        "source_ref_confirmed": loan_ref in bank_refs,
         "schedule": schedule,
         "raw": raw,
         "log_id": str(log.id),
@@ -2068,14 +2131,19 @@ def get_client_outstanding(tenant_id, cbs_client_id, *, currency=None) -> dict:
         )
     currency = (currency or "").strip().upper() or tenant_currency(tenant_id)
     connector = resolve_active_connector(tenant_id)
+    from .disbursement import disbursement_mode
+    if disbursement_mode(connector) != "CBS":
+        raise CoreBankingError("L’encours réel du client nécessite un connecteur bancaire actif.")
     log = send_operation(
         connector,
         OP_GET_CLIENT_OUTSTANDING,
         {"cbs_client_id": cbs_client_id, "currency": currency},
     )
     payload = _require_success(log, OP_GET_CLIENT_OUTSTANDING)
+    if (payload.get("raw") or {}).get("simulated"):
+        raise CoreBankingError("L’encours du client provient du simulateur.")
     total = _to_decimal(
-        payload.get("total_outstanding", "0"), "total_outstanding"
+        payload.get("total_outstanding"), "total_outstanding"
     )
     return {
         "total_outstanding": total,
@@ -2085,6 +2153,27 @@ def get_client_outstanding(tenant_id, cbs_client_id, *, currency=None) -> dict:
         "log_id": str(log.id),
         "external_reference": log.external_reference,
     }
+
+
+def loan_balance_evidence(loan, loan_ref):
+    """Capital contractuel attesté par la banque pour un passage en perte total."""
+    currency = loan.application.currency
+    status = get_loan_status(loan.tenant_id, loan_ref, currency=currency,
+                             code_adherent=loan.application.client.cbs_client_id or None)
+    raw = status["raw"]
+    if status.get("observation_source") != "CBS" or raw.get("simulated"):
+        raise CoreBankingError("Une situation réelle du capital est nécessaire pour le passage en perte.")
+    rows = raw.get("datas")
+    row = raw
+    if isinstance(rows, list) and rows and not _datas_looks_like_schedule(rows):
+        row = _credit_rows_for_loan(raw, loan_ref)[0]
+    key = next((key for key in _CBS_LOAN_REFERENCE_FIELDS if str(row.get(key) or "").strip() == loan_ref), "")
+    principal = confirmed_bank_balance(
+        row, currency=currency, reference_key=key, reference=loan_ref,
+        amount_keys=("capitalRestantDu", "outstanding_principal", "capital_restant_du"),
+    )
+    return {"source": "CBS", "reference": loan_ref, "observation": status["log_id"],
+            "principal": str(principal), "currency": currency, "as_of": timezone.localdate().isoformat()}
 
 
 def assert_loan_settled(

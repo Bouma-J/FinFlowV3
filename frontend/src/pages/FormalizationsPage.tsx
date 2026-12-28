@@ -814,7 +814,7 @@ export function FormalizationNewPage() {
                               )}
                             </span>
                             <span className="dation-guarantee-meta">
-                              <strong>{formatMoney(g.current_value)}</strong>
+                              <strong>{formatMoney(g.current_value, g.valuation_currency || "devise à confirmer")}</strong>
                               <Badge value={g.status} />
                             </span>
                           </label>

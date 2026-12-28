@@ -40,6 +40,8 @@ Plateforme SaaS multi-tenants de gestion du cycle de vie des dossiers de crédit
 
 ## Documents connexes
 
+- [Revue transversale du projet, des flux et des habilitations](46-revue-transversale-projet.md)
+
 - [Clôture et recette du lot de configuration — 20 octobre 2026](recette-configuration-2026-10-20.md)
 
 - Cahier des charges : [`../charge.txt`](../charge.txt)

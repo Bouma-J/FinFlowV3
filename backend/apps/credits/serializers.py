@@ -335,9 +335,12 @@ class FinancialAnalysisSerializer(serializers.ModelSerializer):
                 {"application": "Impossible de réaffecter l'analyse à un autre dossier."}
             )
         if "analysis_details" in attrs:
-            from .analysis_details import external_loan_count
+            from .analysis_details import external_loan_count, external_service_summary
             if "external_credits" in attrs["analysis_details"]:
                 attrs["active_loans_count"] = external_loan_count(attrs["analysis_details"], 0)
+                total, missing, _ = external_service_summary(attrs["analysis_details"]["external_credits"])
+                if missing or "existing_debt_monthly" not in attrs:
+                    attrs["existing_debt_monthly"] = total
             from .analysis_details import (
                 activity_expenses_with_purchases, apply_derived_amounts,
                 apply_reference_statement,
@@ -477,6 +480,8 @@ class FinancialAnalysisSerializer(serializers.ModelSerializer):
         metrics = self._current_metrics(instance)
         from .analysis_details import external_loan_count
         data["active_loans_count"] = external_loan_count(instance.analysis_details, instance.active_loans_count)
+        if metrics.get("debt_service_known") is False:
+            data["existing_debt_monthly"] = None
         names = ("new_installment", "repayment_capacity", "debt_ratio", "dscr", "dscr_stress", "debt_ratio_stress", "guarantee_coverage", "internal_score")
         data["recorded_indicators"] = {
             "updated_at": instance.updated_at,
@@ -976,6 +981,12 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
     collection_stage_display = serializers.SerializerMethodField()
     loan_id = serializers.SerializerMethodField()
     loan_disbursement_status = serializers.CharField(source="loan.cbs_disbursement_status", read_only=True, default=None)
+    post_loss = serializers.SerializerMethodField()
+
+    def get_post_loss(self, obj):
+        from apps.collections.legal_releases import application_post_loss
+        balance = application_post_loss(_loan_of_application(obj))
+        return {key:str(amount) for key,amount in balance.items()} if balance else None
 
     def get_submitted_by_display(self, obj):
         return str(obj.submitted_by) if obj.submitted_by_id else ""
@@ -1145,7 +1156,7 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
             "submitted_by", "submitted_by_display",
             "created_by", "created_by_display",
             "collection_case_id", "collection_stage", "collection_stage_display",
-            "loan_id", "loan_disbursement_status",
+            "loan_id", "loan_disbursement_status", "post_loss",
             "created_at", "updated_at",
         ]
         read_only_fields = [
@@ -1476,6 +1487,10 @@ class CreditApplicationSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        instance = CreditApplication.objects.select_for_update().get(pk=instance.pk)
+        if ("currency" in validated_data and validated_data["currency"] != instance.currency
+                and instance.surety_engagements.exists()):
+            raise serializers.ValidationError({"currency": "La devise d’un dossier portant un engagement de caution ne peut plus être modifiée."})
         spouse = {key: validated_data.pop(key) for key in SPOUSE_WRITE_FIELDS if key in validated_data}
         application = super().update(instance, validated_data)
         self._save_spouse(application, spouse)
@@ -1502,6 +1517,13 @@ class InstallmentSerializer(serializers.ModelSerializer):
 
 class LoanListSerializer(serializers.ModelSerializer):
     """Liste légère (sans échéancier)."""
+    local_statement_applicable = serializers.SerializerMethodField()
+    local_funding_verified = serializers.BooleanField(read_only=True)
+    last_local_statement_on = serializers.DateField(read_only=True, allow_null=True)
+
+    def get_local_statement_applicable(self, obj):
+        from apps.collections.services import loan_cbs_reference
+        return obj.cbs_disbursement_status == "LOCAL" and not loan_cbs_reference(obj)
 
     application_reference = serializers.CharField(
         source="application.reference", read_only=True
@@ -1534,6 +1556,9 @@ class LoanListSerializer(serializers.ModelSerializer):
             "collection_case_id",
             "collection_stage",
             "collection_stage_display",
+            "last_local_statement_on",
+            "local_statement_applicable",
+            "local_funding_verified",
         ]
         read_only_fields = fields
 
@@ -1600,9 +1625,10 @@ class LoanSerializer(serializers.ModelSerializer):
         return build_fees_breakdown(obj.application)
 
     def get_outstanding_principal(self, obj):
-        from apps.collections.services import outstanding_principal
+        from apps.collections.services import estimated_on_book_principal
 
-        return None if obj.status == Loan.Status.CBS_REVIEW else str(outstanding_principal(obj))
+        balance = estimated_on_book_principal(obj)
+        return str(balance) if balance is not None else None
 
     def get_restructures(self, obj):
         from apps.collections.serializers import LoanRestructureSerializer
@@ -1641,6 +1667,7 @@ class SimulationSerializer(serializers.Serializer):
     months = serializers.IntegerField(min_value=1, max_value=600)
     periodicity = serializers.CharField(required=False, default="MONTHLY")
     first_due_date = serializers.DateField(required=False, allow_null=True)
+    insurance_premium = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=0, required=False)
     simulation_date = serializers.DateField(required=False, allow_null=True)
     savings_rate = serializers.DecimalField(
         max_digits=6, decimal_places=3, min_value=Decimal("0"),

@@ -700,6 +700,8 @@ main() {
   refresh_helpers "$dir"
   UPDATE_PHASE="contrôle final de santé"
   wait_health
+  UPDATE_PHASE="vérification de l’adresse utilisée par les agents"
+  python3 "$dir/deploy/check-public-entry.py" "$dir/.env" || die "L’adresse publiée ne répond pas comme FinFlow. Vérifiez le serveur HTTP et FRONTEND_BASE_URL."
   UPDATE_IN_PROGRESS=0
   print_summary "$dir"
 }

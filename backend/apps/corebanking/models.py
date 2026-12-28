@@ -133,3 +133,29 @@ class IntegrationLog(TenantScopedModel):
 
     def __str__(self):
         return f"{self.operation} — {self.get_status_display()}"
+
+
+class PortfolioImportLine(TenantScopedModel):
+    """Issue persistante de chaque ligne reçue, par lot et numéro de ligne."""
+    class State(models.TextChoices):
+        PENDING = "PENDING", "À traiter"
+        CREATED = "CREATED", "Prêt repris"
+        UPDATED = "UPDATED", "Prêt rapproché"
+        REVIEW = "REVIEW", "À rapprocher"
+        RESOLVED = "RESOLVED", "Écart résolu"
+        SKIPPED = "SKIPPED", "Hors périmètre"
+        DUPLICATE = "DUPLICATE", "Doublon"
+
+    connector = models.ForeignKey(CoreBankingConnector, on_delete=models.PROTECT)
+    batch = models.UUIDField(db_index=True)
+    position = models.PositiveIntegerField()
+    reference = models.TextField(blank=True)
+    state = models.CharField(max_length=12, choices=State.choices, default=State.PENDING)
+    detail = models.TextField(blank=True)
+    list_log = models.UUIDField(null=True)
+    situation_log = models.UUIDField(null=True)
+    loan = models.ForeignKey("credits.Loan", null=True, on_delete=models.PROTECT)
+
+    class Meta:
+        ordering = ["-created_at", "position"]
+        constraints = [models.UniqueConstraint(fields=["batch", "position"], name="unique_cbs_import_position")]

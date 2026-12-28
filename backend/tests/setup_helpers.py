@@ -83,3 +83,55 @@ def prepare_setup(application, *, executor=None):
         for key in ("_perm_cache", "_group_perm_cache", "_user_perm_cache"):
             executor.__dict__.pop(key, None)
         return executor
+
+def local_write_off_statement(loan, amount=None):
+    """Arrêté de recette sur le capital du prêt à la date de la décision."""
+    from django.contrib.contenttypes.models import ContentType
+    from django.utils import timezone
+    from apps.accounts.models import User
+    from apps.credits.models import LocalLoanStatement
+    from apps.documents.models import Document, DocumentCategory
+
+    loan.cbs_disbursement_status = "LOCAL"
+    loan.save(update_fields=["cbs_disbursement_status"])
+    verifier = User.objects.create_user(username=f"verificateur-{loan.pk}", tenant=loan.tenant)
+    category, _ = DocumentCategory.objects.get_or_create(tenant=loan.tenant, code="RELEVE", defaults={"label": "Relevé"})
+    doc = Document.objects.create(tenant=loan.tenant, category=category, name="Arrêté vérifié",
+        content_type=ContentType.objects.get_for_model(loan.application), object_id=loan.application_id,
+        file="recette/releve.pdf", sha256="a"*64, verification_status="VERIFIED", verified_by=verifier)
+    principal = loan.principal if amount is None else amount
+    return LocalLoanStatement.objects.create(tenant=loan.tenant, loan=loan, reference="ARRETE-RECETTE",
+        as_of=timezone.localdate(), currency=loan.application.currency,
+        principal_balance=principal, total_balance=principal, overdue_amount=0,
+        evidence=doc, evidence_version=doc.version, evidence_sha256=doc.sha256, verified_by=verifier)
+
+
+def loss_actors(loan):
+    from apps.accounts.models import User
+    return [User.objects.create_user(username=f"{role}-{loan.pk}", tenant=loan.tenant)
+            for role in ("proposant", "decideur")]
+
+def posting_fixture(loan, *, ref="GL-RECETTE"):
+    from django.contrib.auth.models import Permission
+    from django.contrib.contenttypes.models import ContentType
+    from django.utils import timezone
+    from apps.accounts.models import User, DataScope
+    from apps.documents.models import Document, DocumentCategory
+    accountant, _ = User.objects.get_or_create(username=f"compta-{loan.pk}", defaults={
+        "tenant": loan.tenant, "data_scope": DataScope.TENANT})
+    accountant.user_permissions.add(*Permission.objects.filter(codename__in=[
+        "reconcile_financialposting", "view_document", "view_writeoff", "view_loanrestructure"]))
+    verifier, _ = User.objects.get_or_create(username=f"visa-ledger-{loan.pk}", defaults={"tenant": loan.tenant})
+    category, _ = DocumentCategory.objects.get_or_create(tenant=loan.tenant, code="COMPTA", defaults={"label": "Justificatif comptable"})
+    doc = Document.objects.create(tenant=loan.tenant, category=category, name=ref,
+        content_type=ContentType.objects.get_for_model(loan.application), object_id=loan.application_id,
+        file=f"recette/{ref}.pdf", sha256="b"*64, verification_status="VERIFIED", verified_by=verifier)
+    return accountant, {"reference": ref, "source": "LEDGER", "value_date": timezone.localdate(), "evidence": doc.pk,
+                        "currency": loan.application.currency, "amount": loan.principal, "terms_matched": True}
+
+
+def book_test_loss(record):
+    from apps.collections.financial_postings import reconcile_posting
+    user, data = posting_fixture(record.loan)
+    data["amount"] = record.amount
+    return reconcile_posting(record, "LOSS", user=user, data=data)

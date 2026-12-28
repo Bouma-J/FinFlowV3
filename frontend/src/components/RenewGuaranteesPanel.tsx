@@ -42,7 +42,6 @@ function saveDismissed(applicationId: string, ids: Set<string>) {
  */
 export function RenewGuaranteesPanel({
   applicationId,
-  currency = "XAF",
   enabled = true,
 }: Props) {
   const qc = useQueryClient();
@@ -288,7 +287,7 @@ export function RenewGuaranteesPanel({
                 </code>
                 <span className="muted">
                   {" "}
-                  · {formatMoney(g.current_value, currency)}
+                  · {formatMoney(g.current_value, g.valuation_currency || "devise à confirmer")}
                 </span>
               </span>
               <Badge value={g.status} />

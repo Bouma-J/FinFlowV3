@@ -151,6 +151,7 @@ export function ClientForm({
       const fields: Record<string, unknown> = {};
       const originalText = fromClient(source);
       for (const key of TEXT_KEYS) {
+        if (key.startsWith("cbs_")) continue;
         const value = text[key].trim();
         if (imported) {
           if (!key.startsWith("cbs_") && value !== originalText[key].trim()) {
@@ -316,8 +317,8 @@ export function ClientForm({
         <IndividualFields {...fieldProps} isMarried={isMarried} cbsBirthPlace={source?.cbs_birth_place} />
       )}
       {isEdit && <Card title="Core Banking"><div className="form-grid two-col">
-        <Text label="Matricule du client (Core Banking)" value={text.cbs_client_id} onChange={set("cbs_client_id")} />
-        <Text label="N° de compte Core Banking" value={text.cbs_account_number} onChange={set("cbs_account_number")} />
+        <p>Matricule CBS · {text.cbs_client_id || "À rapprocher"}</p>
+        <p>Compte CBS · {text.cbs_account_number || "Non renseigné"}</p>
       </div></Card>}
       {configuration.data?.kyc && <Card title="Exigences KYC applicables"><p className="muted">{configurationApplication ? "Exigences du dossier sélectionné." : "Exigences de la fiche client sans produit."}</p>
         {configuration.data.kyc.independent_review

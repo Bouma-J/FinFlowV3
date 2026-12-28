@@ -66,6 +66,16 @@ class CoreBankingConnectorSerializer(serializers.ModelSerializer):
             return attrs
         mode = attrs.get("client_import_mode", getattr(self.instance, "client_import_mode", None))
         active = attrs.get("is_active", getattr(self.instance, "is_active", True))
+        if active:
+            from django.core.exceptions import ValidationError as ModelValidationError
+            from apps.common.tenancy import get_current_tenant_id
+            candidate = CoreBankingConnector(tenant_id=getattr(self.instance, "tenant_id", None) or get_current_tenant_id(), is_active=True)
+            if self.instance:
+                candidate.pk = self.instance.pk
+            try:
+                candidate._check_active_connector()
+            except ModelValidationError as exc:
+                raise serializers.ValidationError(exc.message_dict) from exc
         incoming = attrs.get("mapping_rules", {})
         if not isinstance(incoming, dict) or not isinstance(incoming.get("disbursement", {}), dict):
             raise serializers.ValidationError({"mapping_rules": "Les paramètres du connecteur et du décaissement doivent être des objets."})

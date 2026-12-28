@@ -1,4 +1,4 @@
-import type { ConfigurationCatalogue, ConfigurationOverrides, PricingRateKey, PricingTariff } from "@/api/configuration";
+import type { ConfigurationCatalogue, ConfigurationOverrides, PricingRateKey, PricingTariff, RegulatedOfferRule } from "@/api/configuration";
 import { Card } from "@/components/ui";
 
 const RATES: [PricingRateKey, string][] = [["interest_rate", "Taux annuel"], ["fees_rate", "Frais de dossier"], ["mandatory_savings_rate", "Épargne par échéance"]];
@@ -9,6 +9,10 @@ export function ConfigurationPricingEditor({ value, catalogue, disabled, currenc
 }) {
   const tariff = value.pricing?.tariff;
   const update = (tariff: PricingTariff) => onChange({ ...value, pricing: { tariff } });
+  const rule = tariff?.regulated_offer;
+  const setRule = (fields: Partial<RegulatedOfferRule>) => {
+    if (tariff && rule) update({ ...tariff, regulated_offer: { ...rule, ...fields } });
+  };
   return <Card title="Tarification des crédits">
     <label className="checkbox"><input type="checkbox" checked={Boolean(tariff)} disabled={disabled} onChange={(e) => e.target.checked
       ? update({ ...structuredClone(catalogue.default_tariff), currency: currency || "" })
@@ -45,6 +49,30 @@ export function ConfigurationPricingEditor({ value, catalogue, disabled, currenc
           {(["value", "min_amount", "max_amount", "tax_rate"] as const).map((field) => <label className="field" key={field}><span>{{ value: "Valeur", min_amount: "Plancher hors taxe", max_amount: "Plafond hors taxe", tax_rate: "Taxe (%)" }[field]}</span><input required={field === "value" || field === "tax_rate"} type="number" min={0} step={field === "tax_rate" || (field === "value" && fee.mode === "PERCENT") ? "0.001" : "0.01"} value={fee[field] ?? ""} onChange={(e) => update({ ...tariff, charges: tariff.charges.map((row, i) => i === index ? { ...row, [field]: e.target.value === "" && (field === "min_amount" || field === "max_amount") ? null : e.target.value } : row) })} /></label>)}
         </div><button type="button" className="btn btn-ghost btn-sm" onClick={() => update({ ...tariff, charges: tariff.charges.filter((_, i) => i !== index) })}>Retirer le frais</button></div>)}
         <button type="button" className="btn btn-ghost btn-sm" disabled={tariff.charges.length >= 30} onClick={() => update({ ...tariff, charges: [...tariff.charges, { code: `F_${Date.now()}`, label: "", mode: "AMOUNT", value: "0", min_amount: null, max_amount: null, tax_rate: "0" }] })}>Ajouter un frais</button>
+        <label className="checkbox"><input type="checkbox" checked={Boolean(rule)} onChange={event => update({ ...tariff,
+          regulated_offer: event.target.checked ? { country: "", licence: "", from: "", until: "", qualification: "",
+            charges_complete: false, savings_at_maturity: false } : null })} />Contrôler le TEG et la remise de l’offre UMOA</label>
+        {rule && <fieldset><legend>Qualification du barème et de l’offre</legend><div className="form-grid two-col">
+          <label className="field">Pays de l’agrément<select required value={rule.country} onChange={e => setRule({ country: e.target.value })}>
+            <option value="">Choisir le pays</option>{Object.entries({ BJ: "Bénin", BF: "Burkina Faso", CI: "Côte d’Ivoire", GW: "Guinée-Bissau", ML: "Mali", NE: "Niger", SN: "Sénégal", TG: "Togo" }).map(([code,label]) => <option key={code} value={code}>{label}</option>)}
+          </select></label>
+          <label className="field">Agrément<select required value={rule.licence} onChange={e => setRule({ licence: e.target.value as RegulatedOfferRule["licence"] })}>
+            <option value="">Choisir l’agrément</option><option value="BANK">Banque</option><option value="MICROFINANCE">Institution de microfinance</option><option value="CREDIT_INSTITUTION">Établissement financier de crédit</option>
+          </select></label>
+          <label className="field">Début de validité<input type="date" required min="2026-06-01" value={rule.from} onChange={e => setRule({ from: e.target.value })} /></label>
+          <label className="field">Fin de validité<input type="date" required min={rule.from} value={rule.until} onChange={e => setRule({ until: e.target.value })} /></label>
+          <label className="field">Référence de la qualification nationale par la conformité<input required maxLength={240} value={rule.qualification} onChange={e => setRule({ qualification: e.target.value })} /></label>
+          <label className="field">Prime d’assurance éventuelle<select value={rule.insurance_fee_code || ""} onChange={e => setRule({ insurance_fee_code: e.target.value })}>
+            <option value="">Aucune charge d’assurance identifiée</option>{tariff.charges.map(fee => <option key={fee.code} value={fee.code}>{fee.label || fee.code}</option>)}
+          </select></label>
+          <label className="checkbox"><input type="checkbox" checked={rule.charges_complete} onChange={e => setRule({ charges_complete: e.target.checked })} />La conformité a vérifié l’exhaustivité des charges obligatoires.</label>
+          <label className="checkbox"><input type="checkbox" checked={rule.savings_at_maturity} onChange={e => setRule({ savings_at_maturity: e.target.checked })} />L’épargne obligatoire est restituée intégralement à l’échéance finale.</label>
+        </div>
+        {tariff.charges.length > 0 && <fieldset><legend>Exclusions qualifiées des frais de transfert ou de tenue de compte</legend>
+          {tariff.charges.map(fee => <label key={fee.code} className="checkbox"><input type="checkbox" disabled={fee.code === rule.insurance_fee_code}
+            checked={rule.exempt_fee_codes?.includes(fee.code) || false} onChange={e => setRule({exempt_fee_codes: e.target.checked
+              ? [...(rule.exempt_fee_codes || []), fee.code] : (rule.exempt_fee_codes || []).filter(x => x !== fee.code)})} />{fee.label || fee.code}</label>)}
+        </fieldset>}</fieldset>}
       </>}
     </fieldset>}
   </Card>;

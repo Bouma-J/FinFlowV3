@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { FolderOpen } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -7,6 +7,7 @@ import { api } from "@/api/client";
 import type { DocumentCategory, GedDocument, Paginated } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
+import { DocumentRenewals } from "@/components/DocumentRenewals";
 import { DocumentVerification } from "@/components/DocumentVerification";
 import {
   PERM_ADMIN_REFERENTIALS,
@@ -41,6 +42,19 @@ import {
 } from "@/components/ui";
 
 const LIST_PAGE_SIZE = Math.max(15, DEFAULT_PAGE_SIZE);
+
+function PreservationHold({ document, onSaved }: { document: GedDocument; onSaved: () => void }) {
+  const [reason, setReason] = useState("");
+  const action = useMutation({
+    mutationFn: () => api.post(`/documents/${document.id}/preservation-hold/`, {held: !document.held, reason}),
+    onSuccess: () => { setReason(""); onSaved(); },
+  });
+  return <details><summary>{document.held ? "Lever le gel" : "Geler la conservation"}</summary>
+    <label className="field">Motif<input value={reason} maxLength={1000} onChange={e => setReason(e.target.value)} /></label>
+    <button type="button" className="btn btn-sm" disabled={action.isPending || !reason.trim()} onClick={() => action.mutate()}>Confirmer</button>
+    {action.isError && <p role="alert">Le gel de conservation n’a pas pu être modifié.</p>}
+  </details>;
+}
 
 const RELATED_KIND_OPTIONS = [
   ["", "Tous les modules"],
@@ -213,6 +227,7 @@ export function DocumentsPage() {
           subtitle="Consultation unifiée (clients, dossiers, garanties, cautions, formalisations, mains levées, dations, recouvrement, contentieux)"
         />
 
+        <DocumentRenewals canAct={hasPerm(user, "documents.change_document")} />
         <ListFilters
           search={
             <SearchInput
@@ -395,7 +410,10 @@ export function DocumentsPage() {
                         <td>
                           {d.expiry_date ? formatDate(d.expiry_date) : "—"}
                         </td>
-                        <td onClick={(event) => event.stopPropagation()}><DocumentVerification document={d} canVerify={hasPerm(user, "documents.change_document")} /></td>
+                        <td onClick={(event) => event.stopPropagation()}><DocumentVerification document={d} canVerify={hasPerm(user, "documents.change_document")} />
+                          {d.held && <strong>Conservation gelée</strong>}
+                          {hasPerm(user, "documents.hold_document") && <PreservationHold document={d} onSaved={() => docs.refetch()} />}
+                        </td>
                       </tr>
                     );
                   })}

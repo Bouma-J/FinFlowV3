@@ -94,6 +94,8 @@ class Guarantee(TenantScopedModel, AuthoredModel):
         ACTIVE = "ACTIVE", "Active"
         RELEASED = "RELEASED", "Mainlevée"
         REALIZED = "REALIZED", "Réalisée"
+        AWAITING_TRANSFER = "AWAITING_TRANSFER", "Transfert et entrée d’actif à justifier"
+        ACQUIRED = "ACQUIRED", "Bien acquis par dation"
         TRANSFERRED = "TRANSFERRED", "Transférée"
 
     reference = models.CharField("référence", max_length=30, blank=True)
@@ -152,6 +154,7 @@ class Guarantee(TenantScopedModel, AuthoredModel):
     expertise_value = models.DecimalField(
         "valeur d'expertise", max_digits=18, decimal_places=2, default=0
     )
+    valuation_currency = models.CharField("devise des valeurs du bien", max_length=3, default="XOF", blank=True)
     current_value = models.DecimalField(
         "valeur actualisée", max_digits=18, decimal_places=2, default=0
     )
@@ -395,7 +398,8 @@ class Guarantee(TenantScopedModel, AuthoredModel):
         # Taux de couverture = valeur à considérer / montant du prêt
         # (libellé historique « LTV » — pas le LTV bancaire prêt/valeur).
         loan = self._loan_amount()
-        if self.value_to_consider is not None and loan:
+        self.ltv_ratio = None
+        if self.value_to_consider is not None and loan and self.valuation_currency == self.application.currency:
             ratio = (self.value_to_consider / Decimal(loan)).quantize(
                 Decimal("0.0001")
             )
@@ -869,14 +873,14 @@ class DationRequest(TenantScopedModel, AuthoredModel):
         has_lines = False
         for line in self.assets.all():
             has_lines = True
-            if line.value is not None:
+            if line.value is not None and line.currency == self.cbs_currency:
                 total += line.value
         if has_lines:
             return total
         return self.asset_value or Decimal("0")
 
     def fees_total(self, payer=None):
-        qs = self.fees.all()
+        qs = self.fees.filter(currency=self.cbs_currency)
         if payer is not None:
             qs = qs.filter(payer=payer)
         total = Decimal("0")
@@ -886,10 +890,21 @@ class DationRequest(TenantScopedModel, AuthoredModel):
 
     def compute_settlement(self) -> dict:
         """Calcule le récapitulatif de couverture / frais (sans persister)."""
-        claim = self.cbs_total_outstanding or Decimal("0")
+        currency_verified = bool(self.cbs_currency and not (
+            self.assets.exclude(currency=self.cbs_currency).exists() or self.fees.exclude(currency=self.cbs_currency).exists()
+        ))
+        claim = self.cbs_total_outstanding
+        if not currency_verified:
+            return {"claim": claim, "assets_total": None, "fees_client_total": None,
+                    "fees_institution_total": None, "claim_to_cover": None, "coverage_gap": None,
+                    "residual_balance": None, "surplus_amount": None, "covers_claim": None, "currency_verified": False}
         assets = self.assets_total_value()
         fees_client = self.fees_total(DationFee.Payer.CLIENT)
         fees_institution = self.fees_total(DationFee.Payer.INSTITUTION)
+        if claim is None:
+            return {"claim": None, "assets_total": assets, "fees_client_total": fees_client, "fees_institution_total": fees_institution,
+                    "claim_to_cover": None, "coverage_gap": None, "residual_balance": None, "surplus_amount": None,
+                    "covers_claim": None, "currency_verified": True}
         claim_to_cover = claim + fees_client
         gap = assets - claim_to_cover
         residual = max(Decimal("0"), -gap)
@@ -903,7 +918,8 @@ class DationRequest(TenantScopedModel, AuthoredModel):
             "coverage_gap": gap,
             "residual_balance": residual,
             "surplus_amount": surplus,
-            "covers_claim": assets >= claim_to_cover if self.cbs_total_outstanding is not None else None,
+            "currency_verified": currency_verified,
+            "covers_claim": assets >= claim_to_cover if currency_verified and self.cbs_total_outstanding is not None else None,
         }
 
     def apply_settlement_snapshot(self, *, persist=True):
@@ -950,6 +966,7 @@ class DationAsset(TenantScopedModel):
         FINANCIAL = "FINANCIAL", "Actif financier"
         OTHER = "OTHER", "Autre"
 
+    currency = models.CharField("devise du montant", max_length=3, blank=True, default="XOF")
     dation = models.ForeignKey(
         DationRequest,
         on_delete=models.CASCADE,
@@ -996,6 +1013,51 @@ class DationAsset(TenantScopedModel):
         return self.description or f"Bien dation {self.pk}"
 
 
+class DationSettlement(TenantScopedModel):
+    """Cession ou utilisation constatée du produit d'un bien déjà acquis."""
+
+    class Kind(models.TextChoices):
+        OPENING = "OPENING", "Solde du prêt à la décision historique"
+        TRANSFER = "TRANSFER", "Transfert de propriété et entrée d’actif"
+        DISCHARGE = "DISCHARGE", "Extinction comptabilisée de la dette du prêt"
+        SALE = "SALE", "Cession encaissée"
+        CLAIM = "CLAIM", "Imputation sur la dette résiduelle"
+        REFUND = "REFUND", "Restitution versée au client"
+        RETAIN = "RETAIN", "Attribution à l’établissement"
+
+    asset = models.ForeignKey(DationAsset, on_delete=models.PROTECT, related_name="settlements")
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    status = models.CharField(max_length=10, default="PENDING", choices=[
+        ("PENDING", "À viser"), ("VERIFIED", "Rapprochée"), ("REJECTED", "Rejetée")])
+    value_date = models.DateField()
+    currency = models.CharField(max_length=3)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    costs = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    reference = models.CharField(max_length=100)
+    counterparty = models.CharField(max_length=180)
+    justification = models.TextField()
+    evidence = models.ForeignKey("documents.Document", on_delete=models.PROTECT, related_name="dation_settlements")
+    basis = models.ForeignKey("documents.Document", on_delete=models.PROTECT, related_name="dation_settlement_bases")
+    evidence_version = models.PositiveIntegerField()
+    evidence_sha256 = models.CharField(max_length=64)
+    basis_version = models.PositiveIntegerField()
+    basis_sha256 = models.CharField(max_length=64)
+    submitted_by = models.ForeignKey("accounts.User", on_delete=models.PROTECT, related_name="+")
+    reviewed_by = models.ForeignKey("accounts.User", null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-value_date", "-created_at"]
+        permissions = [("verify_dationsettlement", "Peut viser une cession ou la répartition du produit d’une dation")]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "reference"], condition=~models.Q(status="REJECTED"), name="dation_live_payment_ref"),
+            models.UniqueConstraint(fields=["tenant", "evidence_sha256"], condition=~models.Q(status="REJECTED"), name="dation_live_payment_proof"),
+            models.UniqueConstraint(fields=["asset"], condition=models.Q(kind="SALE") & ~models.Q(status="REJECTED"), name="dation_single_sale"),
+            models.CheckConstraint(condition=models.Q(amount__gt=0, costs__gte=0) & (models.Q(kind="SALE") | models.Q(costs=0)), name="dation_settlement_money"),
+        ]
+
+
 class DationFee(TenantScopedModel):
     """Frais associés à une dation en paiement."""
 
@@ -1011,6 +1073,7 @@ class DationFee(TenantScopedModel):
         CLIENT = "CLIENT", "Client"
         INSTITUTION = "INSTITUTION", "Institution"
 
+    currency = models.CharField("devise du montant", max_length=3, blank=True, default="XOF")
     dation = models.ForeignKey(
         DationRequest,
         on_delete=models.CASCADE,

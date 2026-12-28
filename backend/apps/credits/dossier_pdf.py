@@ -559,13 +559,14 @@ def _comparison_tables(item, currency: str) -> list[dict]:
             "widths": [38, 29, 49, 29, 29],
         })
     external = details.get("external_credits")
+    from .analysis_details import external_monthly_service
     debt_rows = []
     if isinstance(external, list):
         for row in external:
             if isinstance(row, dict) and any(row.get(key) not in (None, "") for key in ("institution", "initial_amount", "outstanding", "monthly_payment")):
                 debt_rows.append((
                     _text(row.get("institution")), {"ACTIVE": "En cours", "CLOSED": "Soldé"}.get(row.get("status"), "—"),
-                    _text(row.get("final_due_date")), _money(row.get("outstanding"), currency), _money(row.get("monthly_payment"), currency),
+                    _text(row.get("final_due_date")), _money(row.get("outstanding"), currency), _money(external_monthly_service(row), currency),
                 ))
     else:
         for row in details.get("debts") or []:
@@ -1005,7 +1006,36 @@ def _profile_blocks(application, currency: str, *, client_visible: bool) -> dict
         financing.append(("Apport personnel", _money(application.personal_contribution, currency)))
     from .amounts import financing_summary
     from .pricing import quote_pricing
-    plan = financing_summary(application, quote_pricing(application)["fees"])
+    quote = quote_pricing(application)
+    plan = financing_summary(application, quote["fees"])
+    receipts = application.offer_receipts.order_by("-created_at")
+    loan = getattr(application, "loan", None)
+    from apps.collections.legal_releases import application_post_loss
+    post_loss = application_post_loss(loan)
+    if post_loss:
+        for key, label in (("booked","Capital radié comptabilisé"),("recovered","Capital encaissé après radiation"),
+                           ("waived","Capital remis par acte juridique"),("remaining","Capital restant dû après radiation")):
+            financing.append((label, _money(post_loss[key],currency)))
+    receipt = (receipts.filter(terms__as_of=loan.disbursed_at.isoformat()) if loan else receipts).first()
+    if loan and loan.cbs_disbursement_status == "LOCAL":
+        posting = getattr(loan, "local_funding_posting", None)
+        financing.append(("Versement initial local", "Rapproché avec le grand livre" if posting else "Mise en place enregistrée · rapprochement en attente"))
+        if posting:
+            financing.extend([("Date de valeur constatée", _date(posting.value_date)),
+                              ("Net versé au client", _money(posting.local_details["net_received"],currency)),
+                              ("Frais constatés", _money(posting.local_details["fees_charged"],currency))])
+    offer = receipt.terms if receipt else quote.get("regulated_offer")
+    if offer:
+        if receipt:
+            financing.append(("Dernière offre remise au client le", _date(receipt.received_on)))
+        financing.extend([("Date de financement prévue dans l’offre", offer["as_of"]),
+                          ("TEG annuel / taux de période", f"{offer['annual_pct']} % / {offer['period_pct']} %"),
+                          ("Période / plafond légal", f"{offer['unit']} / {offer['cap_pct']} %"),
+                          ("Taux nominal", f"{offer['nominal_pct']} %"),
+                          ("Net versé selon l’offre", _money(offer["net_received"],currency)),
+                          ("Qualification du barème", offer["qualification"])])
+        for fee in offer["fees"]:
+            financing.append((fee["label"], f"{_money(fee['gross'],currency)} · inclus au TEG {_money(fee['included'],currency)}"))
     for key, label in (("requested_share", "Part demandée du coût total"), ("proposed_share", "Part proposée du coût total"), ("approved_share", "Part accordée du coût total")):
         if plan[key] is not None:
             financing.append((label, _rate(plan[key])))
@@ -1483,23 +1513,25 @@ def _guarantees(application, user, currency: str):
             owner = item.surety.display_name
         else:
             owner = item.owners or "—"
+        unit = item.valuation_currency or "devise à confirmer"
+        same_unit = item.valuation_currency == currency
         rows.append((
             item.reference or "—",
             item.get_guarantee_type_display(),
             item.get_status_display(),
-            _money(item.current_value if item.current_value is not None else item.expertise_value, currency),
+            _money(item.current_value if item.current_value is not None else item.expertise_value, unit),
             owner,
             item.description or item.address or "—",
         ))
         _, prior, costs, retained, issue = collateral_valuation(item, thresholds)
         haircut = getattr(thresholds, haircut_key_for_guarantee(item), None)
         valuations.append((
-            item.reference or "—", _money(item.current_value, currency),
+            item.reference or "—", _money(item.current_value, unit),
             f"{haircut} %" if haircut is not None else "—",
-            _money(prior, currency) if item.prior_lien_amount is not None else "—",
-            _money(costs, currency) if item.realization_costs is not None else "—",
-            _money(retained if item.status == "ACTIVE" else 0, currency) if item.current_value is not None else "—",
-            issue or ("Hors couverture" if item.status != "ACTIVE" else ""),
+            _money(prior, unit) if item.prior_lien_amount is not None else "—",
+            _money(costs, unit) if item.realization_costs is not None else "—",
+            _money(retained if item.status == "ACTIVE" else 0, unit) if same_unit and item.current_value is not None else "—",
+            issue or ("Devise incompatible ou inconnue" if not same_unit else "Hors couverture" if item.status != "ACTIVE" else ""),
         ))
     return rows, valuations
 
@@ -1514,20 +1546,19 @@ def _sureties(application, user, currency: str) -> list[tuple]:
     engagements = apply_related_data_scope(engagements, user, "application__agency")
     for item in engagements:
         name = item.surety.display_name if item.surety_id else "—"
-        total = None
-        multiple_currencies = False
+        committed = available = "—"
         if show_total and item.surety_id:
-            committed = item.surety.engagements.filter(status__in=["ACTIVE", "CALLED"])
-            multiple_currencies = committed.exclude(application__currency=currency).exists()
-            if not multiple_currencies:
-                total = item.surety.total_committed
-        ceiling = item.surety.commitment_ceiling if total is not None else None
+            totals = item.surety.committed_by_currency()
+            committed = " · ".join(_money(value, unit) for unit, value in sorted(totals.items())) or _money(0, currency)
+            ceiling = item.surety.commitment_ceiling
+            if ceiling:
+                error = item.surety.exposure_error(totals, currency=currency)
+                available = "À rapprocher" if error else _money(item.surety.ceiling_limits()[currency] - totals.get(currency, 0), currency)
         rows.append((
             name,
             _money(item.amount, currency),
             item.get_status_display(),
-            "Plusieurs devises" if multiple_currencies else _money(total, currency),
-            _money(ceiling - total, currency) if ceiling and ceiling > 0 else "—",
+            committed, available,
         ))
     return rows
 

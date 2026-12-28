@@ -14,8 +14,10 @@ def credit_document_origin_key(credit_doc):
 
 
 def archive_mirror(document):
-    if hasattr(document, "committee_task") or document.credit_conditions.exists():
-        raise ValidationError("Cette version justifie une décision. Déposez une nouvelle pièce pour la compléter.")
+    from .preservation import preservation_reason
+    reason = preservation_reason(document)
+    if reason:
+        raise ValidationError(f"{reason} Déposez une nouvelle pièce.")
     document.origin_key = f"{document.origin_key}:v{document.version}"
     document.save(update_fields=["origin_key"])
     document.soft_delete()
@@ -67,6 +69,10 @@ def mirror_credit_document_to_ged(credit_doc, *, user=None):
         archive_mirror(existing)
     assert_ged_quota(tenant, doc.size_bytes)
     doc.save()
+    if existing and existing.pk != doc.pk:
+        # La pièce remplacée passe en historique. Conserver sa tâche et son échéance
+        # sur la version consultable, même si elle attend encore sa date ou son visa.
+        existing.renewals.filter(completed_at__isnull=True).update(document=doc)
     bump_ged_usage(tenant.pk, doc.size_bytes)
     return doc
 
@@ -77,6 +83,8 @@ def unmirror_credit_document_from_ged(credit_doc):
         tenant_id=credit_doc.tenant_id, origin_key=credit_document_origin_key(credit_doc),
     ).first()
     if current:
+        if current.renewals.filter(completed_at__isnull=True).exists():
+            raise ValidationError("Traitez le renouvellement ouvert avant de retirer cette pièce.")
         archive_mirror(current)
 
 

@@ -30,7 +30,10 @@ test("l’administration technique conserve un formulaire ouvert après inactivi
   await expect(login).toHaveURL(base + "/django-admin/session/confirmed/");
   await login.close();
   await page.bringToFront();
-  if (await dialog.isVisible()) await dialog.getByRole("button", { name: "Reprendre" }).click();
+  // La vérification au retour sur l'onglet peut refermer le dialogue avant le clic.
+  await page.locator("#admin-session-dialog").evaluate(element => {
+    if ((element as HTMLDialogElement).open) element.querySelector("button")?.click();
+  });
   await expect(dialog).toBeHidden();
   await expect(form.locator("#id_code")).toHaveValue(code);
   await expect(form.locator("#id_name")).toHaveValue("Recette continuité");

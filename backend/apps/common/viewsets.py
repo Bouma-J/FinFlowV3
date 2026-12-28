@@ -4,7 +4,7 @@ ViewSets et mixins de base FIN_FLOW.
 L'authentification JWT de DRF intervient au niveau de la vue (et non du
 middleware Django). La résolution du tenant courant et du contexte
 d'audit pour les requêtes API est donc effectuée ici, dans `initial()`,
-puis réinitialisée dans `finalize_response()`.
+puis réinitialisée à la sortie de `dispatch()`, même en cas d'erreur.
 
 Tout ViewSet exposant des données scopées par filiale DOIT hériter de
 `TenantContextMixin` (directement ou via `TenantScopedViewSet` /
@@ -83,17 +83,17 @@ class TenantContextMixin:
                     getattr(user, "tenant_id", None)
                 )
 
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        if getattr(self, "_tenant_token", None) is not None:
-            reset_current_tenant(self._tenant_token)
-        if getattr(self, "_group_token", None) is not None:
-            _is_group_context.reset(self._group_token)
-        if getattr(self, "_audit_tokens", None) is not None:
-            from apps.audit.context import reset_audit_context
-
-            reset_audit_context(self._audit_tokens)
-        return response
+    def dispatch(self, request, *args, **kwargs):
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        finally:
+            if getattr(self, "_tenant_token", None) is not None:
+                reset_current_tenant(self._tenant_token)
+            if getattr(self, "_group_token", None) is not None:
+                _is_group_context.reset(self._group_token)
+            if getattr(self, "_audit_tokens", None) is not None:
+                from apps.audit.context import reset_audit_context
+                reset_audit_context(self._audit_tokens)
 
 
 class AgencyScopedMixin:

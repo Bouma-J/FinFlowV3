@@ -20,6 +20,7 @@ from apps.common.tenancy import get_current_tenant_id, is_group_context
 from apps.common.viewsets import TenantContextMixin
 
 from .models import Delegation, TenantRole, User
+from .sensitive_changes import IndependentReviewMixin, request_change, role_permissions, sensitive_assignment, sensitive_role_change
 from .password_services import issue_temporary_password
 from .serializers import (
     ChangePasswordSerializer,
@@ -89,11 +90,34 @@ class UserViewSet(TenantContextMixin, viewsets.ModelViewSet):
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):
+        if "group_ids" in request.data:
+            from apps.tenants.models import Tenant
+            if get_current_tenant_id():
+                Tenant.objects.select_for_update().get(pk=get_current_tenant_id())
+            obj = self.get_object()
+            check = self.get_serializer(obj, data=request.data, partial=kwargs.get("partial", False))
+            check.is_valid(raise_exception=True)
+            wanted = [g.pk for g in check.validated_data["groups"]]
+            if sensitive_assignment(obj.groups.values_list("pk", flat=True), wanted):
+                # Reject mixed edits so the personal-data fields are never silently discarded.
+                for field, value in check.validated_data.items():
+                    if field == "groups":
+                        continue
+                    current = getattr(obj, field)
+                    unchanged = (set(current.all()) == set(value)) if hasattr(current, "all") else current == value
+                    if not unchanged:
+                        raise ValidationError("Enregistrez les informations personnelles et le changement de rôle sensible séparément.")
+                permissions = Permission.objects.filter(group__pk__in=wanted).select_related("content_type").distinct()
+                return request_change("ASSIGNMENT", obj, {"group_ids":wanted}, request.user,
+                                      {"rôles_demandés":[str(g) for g in check.validated_data["groups"]],
+                                       "pouvoirs_demandés":sorted(f"{p.content_type.app_label}.{p.codename}" for p in permissions)})
         return super().update(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        if sensitive_assignment([], [g.pk for g in serializer.validated_data.get("groups", [])]):
+            raise ValidationError("Créez le compte puis soumettez l’affectation de ce rôle au visa indépendant.")
         self.perform_create(serializer)
         user = serializer.instance
         headers = self.get_success_headers(serializer.data)
@@ -302,7 +326,7 @@ class UserViewSet(TenantContextMixin, viewsets.ModelViewSet):
         serializer.save()
 
 
-class GroupViewSet(TenantContextMixin, viewsets.ModelViewSet):
+class GroupViewSet(IndependentReviewMixin, TenantContextMixin, viewsets.ModelViewSet):
     """Rôles filiale (groupes de permissions scopés par filiale)."""
 
     queryset = TenantRole.objects.all()
@@ -399,10 +423,27 @@ class GroupViewSet(TenantContextMixin, viewsets.ModelViewSet):
         serializer.save()
 
     def perform_destroy(self, instance):
+        if sensitive_role_change(instance.group.permissions.values_list("pk", flat=True), []):
+            raise ValidationError("Faites viser le retrait des pouvoirs sensibles avant de supprimer ce rôle.")
         try:
             instance.group.delete()
         except ProtectedError as exc:
             raise ValidationError("Ce rôle est utilisé par un circuit ou une tâche. Il doit être conservé.") from exc
+
+    def propose_change(self, role, attrs):
+        if "group" not in attrs and "capabilities" not in attrs:
+            return None
+        current = set(role.group.permissions.values_list("pk", flat=True)) if role else set()
+        wanted = set(role_permissions(role, attrs))
+        if not sensitive_role_change(current, wanted):
+            return None
+        payload = {k:v for k,v in attrs.items() if k in ("name", "capabilities")}
+        if "permissions" in attrs.get("group", {}):
+            payload["permissions"] = [p.pk for p in attrs["group"]["permissions"]]
+        labels = lambda ids: sorted(f"{p.content_type.app_label}.{p.codename}" for p in
+                                    Permission.objects.select_related("content_type").filter(pk__in=ids))
+        return request_change("ROLE", role, payload, self.request.user,
+                              {"ajouts":labels(wanted-current), "retraits":labels(current-wanted)})
 
 
 class PermissionViewSet(viewsets.ReadOnlyModelViewSet):
@@ -475,7 +516,7 @@ class DelegationViewSet(TenantContextMixin, viewsets.ModelViewSet):
     }
 
     def get_queryset(self):
-        qs = Delegation.objects.select_related("delegator", "delegate")
+        qs = Delegation.objects.select_related("delegator__tenant", "delegate", "product", "agency")
         if self.action in {"approve", "update", "partial_update", "revoke"}:
             qs = qs.select_for_update(of=("self",))
         tenant_id = get_current_tenant_id()
@@ -517,7 +558,7 @@ class DelegationViewSet(TenantContextMixin, viewsets.ModelViewSet):
         from django.db.models import Q
 
         qs = (
-            Delegation.objects.select_related("delegator", "delegate")
+            Delegation.objects.select_related("delegator__tenant", "delegate", "product", "agency")
             .filter(Q(delegator=request.user) | Q(delegate=request.user))
             .order_by("-start_date")
         )

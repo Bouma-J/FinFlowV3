@@ -151,7 +151,7 @@ def test_feature_sms_off_skips_reminder(tenant_a, product_a, client_a):
 
 
 @override_settings(FEATURE_SMS=True)
-def test_feature_sms_on_runs_stub(tenant_a, product_a, client_a):
+def test_feature_sms_on_requires_provider_and_policy(tenant_a, product_a, client_a):
     from datetime import date
 
     from apps.collections.models import CollectionCase
@@ -202,9 +202,8 @@ def test_feature_sms_on_runs_stub(tenant_a, product_a, client_a):
         )
         result = send_collection_reminder(case, channel="SMS", force=True)
         assert result["channel"] == "SMS"
-        assert result["status"] in ("SKIPPED", "SENT", "FAILED")
-        # Avec FEATURE_SMS=True le stub provider s'exécute (pas le short-circuit flag)
-        assert "FEATURE_SMS=0" not in result.get("reason", "")
+        assert result["status"] == "SKIPPED"
+        assert "prestataire" in result["reason"]
 
 
 def test_coverage_threshold_change_affects_summary(tenant_a, client_a, product_a):

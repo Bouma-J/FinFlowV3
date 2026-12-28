@@ -44,15 +44,15 @@ def validate_mandates(rows, existing):
     return result
 
 
-def current_mandates(party):
+def current_mandates(party, *, as_of=None):
     if party is None or not party.is_legal_entity:
         return []
-    today = timezone.localdate().isoformat()
+    today = (as_of or timezone.localdate()).isoformat()
     return [row for row in party.signing_mandates if row["valid_from"] <= today
             and (not row["valid_until"] or row["valid_until"] >= today)]
 
 
-def selected_mandates(party, selected_ids, *, field="signatory_ids"):
+def selected_mandates(party, selected_ids, *, field="signatory_ids", as_of=None):
     if not selected_ids:
         return []
     mandates = party.signing_mandates if party is not None and party.is_legal_entity else []
@@ -61,9 +61,10 @@ def selected_mandates(party, selected_ids, *, field="signatory_ids"):
     if len(keys) != len(set(keys)) or any(key not in by_id for key in keys):
         raise serializers.ValidationError({field: "La sélection contient un mandat inconnu, modifié ou répété pour cette partie à l’acte."})
     selected = [by_id[key] for key in keys]
-    current = current_mandates(party)
+    current = current_mandates(party, as_of=as_of)
     if not set(keys) <= {row["id"] for row in current}:
-        raise serializers.ValidationError({field: "Un pouvoir sélectionné n’est pas valide à la date de génération."})
+        when = "date de signature" if as_of is not None else "date de génération"
+        raise serializers.ValidationError({field: f"Un pouvoir sélectionné n’est pas valide à la {when}."})
     first = selected[0]
     if first["mode"] == "INDIVIDUAL" and len(selected) == 1:
         return selected

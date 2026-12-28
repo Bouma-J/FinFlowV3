@@ -90,6 +90,10 @@ def capacity_section(item, metrics, currency):
         ("Effort mensuel du nouveau crédit, épargne comprise", _money(new_effort, currency)),
         (residual, _money(metrics.get("safety_margin"), currency)),
     ]
+    if metrics.get("debt_service_known") is False:
+        rows.insert(0, ("Statut de la capacité", "Indéterminée. Compléter les échéances des engagements externes et rapprocher le service de la dette."))
+    if metrics.get("external_service_unverified_rows"):
+        rows.append(("Engagements externes à justifier", ", ".join(map(str, metrics["external_service_unverified_rows"]))))
     return {"title": "Capacité de remboursement", "rows": rows}, highlights
 
 

@@ -167,6 +167,8 @@ class GuaranteeViewSet(AgencyScopedViewSet):
     def perform_destroy(self, instance):
         from .busy import guarantee_busy
 
+        if instance.guarantee_type == Guarantee.GuaranteeType.DATION or instance.status == Guarantee.Status.AWAITING_TRANSFER or instance.dation_origins.exists():
+            raise ValidationError({"detail": "La réalisation de la dation fait référence à ce bien acquis."})
         busy = guarantee_busy(instance)
         if busy:
             raise ValidationError({"detail": busy["message"]})
@@ -633,6 +635,26 @@ class GuaranteeReleaseRequestViewSet(CollateralProcessViewSet):
 
 
 class DationRequestViewSet(CollateralProcessViewSet):
+    @action(detail=True, methods=["get", "post"], url_path="settlements")
+    def settlements(self, request, pk=None):
+        from .models import DationSettlement
+        from .settlements import SettlementReading, asset_balances, submit_settlement
+        dation = self.get_object()
+        if request.method == "POST":
+            row = submit_settlement(dation, request.user, request.data)
+            return Response(SettlementReading(row).data, status=201)
+        rows = DationSettlement.all_tenants.filter(tenant_id=dation.tenant_id, asset__dation=dation).select_related("asset")
+        page = self.paginate_queryset(rows)
+        response = self.get_paginated_response(SettlementReading(page, many=True).data)
+        response.data["balances"] = asset_balances(dation, rows)
+        return response
+
+    @action(detail=True, methods=["post"], url_path=r"settlements/(?P<row_id>[0-9a-f-]{36})/review")
+    def review_settlement(self, request, pk=None, row_id=None):
+        from .settlements import SettlementReading, review_settlement
+        row = review_settlement(self.get_object(), request.user, row_id, request.data)
+        return Response(SettlementReading(row).data)
+
     queryset = DationRequest.objects.select_related(
         "client",
         "application",
@@ -643,6 +665,8 @@ class DationRequestViewSet(CollateralProcessViewSet):
     ).prefetch_related("assets", "assets__guarantee", "fees", "fees__asset").all()
     serializer_class = DationRequestSerializer
     action_perms = {
+        "review_settlement": ["guarantees.view_dationrequest", "guarantees.view_dationsettlement",
+                              "guarantees.verify_dationsettlement", "documents.view_document"],
         "create": ["guarantees.initiate_dationrequest"],
         "preview_cbs": ["guarantees.initiate_dationrequest"],
         "retry_cbs": ["guarantees.initiate_dationrequest"],
@@ -664,10 +688,13 @@ class DationRequestViewSet(CollateralProcessViewSet):
     action_method_any_perms = {
         "documents": {
             "GET": ["guarantees.view_dationrequest", "guarantees.initiate_dationrequest"],
+            "POST": ["guarantees.initiate_dationrequest", "guarantees.add_dationsettlement"],
         },
     }
     action_method_perms = {
-        "documents": {"POST": ["guarantees.initiate_dationrequest"]},
+        "settlements": {"GET": ["guarantees.view_dationrequest", "guarantees.view_dationsettlement"],
+                        "POST": ["guarantees.view_dationrequest", "guarantees.view_dationsettlement",
+                                 "guarantees.add_dationsettlement", "documents.view_document"]},
     }
     filterset_fields = ["status", "client", "application", "agency"]
     search_fields = [
@@ -689,8 +716,7 @@ class DationRequestViewSet(CollateralProcessViewSet):
     @action(detail=False, methods=["get"], url_path="preview-cbs")
     def preview_cbs(self, request):
         """
-        Interroge le CBS pour le montant de créance (encours client)
-        sans créer de demande — utilisé à la sélection du client.
+        Consulte la situation individuelle du prêt avant de proposer une dation.
         """
         if not self._can_initiate(request.user):
             raise PermissionDenied(
@@ -706,31 +732,30 @@ class DationRequestViewSet(CollateralProcessViewSet):
         )
         if not tenant_id:
             raise ValidationError("Contexte filiale manquant.")
-        from apps.tenants.currency import tenant_currency
-
-        if not request.user.is_group_level and effective_data_scope(request.user) != DataScope.TENANT:
-            customers = apply_data_scope(Client.objects.filter(tenant_id=tenant_id), request.user)
-            if not cbs_id or not customers.filter(cbs_client_id=cbs_id).exists():
-                raise ValidationError({"cbs_client_id": "Client introuvable dans votre périmètre."})
-
-        currency = (
-            request.query_params.get("currency") or ""
-        ).strip().upper() or tenant_currency(tenant_id)
+        from apps.credits.models import CreditApplication
+        app_id = request.query_params.get("application")
+        if not app_id:
+            raise ValidationError("Choisissez le prêt visé par la dation avant de consulter sa créance.")
+        application = self.source(CreditApplication, app_id, error_field="application")
+        client = self.source(Client, application.client_id, error_field="client")
+        if ((request.query_params.get("client") and request.query_params["client"] != str(client.pk))
+                or cbs_id and cbs_id != client.cbs_client_id):
+            raise ValidationError("Le dossier sélectionné n’appartient pas au client indiqué.")
         try:
-            cbs = preview_dation_cbs(
-                tenant_id=tenant_id,
-                cbs_client_id=cbs_id,
-                currency=currency,
-            )
+            cbs = preview_dation_cbs(tenant_id=tenant_id, cbs_client_id=client.cbs_client_id,
+                                    currency=application.currency, application=application, client=client)
         except ProcessError as exc:
             raise ValidationError(str(exc)) from exc
+        proof = cbs.get("raw", {}).get("loan_claim", {})
         return Response(
             {
-                "cbs_client_id": cbs_id,
+                "cbs_client_id": client.cbs_client_id,
+                "loan_reference": proof.get("reference"),
+                "source": proof.get("source"),
                 "total_outstanding": str(cbs["total_outstanding"]),
                 "currency": cbs["currency"],
                 "breakdown": cbs.get("breakdown") or [],
-                "checked_at": None,
+                "checked_at": proof.get("as_of"),
             }
         )
 
@@ -840,6 +865,7 @@ class DationRequestViewSet(CollateralProcessViewSet):
             asset = add_dation_asset(
                 req,
                 guarantee_id=guarantee_id,
+                currency=request.data.get("currency"),
                 description=request.data.get("description", ""),
                 value=request.data.get("value"),
                 asset_type=request.data.get("asset_type"),
@@ -956,10 +982,12 @@ class DationRequestViewSet(CollateralProcessViewSet):
             docs = dation_documents(req)
             return Response(DocumentSerializer(docs, many=True).data)
 
-        if not self._can_initiate(request.user):
+        if req.status == DationRequest.Status.COMPLETED:
+            if not request.user.has_perms(("guarantees.view_dationrequest", "guarantees.add_dationsettlement", "documents.add_document")):
+                raise PermissionDenied("Droits de dépôt GED et de rapprochement de dation requis.")
+        elif not self._can_initiate(request.user):
             raise PermissionDenied("Droit initiate_dationrequest requis.")
         if req.status in (
-            DationRequest.Status.COMPLETED,
             DationRequest.Status.CANCELLED,
             DationRequest.Status.REJECTED,
         ):

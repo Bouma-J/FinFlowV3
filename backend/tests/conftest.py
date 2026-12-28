@@ -1,11 +1,21 @@
 from decimal import Decimal
 
 import pytest
+from django.core.cache import caches
+from django.core.cache.backends.locmem import LocMemCache
 
 from apps.catalog.models import CreditProduct, ProductCategory
 from apps.clients.models import Client
 from apps.common.tenancy import tenant_context
 from apps.tenants.models import Tenant
+
+
+@pytest.fixture(autouse=True)
+def clear_local_test_cache():
+    # Le cache mémoire conserve les agrégats après le rollback des lignes SQL.
+    backend = caches["default"]
+    if isinstance(backend, LocMemCache):
+        backend.clear()
 
 
 @pytest.fixture

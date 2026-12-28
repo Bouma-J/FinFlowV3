@@ -34,6 +34,8 @@ def dossier_configuration(request, client_id, application_id):
 def kyc_failures(client, configuration=None, application=None, at=None):
     config = configuration or (application_configuration(application) if application is not None else client_configuration(client))
     rules, failures, today = config["kyc"], [], at or timezone.localdate()
+    from .registry import required_control_errors
+    failures.extend(required_control_errors(client, rules, today, application))
     for key in rules["required_fields"]:
         value = getattr(client, key, None)
         if value is None or isinstance(value, str) and not value.strip():
@@ -66,10 +68,28 @@ def prepared_kyc_fields(client, user):
     return fields
 
 
-def kyc_evidence(client, configuration):
+def kyc_evidence(client, configuration, application=None):
     """Données et références de fichiers qui justifient la revue applicable."""
     rules = configuration["kyc"]
+    from .models import ClientControlEntry
+    from django.db.models import Q
+    controls = []
+    if any(rules.get(key) for key in ("require_screening", "require_bic", "require_relations")):
+        rows = ClientControlEntry.all_tenants.filter(tenant_id=client.tenant_id, client=client,
+            effective_on__lte=timezone.localdate()).filter(Q(application__isnull=True) | Q(application=application))
+        seen = set()
+        for entry in rows:
+            key = (entry.kind, entry.person_id)
+            if key not in seen:
+                controls.append({"id": entry.pk, "kind": entry.kind, "outcome": entry.outcome,
+                                 "person": entry.person_id, "source": entry.source_reference,
+                                 "effective_on": entry.effective_on, "valid_until": entry.valid_until,
+                                 "evidence": entry.evidence_id, "version": entry.evidence_version, "sha256": entry.evidence_sha256,
+                                 **({"solidarity_terms": entry.solidarity_terms, "member_debts": entry.member_debts}
+                                    if entry.kind == "MEMBER" else {})})
+                seen.add(key)
     return plain({
+        **({"controls": controls} if controls else {}),
         "status": client.kyc_status, "validated_at": client.kyc_validated_at,
         **({"prepared_by": client.kyc_prepared_by_id, "reviewed_by": client.kyc_reviewed_by_id}
            if client.kyc_reviewed_by_id else {}),

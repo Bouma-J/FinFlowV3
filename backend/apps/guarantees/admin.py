@@ -41,6 +41,22 @@ class GuaranteeAdmin(admin.ModelAdmin):
     readonly_fields = ["current_value", "ltv_ratio"]
     inlines = [JewelryItemInline, GuaranteePhotoInline, MovementInline]
 
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if obj and obj.valuation_currency:
+            fields.append("valuation_currency")
+        return fields
+
+    def has_change_permission(self, request, obj=None):
+        if obj and (obj.guarantee_type == Guarantee.GuaranteeType.DATION or obj.status == Guarantee.Status.AWAITING_TRANSFER or obj.dation_origins.exists()):
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if obj and (obj.guarantee_type == Guarantee.GuaranteeType.DATION or obj.status == Guarantee.Status.AWAITING_TRANSFER or obj.dation_origins.exists()):
+            return False
+        return super().has_delete_permission(request, obj)
+
 
 class ReleaseFeeInline(admin.TabularInline):
     model = ReleaseFee
@@ -80,6 +96,16 @@ class DationFeeInline(admin.TabularInline):
 
 @admin.register(DationRequest)
 class DationRequestAdmin(admin.ModelAdmin):
+    # Le circuit conserve l'acquisition, ses montants et les justificatifs du prix de vente.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
     list_display = [
         "reference",
         "client",

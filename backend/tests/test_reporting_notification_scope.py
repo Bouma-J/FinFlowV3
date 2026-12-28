@@ -136,3 +136,23 @@ def test_unknown_stored_data_scope_restricts_direct_and_related_rows(tenant_a, c
     assert not apply_data_scope(Client.all_tenants.filter(tenant=tenant_a), reader).exists()
     assert not apply_related_data_scope(CreditApplication.all_tenants.filter(tenant=tenant_a), reader,
                                         "client__agency").exists()
+
+
+@pytest.mark.parametrize("status", ["APPROVED", "CBS_PENDING", "CBS_REVIEW", "CBS_DECLINED", "DISBURSED"])
+def test_reporting_preserves_decision_during_bank_processing(tenant_a, client_a, product_a, status):
+    for currency, principal in (("XOF", 20000), ("EUR", 400)):
+        CreditApplication.all_tenants.create(tenant=tenant_a, product=product_a, client=client_a,
+            reference=f"REF-{currency}", currency=currency, amount_requested=principal * 2,
+            amount_approved=principal, status=status, duration_months=6)
+        CreditApplication.all_tenants.create(tenant=tenant_a, product=product_a, client=client_a,
+            reference=f"REJET-{currency}", currency=currency, amount_requested=principal,
+            status="REJECTED", duration_months=6)
+    data = build_dashboard(tenant_a.pk)["credits"]
+    assert data["funnel"]["approval_rate_pct"] == 50
+    assert data["summary"]["approved_count"] == data["funnel"]["approved"] == 2
+    assert data["funnel"]["disbursed"] == data["summary"]["disbursed_count"] == (2 if status == "DISBURSED" else 0)
+    for bank_state in ("cbs_pending", "cbs_review", "cbs_declined"):
+        assert data["funnel"][bank_state] == (2 if bank_state == status.lower() else 0)
+    assert {row["currency"]: row["approved"] for row in data["amounts_by_currency"]} == {"XOF": 20000, "EUR": 400}
+    rows = build_group_breakdown({"tenant": tenant_a.pk}, dimension="country")
+    assert {(row["currency"], row["amount_approved"]) for row in rows} == {("XOF", 20000), ("EUR", 400)}

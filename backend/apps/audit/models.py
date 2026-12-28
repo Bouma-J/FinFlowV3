@@ -5,6 +5,16 @@ from django.conf import settings
 from django.db import models
 
 
+CLIENT_AUDIT_FIELDS = {"client_type", "kyc_status", "is_active", "agency", "kyc_validated_at",
+                       "kyc_prepared_by", "kyc_reviewed_by", "reference_under_review", "changed_fields"}
+CONTROL_AUDIT_FIELDS = {
+    "clients.clientphone": {"client"},
+    "clients.clientcontrolentry": {"client", "application", "kind", "outcome", "effective_on", "evidence", "evidence_version"},
+    "customer_care.complaint": {"application", "channel", "status", "filed_at", "receipt_due", "response_due"},
+    "customer_care.complaintevent": {"complaint", "kind", "actor", "occurred_at"},
+}
+
+
 class AuditLog(models.Model):
     """Enregistrement d'une opération sur une entité métier."""
 
@@ -54,8 +64,18 @@ class AuditLog(models.Model):
 
     @property
     def visible_changes(self):
+        if self.model_label.lower() == "clients.client":
+            return {key: value for key, value in (self.changes or {}).items() if key in CLIENT_AUDIT_FIELDS}
+        if self.model_label.lower() in CONTROL_AUDIT_FIELDS:
+            allowed = CONTROL_AUDIT_FIELDS[self.model_label.lower()]
+            return {key:value for key,value in (self.changes or {}).items() if key in allowed}
         if self.model_label.lower() == "corebanking.corebankingconnector":
             # Les anciennes lignes peuvent contenir des paramètres sérialisés en texte.
             return {key: value for key, value in (self.changes or {}).items()
                     if key not in {"auth_config", "mapping_rules"}}
         return self.changes
+
+    @property
+    def visible_object_repr(self):
+        return self.object_id if (self.model_label.lower() == "clients.client" or
+                                  self.model_label.lower() in CONTROL_AUDIT_FIELDS) else self.object_repr

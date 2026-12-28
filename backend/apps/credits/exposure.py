@@ -120,7 +120,9 @@ def exposure_assessment(application, *, configuration=None):
             client = application.client
             if client.cbs_credit_limit is None or not client.cbs_synced_at:
                 failures.append("Le plafond client CBS daté est indisponible.")
-            elif rules["maximum_age_days"] and (today - timezone.localtime(client.cbs_synced_at).date()).days > rules["maximum_age_days"]:
+            elif client.cbs_limit_currency != currency or not client.cbs_limit_as_of:
+                failures.append("La devise ou la date du plafond client CBS est absente ou incompatible.")
+            elif client.cbs_limit_as_of > today or (rules["maximum_age_days"] and (today - client.cbs_limit_as_of).days > rules["maximum_age_days"]):
                 failures.append("Le plafond client CBS doit être actualisé.")
             elif client_total is not None and client_total > client.cbs_credit_limit:
                 failures.append("Le plafond client communiqué par le CBS est dépassé.")

@@ -1,6 +1,7 @@
 """Barèmes tarifaires déclaratifs, sans formule exécutable ni taux réglementaire implicite."""
 
 from copy import deepcopy
+from datetime import date
 from decimal import Decimal, InvalidOperation
 import re
 
@@ -19,6 +20,7 @@ DEFAULT_TARIFF = {
     "allow_manual_fees": True,
     "max_total_fees_pct": None,
     "processing_tax_rate": "0",
+    "regulated_offer": None,
     **{
         key: {"default": None, "min": None, "max": None, "negotiable": True}
         for key in RATE_FIELDS
@@ -127,6 +129,33 @@ def validate_pricing(value):
             raise ValidationError(
                 f"La liste {collection} est limitée à {maximum} lignes."
             )
+    rule = tariff["regulated_offer"]
+    if rule is not None:
+        valid_keys = {"country", "licence", "from", "until", "qualification", "charges_complete",
+                      "savings_at_maturity", "insurance_fee_code", "exempt_fee_codes"}
+        if not isinstance(rule, dict) or set(rule) - valid_keys:
+            raise ValidationError("Paramètres TEG invalides.")
+        if tariff["engine"] != "CONFIGURED" or rule.get("country") not in {"BJ","BF","CI","GW","ML","NE","SN","TG"}:
+            raise ValidationError("Le contrôle TEG exige un barème configuré et un pays UMOA.")
+        if rule.get("licence") not in {"BANK","CREDIT_INSTITUTION","MICROFINANCE"}:
+            raise ValidationError("Précisez le type d’agrément pour le plafond d’usure.")
+        try:
+            start, end = date.fromisoformat(rule["from"]), date.fromisoformat(rule["until"])
+        except (TypeError, KeyError, ValueError):
+            raise ValidationError("Renseignez les deux dates de qualification du barème TEG.")
+        if start < date(2026,6,1) or end < start:
+            raise ValidationError("La période doit relever de l’avis BCEAO applicable depuis le 1er juin 2026.")
+        if not isinstance(rule.get("qualification"), str) or not rule["qualification"].strip() or len(rule["qualification"]) > 240:
+            raise ValidationError("Référence de la qualification nationale par la conformité requise.")
+        if rule.get("charges_complete") is not True or not isinstance(rule.get("savings_at_maturity", False), bool):
+            raise ValidationError("Confirmez la nature et l’exhaustivité des frais obligatoires du produit.")
+        codes = {row.get("code") for row in tariff["charges"] if isinstance(row,dict)}
+        excluded = rule.get("exempt_fee_codes", [])
+        if not isinstance(excluded,list) or any(not isinstance(code,str) or code not in codes for code in excluded):
+            raise ValidationError("Charge exclue du TEG inconnue dans le barème.")
+        insurance = rule.get("insurance_fee_code", "")
+        if not isinstance(insurance,str) or insurance and (insurance not in codes or insurance in excluded):
+            raise ValidationError("La prime d’assurance doit correspondre à une charge incluse du barème.")
     identifiers = set()
     bands = []
     for row in tariff["bands"]:

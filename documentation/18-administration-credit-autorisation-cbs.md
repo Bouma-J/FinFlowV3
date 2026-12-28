@@ -108,3 +108,9 @@ Les mots de passe des comptes existants ne sont pas réinitialisés.
 
 Le design et la feuille de style sont conservés. Les bilans de tests des
 documents précédents décrivent l'état antérieur à cette évolution du parcours.
+
+## Suivi des prêts locaux après la mise en place
+
+Pour un prêt décaissé localement et sans référence de suivi CBS, **Prêts → Rapprocher un relevé** permet de saisir un arrêté de caisse ou de banque. L’agent doit disposer des droits de consultation du prêt et de la pièce, ainsi que du droit d’ajouter un encaissement. Il choisit une pièce du dossier vérifiée par un autre utilisateur.
+
+Saisir la date et la référence de l’arrêté, le capital restant dû, le solde total et l’impayé dans la devise affichée. Ajouter les versements identifiés avec leurs références et dates de valeur. Les nouveaux mouvements s’imputent dans l’ordre des échéances. Une référence déjà rapprochée conserve sa première imputation. Le portefeuille permet de filtrer les prêts locaux sans arrêté du jour. Le calcul du portefeuille à risque retient le capital documenté à la date observée.

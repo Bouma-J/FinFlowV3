@@ -14,7 +14,7 @@ def _dec(value) -> Decimal | None:
 
 
 # Statuts où le montant accordé est la source de vérité contractuelle.
-_APPROVED_LIKE = frozenset({
+APPROVED_STATUSES = frozenset({
     "APPROVED",
     "CONTRACT_GENERATED",
     "DISBURSEMENT_PENDING",
@@ -35,7 +35,7 @@ def reference_amount(application) -> Decimal | None:
     - Avant : amount_proposed, sinon amount_requested
     """
     status = getattr(application, "status", None)
-    if status in _APPROVED_LIKE:
+    if status in APPROVED_STATUSES:
         return (
             _dec(getattr(application, "amount_approved", None))
             or _dec(getattr(application, "amount_proposed", None))
@@ -50,7 +50,7 @@ def reference_amount(application) -> Decimal | None:
 def reference_amount_label(application) -> str:
     """Libellé d'affichage du montant de référence."""
     status = getattr(application, "status", None)
-    if status in _APPROVED_LIKE and getattr(application, "amount_approved", None):
+    if status in APPROVED_STATUSES and getattr(application, "amount_approved", None):
         return "accordé"
     if getattr(application, "amount_proposed", None):
         return "proposé"

@@ -16,6 +16,7 @@ import { allCbsReferences } from "@/api/cbs";
 import type { CbsConnector, IntegrationLog, Paginated } from "@/api/types";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
+import { SensitiveChangePanel } from "@/components/SensitiveChangePanel";
 import { isFinflowAdmin } from "@/auth/routePerms";
 import {
   Badge,
@@ -362,6 +363,7 @@ function TenantConnectorsPage() {
   });
 
   const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ["sensitive-changes"] });
     qc.invalidateQueries({ queryKey: ["cbs-connectors"] });
     qc.invalidateQueries({ queryKey: ["client-creation-options"] });
     qc.invalidateQueries({ queryKey: ["setup-review"] });
@@ -447,6 +449,18 @@ function TenantConnectorsPage() {
     },
     onError: (err) =>
       setTestMsg(apiErrorMessage(err, "Échec du test PING.")),
+  });
+
+  const [importLedger, setImportLedger] = useState("");
+  const [importPage, setImportPage] = useState(1);
+  const [importFilter, setImportFilter] = useState("REVIEW");
+  const ledger = useQuery({
+    queryKey: ["portfolio-import-lines", importLedger, importFilter, importPage],
+    enabled: Boolean(importLedger && canImportCbs),
+    queryFn: async () => (await api.get(`/cbs-connectors/${importLedger}/portfolio-lines/`, {
+      params: { page: importPage, state: importFilter || undefined },
+    })).data as { next: string | null; results: Array<{ batch: string; position: number; reference: string;
+      state: string; detail: string; updated_at: string }> },
   });
 
   const importPortfolio = useMutation({
@@ -566,6 +580,9 @@ function TenantConnectorsPage() {
         }
       />
 
+      {[create, patch, toggleActive].some(change => change.data?.status === "PENDING") &&
+        <p role="status">Modification soumise à un visa indépendant.</p>}
+      <SensitiveChangePanel kind="CONNECTOR" />
       {testMsg && (
         <div className="form-hint" style={{ marginBottom: 12 }}>
           {testMsg}
@@ -1105,6 +1122,9 @@ function TenantConnectorsPage() {
                           >
                             Fichier de dossiers
                           </button>
+                          <button className="btn btn-ghost btn-sm" type="button" onClick={() => {
+                            setImportLedger(c.id); setImportPage(1); setImportFilter("REVIEW");
+                          }}>Journal de reprise</button>
                         </>
                       )}
                     </div>
@@ -1116,6 +1136,24 @@ function TenantConnectorsPage() {
         </table>
         </>
       </QueryStatus>
+
+      {canImportCbs && importLedger && <section className="card">
+        <h3>Journal de reprise du portefeuille</h3>
+        <p>Corrigez les données à la source ou la correspondance de l’agence, du client et du produit, puis relancez l’import. Chaque tentative conserve sa ligne et son lot.</p>
+        <select aria-label="Filtrer le journal de reprise" value={importFilter} onChange={event => {
+          setImportFilter(event.target.value); setImportPage(1);
+        }}><option value="REVIEW">Tentatives à rapprocher</option><option value="RESOLVED">Écarts résolus</option><option value="">Toutes les lignes</option></select>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => ledger.refetch()}>Actualiser</button>
+        {ledger.isError && <p role="alert">Journal de reprise indisponible.</p>}
+        {ledger.data && <><table><thead><tr><th>Lot / ligne</th><th>Référence</th><th>Résultat</th></tr></thead>
+          <tbody>{ledger.data.results.map(row => <tr key={`${row.batch}/${row.position}`}>
+            <td>{row.batch.slice(0,8)} / {row.position}</td><td>{row.reference || "Absente"}</td>
+            <td>{row.detail || (({PENDING:"À traiter", CREATED:"Prêt repris", UPDATED:"Rapproché", DUPLICATE:"Doublon", SKIPPED:"Hors périmètre"} as Record<string,string>)[row.state])}</td>
+          </tr>)}</tbody></table>
+          {!ledger.data.results.length && <p>Aucune ligne pour cette sélection.</p>}
+          <button type="button" disabled={importPage === 1} onClick={() => setImportPage(p => p-1)}>Précédent</button>
+          <button type="button" disabled={!ledger.data.next} onClick={() => setImportPage(p => p+1)}>Suivant</button></>}
+      </section>}
 
       {canViewLogs ? (<>
       <h3 style={{ marginTop: 28, marginBottom: 8 }}>Journaux d&apos;intégration</h3>

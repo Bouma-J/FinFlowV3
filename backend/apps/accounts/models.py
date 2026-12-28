@@ -14,6 +14,33 @@ from django.core.validators import MaxValueValidator, MinValueValidator, validat
 from django.db import models, router, transaction
 from django.utils import timezone
 
+
+class SensitiveChange(models.Model):
+    class Kind(models.TextChoices):
+        ROLE = "ROLE", "Droits du rôle"
+        CONNECTOR = "CONNECTOR", "Connexion bancaire"
+        ASSIGNMENT = "ASSIGNMENT", "Affectation d’un rôle sensible"
+        ACCESS_REVIEW = "ACCESS_REVIEW", "Revue périodique des habilitations"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey("tenants.Tenant", on_delete=models.PROTECT)
+    kind = models.CharField(max_length=14, choices=Kind.choices)
+    target = models.CharField(max_length=64, blank=True)
+    subject = models.CharField(max_length=180)
+    summary = models.JSONField(default=dict)
+    sealed_request = models.TextField(editable=False)
+    requested_by = models.ForeignKey("accounts.User", on_delete=models.PROTECT, related_name="+")
+    reviewed_by = models.ForeignKey("accounts.User", on_delete=models.PROTECT, null=True, related_name="+")
+    requested_at = models.DateTimeField(auto_now_add=True)
+    decided_at = models.DateTimeField(null=True)
+    status = models.CharField(max_length=10, default="PENDING")
+    reason = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-requested_at", "-id"]
+        permissions = [("approve_sensitivechange", "Peut viser une modification financière sensible")]
+        indexes = [models.Index(fields=["tenant", "kind", "status"])]
+
 from .capabilities import CAPABILITY_PERMISSIONS
 
 

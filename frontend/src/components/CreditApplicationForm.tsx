@@ -1793,8 +1793,10 @@ export function CreditApplicationForm({
 }
 
 function receivedCreditSummary(data: ClientReceivedCredits): string {
+  const pending = data.awaiting_reconciliation_count
+    ? ` · Décaissements à rapprocher : ${data.awaiting_reconciliation_count}` : "";
   if (data.received_count === 0) {
-    return "Aucun crédit mis en place pour ce client.";
+    return "Aucun crédit mis en place pour ce client." + pending;
   }
   const parts = [
     data.active_count ? `${data.active_count} en cours` : "",
@@ -1802,7 +1804,7 @@ function receivedCreditSummary(data: ClientReceivedCredits): string {
     data.defaulted_count ? `${data.defaulted_count} en défaut` : "",
   ].filter(Boolean);
   const count = `${data.received_count} crédit${data.received_count > 1 ? "s" : ""} déjà mis en place`;
-  return parts.length ? `${count} : ${parts.join(", ")}.` : `${count}.`;
+  return (parts.length ? `${count} : ${parts.join(", ")}.` : `${count}.`) + pending;
 }
 
 function ClientCreditHistory({ clientId, excludeId }: { clientId: string; excludeId?: string }) {
@@ -1863,6 +1865,7 @@ function ClientCreditHistory({ clientId, excludeId }: { clientId: string; exclud
                   <td>{credit.loan_status_display || credit.application_status_display}</td>
                   <td>
                     {credit.cbs_status_label}
+                    {credit.local_statement && ` · Solde au ${formatDate(credit.local_statement.as_of)} : ${formatMoney(credit.local_statement.total_balance, credit.currency)}`}
                     {credit.cbs_outstanding != null && credit.cbs_outstanding !== "" ? ` · encours ${formatMoney(credit.cbs_outstanding, credit.cbs_currency || credit.currency)}` : ""}
                     {credit.cbs_error ? ` · ${credit.cbs_error}` : ""}
                   </td>

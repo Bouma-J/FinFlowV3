@@ -2,6 +2,7 @@ import io
 
 import pytest
 from django.contrib.auth.models import Permission
+from django.utils import timezone
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from openpyxl import Workbook
@@ -47,6 +48,30 @@ def scan():
     return SimpleUploadedFile("signe.pdf", b"%PDF-1.4 exemple", content_type="application/pdf")
 
 
+def test_delayed_deposit_uses_mandate_on_actual_signature_date(approved_file):
+    from datetime import timedelta
+    from apps.clients.mandates import validate_mandates
+    app, template, api = approved_file
+    today = timezone.localdate()
+    signing_day = today - timedelta(days=3)
+    client = app.client
+    client.client_type = "CORPORATE"
+    client.signing_mandates = validate_mandates([{"name":"Mandataire", "position":"Direction",
+        "mode":"INDIVIDUAL", "reference":"PV-4", "valid_from":(today-timedelta(days=30)).isoformat(),
+        "valid_until":signing_day.isoformat()}], [])
+    client.save(update_fields=["client_type", "signing_mandates"])
+    contract = GeneratedContract.objects.create(tenant_id=app.tenant_id, application=app, template=template,
+        category=ContractCategory.LOAN, file="original.xlsx", status="GENERATED",
+        context_snapshot={"signataires":[{"mandat_id":client.signing_mandates[0]["id"]}]})
+    GeneratedContract.objects.filter(pk=contract.pk).update(created_at=timezone.now()-timedelta(days=5))
+    route = f"/api/v1/generated-contracts/{contract.pk}/upload_signed/"
+    assert api.post(route, {"signed_file":scan(), "signature_date":today.isoformat()}).status_code == 400
+    recorded = api.post(route, {"signed_file":scan(), "signature_date":signing_day.isoformat()})
+    assert recorded.status_code == 200, recorded.data
+    contract.refresh_from_db()
+    assert contract.signature_date == signing_day and timezone.localdate(contract.signed_at) == today
+
+
 def test_signed_version_is_archived_with_scan_and_reason(approved_file):
     app, tpl, api = approved_file
     generate = "/api/v1/generated-contracts/generate/?sync=1"
@@ -55,7 +80,9 @@ def test_signed_version_is_archived_with_scan_and_reason(approved_file):
     assert first.status_code == 201, first.data
     url = f"/api/v1/generated-contracts/{first.data['id']}/"
     assert api.patch(url, {"notes": "Contrôlé"}, format="json").status_code == 200
-    assert api.post(url + "upload_signed/", {"signed_file": scan()}).status_code == 200
+    assert api.post(url + "upload_signed/", {"signed_file": scan()}).status_code == 400
+    assert api.post(url + "upload_signed/", {"signed_file": scan(), "signature_date": "2099-01-01"}).status_code == 400
+    assert api.post(url + "upload_signed/", {"signed_file": scan(), "signature_date": timezone.localdate().isoformat()}).status_code == 200
     original = GeneratedContract.objects.get(pk=first.data["id"])
     original_scan = original.signed_file.name
     original_date = original.signed_at
@@ -67,7 +94,7 @@ def test_signed_version_is_archived_with_scan_and_reason(approved_file):
     assert corrected.json()["replaces"] == first.data["id"]
     assert corrected.data["revision_reason"] == "Rectification de la mention du témoin"
     assert corrected.data["status"] == "GENERATED"
-    assert api.post(url + "upload_signed/", {"signed_file": scan()}).status_code == 400
+    assert api.post(url + "upload_signed/", {"signed_file": scan(), "signature_date": timezone.localdate().isoformat()}).status_code == 400
     assert api.delete(url).status_code == 400
     original.refresh_from_db()
     assert (original.status, original.signed_file.name, original.signed_at) == ("CANCELLED", original_scan, original_date)
@@ -88,17 +115,17 @@ def test_signed_evidence_is_sealed_on_both_upload_paths(approved_file):
     assert creation.status_code == 201, creation.data
     contract_id = creation.data["id"]
     generic = f"/api/v1/generated-contracts/{contract_id}/"
-    assert api.post(generic + "upload_signed/", {"signed_file": scan()}).status_code == 200
+    assert api.post(generic + "upload_signed/", {"signed_file": scan(), "signature_date": timezone.localdate().isoformat()}).status_code == 200
     engagement.refresh_from_db()
     assert engagement.signed_date
-    assert api.post(prefix + "upload_signed/", {"contract_id": contract_id, "signed_file": scan()}).status_code == 400
+    assert api.post(prefix + "upload_signed/", {"contract_id": contract_id, "signed_file": scan(), "signature_date": timezone.localdate().isoformat()}).status_code == 400
     assert api.patch(generic, {"notes": "Notes ultérieures"}, format="json").status_code == 400
     revision = api.post(prefix + "generate_contract/?sync=1", {
         "template": str(tpl.pk), "replaces": contract_id, "revision_reason": "Rectification des mentions",
     }, format="json")
     assert revision.status_code == 201, revision.data
-    assert api.post(prefix + "upload_signed/", {"contract_id": contract_id, "signed_file": scan()}).status_code == 400
-    assert api.post(prefix + "upload_signed/", {"contract_id": revision.data["id"], "signed_file": scan()}).status_code == 200
+    assert api.post(prefix + "upload_signed/", {"contract_id": contract_id, "signed_file": scan(), "signature_date": timezone.localdate().isoformat()}).status_code == 400
+    assert api.post(prefix + "upload_signed/", {"contract_id": revision.data["id"], "signed_file": scan(), "signature_date": timezone.localdate().isoformat()}).status_code == 200
 
 
 def test_change_permission_only_supports_notes_and_signature(approved_file):
@@ -113,7 +140,7 @@ def test_change_permission_only_supports_notes_and_signature(approved_file):
     api.force_authenticate(recorder)
     assert api.patch(url, {"status": "SIGNED"}, format="json").status_code == 400
     assert api.patch(url, {"notes": "Reçu au guichet"}, format="json").status_code == 200
-    signed = api.post(url + "upload_signed/", {"signed_file": scan()})
+    signed = api.post(url + "upload_signed/", {"signed_file": scan(), "signature_date": timezone.localdate().isoformat()})
     assert signed.status_code == 200, signed.data
     assert signed.data["status"] == "SIGNED"
     assert signed.data["file"] is None and signed.data["signed_file"] is None
@@ -127,7 +154,7 @@ def test_worker_keeps_the_previous_signed_version(approved_file):
     args = (str(app.pk), str(template.pk), str(user.pk), {}, str(app.tenant_id))
     first_id = generate_contract_task.run(*args)
     sign_url = f"/api/v1/generated-contracts/{first_id}/upload_signed/"
-    assert api.post(sign_url, {"signed_file": scan()}).status_code == 200
+    assert api.post(sign_url, {"signed_file": scan(), "signature_date": timezone.localdate().isoformat()}).status_code == 200
     second_id = generate_contract_task.run(*args, replaces=first_id, revision_reason="Nouvelle version contrôlée")
     second = GeneratedContract.objects.get(pk=second_id)
     assert str(second.replaces_id) == first_id

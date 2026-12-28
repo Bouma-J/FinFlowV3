@@ -65,3 +65,11 @@ Les anciennes captures sans ces rubriques reçoivent des valeurs de lecture neut
 Migrations : `clients.0012_client_custom_fields` et le champ `FinancialAnalysis.custom_fields` dans `credits.0036`. Elles doivent être appliquées avant le redémarrage du serveur cible.
 
 `test_delivery_forms.py` couvre types, bornes, données inconnues, conservation historique, multipart, KYC natif/pièces/date, revue datée côté serveur, contexte produit conservé, isolation des dossiers, référentiels actifs/inactifs, correspondances, protection des sections requises et capture ancienne. La recette utilise SQLite en mémoire et des appels CBS simulés pour les tests d'import existants ; elle ne constitue pas une homologation réglementaire ou une recette d'intégration bancaire réelle.
+
+## Contrôles justifiés et rapprochement d’identité
+
+Le profil applicable peut exiger un filtrage, le registre des relations ou la consultation du bureau d’information sur le crédit (BIC). Dans la fiche client, un agent habilité consigne le résultat, la date, la durée de validité, la source et une preuve GED vérifiée. Le rapport BIC concerne un dossier précis. La consultation demande un consentement valable à sa date. Une rectification en cours demande une décision avant validation du dossier. La version et l’empreinte de chaque preuve sont conservées.
+
+Pour un groupement, rattacher chaque personne physique et documenter ses emprunts et la portée de son engagement de solidarité. Une sortie s’enregistre dans l’historique du groupe concerné. La fiche individuelle permet de retrouver les relations dans le périmètre du lecteur. Pour une entreprise, le registre permet de documenter les bénéficiaires effectifs. Lorsque le registre est obligatoire, l’effectif documenté du groupement doit correspondre à l’analyse de référence.
+
+Le rapprochement CBS part d’une fiche client existante et du matricule communiqué par la banque. Un utilisateur habilité consulte la source et confirme la correspondance d’un identifiant officiel. Les dossiers restent rattachés au même client. Si un ancien matricule local est partagé, le responsable KYC traite le conflit depuis les fiches concernées. Un doublon d’identifiant officiel requiert une investigation nominative avant toute nouvelle création.

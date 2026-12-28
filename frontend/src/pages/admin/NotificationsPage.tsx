@@ -44,6 +44,7 @@ const EMPTY: NotificationSettings = {
   notify_on_return: true,
   notify_collection_email: false,
   notify_collection_sms: false,
+  sms_provider: "", sms_policy: "", sms_consent_required: true,
   notify_collection_transfer: true,
   notify_collection_dialogue: true,
   from_email: "",
@@ -123,7 +124,7 @@ const COLLECTION_PREFS: {
   {
     key: "notify_collection_sms",
     title: "Relances SMS",
-    hint: "Nécessite FEATURE_SMS=1 et un provider (désactivé par défaut).",
+    hint: "Prépare un bordereau nominatif à remettre au prestataire de la filiale.",
     requiresSms: true,
   },
   {
@@ -241,11 +242,15 @@ export function AdminNotificationsPage() {
       const payload: Record<string, unknown> = {
         enabled: form.enabled,
         notify_on_step: form.notify_on_step,
+        document_reminder_days: form.document_reminder_days ?? 30,
+        document_repeat_days: form.document_repeat_days ?? 7,
         notify_on_completion: form.notify_on_completion,
         notify_on_rejection: form.notify_on_rejection,
         notify_on_return: form.notify_on_return,
         notify_collection_email: form.notify_collection_email,
         notify_collection_sms: smsEnabled ? form.notify_collection_sms : false,
+        sms_provider: form.sms_provider ?? "", sms_policy: form.sms_policy ?? "",
+        sms_consent_required: form.sms_consent_required !== false,
         notify_collection_transfer: form.notify_collection_transfer,
         notify_collection_dialogue: form.notify_collection_dialogue,
         from_email: form.from_email,
@@ -332,15 +337,13 @@ export function AdminNotificationsPage() {
         }
         if (err.code === "ECONNABORTED") {
           setError(
-            "Délai dépassé : le serveur SMTP ne répond pas. " +
-              "Désactivez Avast/Norton Mail Shield, puis réessayez.",
+            "Le serveur SMTP ne répond pas dans le délai prévu. Vérifiez l’hôte, le port et la connectivité depuis le serveur FinFlow.",
           );
           return;
         }
         if (err.response?.status === 502 || err.response?.status === 504) {
           setError(
-            "Passerelle saturée (timeout). Le SMTP est probablement bloqué " +
-              "par l'antivirus ou le pare-feu Windows.",
+            "La passerelle n’a pas reçu de réponse à temps. Consultez les journaux du serveur avant de relancer le test.",
           );
           return;
         }
@@ -627,6 +630,13 @@ export function AdminNotificationsPage() {
             </div>
           </FormBlock>
 
+          <FormBlock icon={<Settings2 size={16} />} title="Renouvellements GED" description="Les pièces obligatoires apparaissent en premier dans la file de renouvellement.">
+            <label>Préavis en jours<input type="number" min={0} max={365} value={form.document_reminder_days ?? 30}
+              onChange={e => setForm({ ...form, document_reminder_days: Number(e.target.value) })} /></label>
+            <label>Intervalle des rappels en jours (0 désactive les courriels)<input type="number" min={0} max={365}
+              value={form.document_repeat_days ?? 7} onChange={e => setForm({ ...form, document_repeat_days: Number(e.target.value) })} /></label>
+          </FormBlock>
+
           <FormBlock
             icon={<MessageSquare size={16} />}
             title="Recouvrement & copies"
@@ -661,6 +671,11 @@ export function AdminNotificationsPage() {
             </div>
           </FormBlock>
 
+          {smsEnabled && <fieldset className="card-body stack"><legend>Remise au prestataire SMS</legend>
+            <label className="field">Prestataire de la filiale<input maxLength={100} value={form.sms_provider ?? ""} onChange={e=>setForm({...form,sms_provider:e.target.value})}/></label>
+            <label className="field">Référence de la politique de contact<input maxLength={120} value={form.sms_policy ?? ""} onChange={e=>setForm({...form,sms_policy:e.target.value})}/></label>
+            <label><input type="checkbox" checked={form.sms_consent_required!==false} onChange={e=>setForm({...form,sms_consent_required:e.target.checked})}/> Exiger un accord explicite sur le numéro du client</label>
+          </fieldset>}
           <FormBlock
             icon={<Send size={16} />}
             title="Tester l’envoi"
@@ -800,6 +815,8 @@ export function AdminNotificationsPage() {
                         value={l.status}
                         label={l.status_display || l.status}
                       />
+                      {!!l.attempts && <small> · {l.attempts} tentative{l.attempts > 1 ? "s" : ""}</small>}
+                      {l.retry_at && <div>Prochaine tentative · {new Date(l.retry_at).toLocaleString("fr")}</div>}
                     </td>
                   </tr>
                 ))}

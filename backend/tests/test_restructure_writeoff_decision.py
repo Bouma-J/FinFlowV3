@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
+from tests.setup_helpers import book_test_loss, local_write_off_statement
 import pytest
 from django.contrib.auth import get_user_model
 from rest_framework.test import APIClient
@@ -88,6 +89,7 @@ def _loan(tenant, product, client_obj, *, ref, days=40, principal="12000"):
 def test_propose_from_loan_keeps_schedule(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         loan = _loan(tenant_a, product_a, client_a, ref="RST-LOAN")
+        local_write_off_statement(loan)
         record = propose_restructure(
             loan,
             new_duration_months=24,
@@ -110,6 +112,7 @@ def test_approve_does_not_mutate_schedule(tenant_a, product_a, client_a):
         ca = _role_user(tenant_a, "ca_rst", CHARGE_AFFAIRE_ROLE_NAME)
         chef = _role_user(tenant_a, "chef_rst", CHEF_AGENCE_ROLE_NAME)
         loan = _loan(tenant_a, product_a, client_a, ref="RST-APP")
+        local_write_off_statement(loan)
         record = propose_restructure(
             loan,
             new_duration_months=18,
@@ -133,6 +136,7 @@ def test_same_user_cannot_approve_own_request(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         chef = _role_user(tenant_a, "chef_sod", CHEF_AGENCE_ROLE_NAME)
         loan = _loan(tenant_a, product_a, client_a, ref="RST-SOD")
+        local_write_off_statement(loan)
         record = propose_restructure(
             loan,
             new_duration_months=18,
@@ -148,6 +152,7 @@ def test_api_loan_propose_and_chef_approve(tenant_a, product_a, client_a):
         ca = _role_user(tenant_a, "ca_api", CHARGE_AFFAIRE_ROLE_NAME)
         chef = _role_user(tenant_a, "chef_api", CHEF_AGENCE_ROLE_NAME)
         loan = _loan(tenant_a, product_a, client_a, ref="RST-API")
+        local_write_off_statement(loan)
 
     ca_api = _api(ca, tenant_a)
     preview = ca_api.post(
@@ -198,11 +203,12 @@ def test_api_write_off_second_look(tenant_a, product_a, client_a):
         ca = _role_user(tenant_a, "ca_wo", CHARGE_AFFAIRE_ROLE_NAME)
         chef = _role_user(tenant_a, "chef_wo", CHEF_AGENCE_ROLE_NAME)
         loan = _loan(tenant_a, product_a, client_a, ref="WO-API", days=20)
+        local_write_off_statement(loan)
         loan.application.created_by = ca
         loan.application.save(update_fields=["created_by"])
         case = refresh_loan_overdue(
             loan,
-            cbs_status={"days_overdue": 20, "overdue_amount": "12000"},
+            cbs_status={"currency": "XOF", "days_overdue": 20, "overdue_amount": "12000"},
         )
 
     ca_api = _api(ca, tenant_a)
@@ -231,9 +237,13 @@ def test_api_write_off_second_look(tenant_a, product_a, client_a):
         format="json",
     )
     assert ok.status_code == 200, ok.content
-    assert ok.data["status"] == "APPLIED"
+    assert ok.data["status"] == "AUTHORIZED"
 
     with tenant_context(tenant_a.id):
+        loan.refresh_from_db()
+        case.refresh_from_db()
+        assert loan.status == Loan.Status.ACTIVE
+        book_test_loss(WriteOff.objects.get(pk=wo["id"]))
         loan.refresh_from_db()
         case.refresh_from_db()
         assert loan.status == Loan.Status.DEFAULTED
@@ -247,8 +257,9 @@ def test_reject_write_off_leaves_loan_active(tenant_a, product_a, client_a):
         loan = _loan(tenant_a, product_a, client_a, ref="WO-REJ", days=20)
         case = refresh_loan_overdue(
             loan,
-            cbs_status={"days_overdue": 20, "overdue_amount": "12000"},
+            cbs_status={"currency": "XOF", "days_overdue": 20, "overdue_amount": "12000"},
         )
+        local_write_off_statement(loan)
         record = propose_write_off(case, reason="Proposition perte", user=ca)
         from apps.collections.services import reject_write_off
 
@@ -265,6 +276,7 @@ def test_loan_origin_restructure_visible_on_collection_case(
 ):
     with tenant_context(tenant_a.id):
         loan = _loan(tenant_a, product_a, client_a, ref="RST-VIS")
+        local_write_off_statement(loan)
         record = propose_restructure(
             loan,
             new_duration_months=24,
@@ -275,7 +287,7 @@ def test_loan_origin_restructure_visible_on_collection_case(
         assert record.case_id is None
         case = refresh_loan_overdue(
             loan,
-            cbs_status={"days_overdue": 40, "overdue_amount": "12000"},
+            cbs_status={"currency": "XOF", "days_overdue": 40, "overdue_amount": "12000"},
         )
         record.refresh_from_db()
         assert record.case_id == case.id

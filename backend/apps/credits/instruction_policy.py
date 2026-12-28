@@ -64,6 +64,8 @@ def _coverage_ok(application) -> bool | None:
     summary = build_collateral_summary(
         application, AnalysisThreshold.for_application(application)
     )
+    if summary.get("incompatible_currency"):
+        return False
     ok = summary.get("guarantee_ok")
     if ok is None:
         return None
@@ -213,6 +215,7 @@ def build_readiness(application) -> dict:
 
     if product and getattr(product, "requires_guarantee", False):
         has_g = application.guarantees.filter(
+            valuation_currency=application.currency,
             status__in=(Guarantee.Status.ACTIVE, Guarantee.Status.PENDING)
         ).exists()
         has_s = SuretyEngagement.objects.filter(
@@ -442,6 +445,9 @@ def assert_policy_submit_gates(application):
 
 def assert_coverage_for_approval(application):
     """Bloque l'approbation finale si la politique l'exige."""
+    from .collateral import assert_surety_limits
+
+    assert_surety_limits(application)
     if not application.client.is_active:
         raise WorkflowError("Le client est inactif. L’approbation du nouveau crédit est suspendue.")
     from .exposure import assert_exposure

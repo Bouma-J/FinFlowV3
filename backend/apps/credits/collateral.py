@@ -75,6 +75,20 @@ def retained_value(guarantee, thresholds) -> Decimal:
     return collateral_valuation(guarantee, thresholds)[3]
 
 
+def assert_surety_limits(application):
+    from apps.sureties.models import Surety
+    from apps.workflow.services import WorkflowError
+
+    sureties = Surety.all_tenants.filter(
+        tenant_id=application.tenant_id, commitment_ceiling__gt=0,
+        engagements__application=application, engagements__status__in=["ACTIVE", "CALLED"],
+    ).distinct()
+    for surety in sureties:
+        error = surety.exposure_error(surety.committed_by_currency(), currency=application.currency)
+        if error:
+            raise WorkflowError(f"Caution {surety.display_name} : {error}")
+
+
 def build_collateral_summary(application, thresholds=None) -> dict:
     """
     Synthèse pour l'analyse d'octroi.
@@ -99,7 +113,7 @@ def build_collateral_summary(application, thresholds=None) -> dict:
                 Guarantee.Status.REALIZED,
                 Guarantee.Status.TRANSFERRED,
             )
-        ).select_related("surety", "client")
+        ).exclude(guarantee_type=Guarantee.GuaranteeType.DATION).select_related("surety", "client")
     )
     guarantees = [g for g in attached if g.status == Guarantee.Status.ACTIVE]
     pending = [g for g in attached if g.status == Guarantee.Status.PENDING]
@@ -109,12 +123,19 @@ def build_collateral_summary(application, thresholds=None) -> dict:
     gross_known = True
     alerts = []
 
+    incompatible_currency = False
     for g in guarantees:
         gross, priority, costs, retained, issue = collateral_valuation(g, thresholds)
+        currency_matches = bool(g.valuation_currency and g.valuation_currency == application.currency)
+        if not currency_matches:
+            incompatible_currency = True
+            issue = f"devise du bien {g.valuation_currency or 'inconnue'} incompatible avec {application.currency}"
+            retained = Decimal("0")
         if issue:
             gross_known = False
             alerts.append(f"Garantie {g.reference or g.pk} : {issue}. Couverture retenue nulle en attente de précision.")
-        total_gross += gross
+        if currency_matches:
+            total_gross += gross
         total_retained += retained
         if gross <= 0:
             alerts.append(
@@ -151,6 +172,7 @@ def build_collateral_summary(application, thresholds=None) -> dict:
             {
                 "id": str(g.id),
                 "reference": g.reference or "",
+                "valuation_currency": g.valuation_currency,
                 "guarantee_type": g.guarantee_type,
                 "guarantee_type_display": g.get_guarantee_type_display(),
                 "pledge_category": g.pledge_category or "",
@@ -171,7 +193,7 @@ def build_collateral_summary(application, thresholds=None) -> dict:
 
     coverage = None
     gap = None
-    if amount_dec > 0:
+    if amount_dec > 0 and not incompatible_currency:
         coverage = (total_retained / amount_dec * Decimal("100")).quantize(
             Decimal("0.01")
         )
@@ -197,15 +219,20 @@ def build_collateral_summary(application, thresholds=None) -> dict:
         eng_amt = _dec(eng.amount)
         surety_total += eng_amt
         surety = eng.surety
-        total_committed = _dec(surety.total_committed)
-        ceiling = _dec(getattr(surety, "commitment_ceiling", 0))
+        totals = surety.committed_by_currency()
+        total_committed = totals.get(application.currency, Decimal("0"))
+        ceiling = surety.ceiling_limits().get(application.currency, surety.commitment_ceiling)
         if ceiling <= 0:
             alerts.append(
                 f"Caution {surety.display_name if surety else eng.pk} : "
                 "plafond d'engagement ouvert (0)."
             )
+        error = surety.exposure_error(totals, currency=application.currency)
+        if error:
+            alerts.append(f"Caution {surety.display_name} : {error}")
         income = _optional_dec(getattr(surety, "estimated_income", None)) if surety else None
-        if income is not None:
+        # These historical household income fields are entered in XOF.
+        if income is not None and application.currency == "XOF" and not (totals.keys() - {"XOF"}):
             charges = _optional_dec(getattr(surety, "monthly_charges", None))
             payments = _optional_dec(getattr(surety, "existing_monthly_payments", None))
             if charges is not None or payments is not None:
@@ -225,9 +252,10 @@ def build_collateral_summary(application, thresholds=None) -> dict:
                 "surety_name": surety.display_name if surety else "",
                 "surety_type": getattr(surety, "surety_type", "") if surety else "",
                 "amount": str(eng_amt),
-                "ceiling": str(ceiling) if surety else "0",
+                "ceiling": str(ceiling),
+                "ceiling_currency": application.currency if application.currency in surety.ceiling_limits() else surety.ceiling_currency,
                 "total_committed": str(total_committed),
-                "available_ceiling": str(ceiling - total_committed) if ceiling > 0 else None,
+                "available_ceiling": str(ceiling - total_committed) if ceiling > 0 and not error else None,
                 "signed_date": (
                     eng.signed_date.isoformat() if eng.signed_date else None
                 ),
@@ -267,7 +295,8 @@ def build_collateral_summary(application, thresholds=None) -> dict:
             str((total_gross / amount_dec * 100).quantize(Decimal("0.01")))
             if gross_known and amount_dec > 0 else None
         ),
-        "guarantees_retained_total": str(total_retained),
+        "guarantees_retained_total": None if incompatible_currency else str(total_retained),
+        "incompatible_currency": incompatible_currency,
         "guarantee_coverage_pct": str(coverage) if coverage is not None else None,
         "guarantee_gap": str(gap) if gap is not None else None,
         "min_guarantee_coverage": str(min_cov),

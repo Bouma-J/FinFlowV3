@@ -1,3 +1,4 @@
+import { formatSuretyCeiling, formatSuretyCommitted, formatSuretyAvailable } from "@/components/suretyAmounts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, HandCoins, Plus, Search, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
@@ -7,7 +8,7 @@ import { api } from "@/api/client";
 import type { CreditApplication, Surety } from "@/api/types";
 import { SuretyAutocomplete } from "@/components/SuretyAutocomplete";
 import { SuretyForm } from "@/components/SuretyForm";
-import { Card, ErrorState, PageHeader, Spinner, formatMoney } from "@/components/ui";
+import { Card, ErrorState, PageHeader, Spinner } from "@/components/ui";
 import { apiErrorMessage } from "@/utils/apiError";
 
 export function SuretyEngagementAddPage() {
@@ -64,8 +65,16 @@ export function SuretyEngagementAddPage() {
       />
     );
 
+  const capped = selectedSurety != null && Number(selectedSurety.commitment_ceiling) > 0;
+  const covered = selectedSurety?.ceiling_currency === app.currency
+    || selectedSurety?.additional_ceilings?.[app.currency] != null;
+  const ceilingIssue = capped && !covered
+    ? `Aucun plafond confirmé pour ce dossier en ${app.currency}.`
+    : capped && selectedSurety.available_ceiling == null ? "Rapprochez les engagements existants de cette caution." : "";
+
   function submit(e: FormEvent) {
     e.preventDefault();
+    if (ceilingIssue) return;
     if (!surety) {
       setError("Veuillez sélectionner ou créer une caution.");
       return;
@@ -100,7 +109,7 @@ export function SuretyEngagementAddPage() {
               sélectionnée pour l&apos;engagement.
             </span>
           </div>
-          <SuretyForm
+          <SuretyForm defaultCurrency={app.currency}
             onSuccess={(s) => {
               setSurety(s.id);
               setSuretyLabel(s.display_name);
@@ -174,15 +183,15 @@ export function SuretyEngagementAddPage() {
               <dl className="def-list two" style={{ marginTop: 14 }}>
                 <div>
                   <dt>Plafond</dt>
-                  <dd>{Number(selectedSurety.commitment_ceiling) === 0 ? "Non fixé" : formatMoney(selectedSurety.commitment_ceiling)}</dd>
+                  <dd>{formatSuretyCeiling(selectedSurety)}</dd>
                 </div>
                 <div>
                   <dt>Déjà engagé</dt>
-                  <dd>{formatMoney(selectedSurety.total_committed)}</dd>
+                  <dd>{formatSuretyCommitted(selectedSurety)}</dd>
                 </div>
                 <div>
                   <dt>Disponible</dt>
-                  <dd>{selectedSurety.available_ceiling == null ? "Sans plafond" : formatMoney(selectedSurety.available_ceiling)}</dd>
+                  <dd>{formatSuretyAvailable(selectedSurety)}</dd>
                 </div>
               </dl>
             )}
@@ -199,7 +208,7 @@ export function SuretyEngagementAddPage() {
               <div className="form-grid two-col">
                 <label className="field">
                   <span>
-                    Montant engagé (XOF) <em className="req"> *</em>
+                    Montant engagé ({app.currency}) <em className="req"> *</em>
                   </span>
                   <input
                     type="number"
@@ -239,6 +248,7 @@ export function SuretyEngagementAddPage() {
             </Card>
           )}
 
+          {ceilingIssue && <p className="notice-info">{ceilingIssue}</p>}
           {error && <div className="form-error">{error}</div>}
           <div className="page-actions">
             <Link className="btn btn-ghost" to={`/dossiers/${id}`}>
@@ -246,7 +256,7 @@ export function SuretyEngagementAddPage() {
             </Link>
             <button
               className="btn btn-primary"
-              disabled={mutation.isPending || !surety}
+              disabled={mutation.isPending || !surety || Boolean(ceilingIssue)}
             >
               {mutation.isPending ? "Enregistrement…" : "Rattacher la caution"}
             </button>

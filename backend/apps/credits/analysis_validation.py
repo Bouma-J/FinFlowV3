@@ -145,6 +145,8 @@ def assert_analysis_ready_for_submission(application):
             "Rapprochez le résultat net lu sur le dernier état avec le résultat recalculé avant soumission."
         )
     goods_closed = informal_service_without_goods(application, reference.analysis_details)
+    if detailed.get("debt_service_reconciled", True) is None or reference.existing_debt_monthly is None:
+        raise WorkflowError("Justifiez le service des dettes existantes. Une échéance inconnue rend la capacité indéterminée. Pour un différé, précisez le justificatif et la prochaine échéance.")
     if detailed.get("debt_service_reconciled") is False:
         raise WorkflowError(
             "Rapprochez les mensualités des engagements détaillés avec le total consolidé avant soumission."
@@ -179,6 +181,7 @@ def assert_analysis_ready_for_submission(application):
     product = application.product
     if product and getattr(product, "requires_guarantee", False):
         has_g = application.guarantees.filter(
+            valuation_currency=application.currency,
             status__in=(Guarantee.Status.ACTIVE, Guarantee.Status.PENDING)
         ).exists()
         has_s = SuretyEngagement.objects.filter(
@@ -212,6 +215,15 @@ def capacity_blocks_submission(application, reference):
     )
     if not metrics["installment_known"]:
         return "L'échéancier du crédit est incalculable. Vérifiez les conditions du prêt avant la soumission."
+    if metrics.get("external_calendar_complete") is False:
+        return "Inscrivez chaque échéance externe différée dans le service des dettes du plan de trésorerie au mois correspondant."
+    if metrics.get("debt_service_known") is False:
+        return "Le service des dettes existantes doit être complet et rapproché pour évaluer la capacité."
+    if metrics.get("external_service_unverified_rows"):
+        rows = ", ".join(str(i) for i in metrics["external_service_unverified_rows"])
+        return f"Indiquez la référence du justificatif de service de la dette pour les engagements externes suivants : {rows}."
+    if "external_calendar_funded" in metrics and metrics["external_calendar_funded"] is not True:
+        return "Rapprochez les échéances du plan et justifiez une trésorerie suffisante pour les règlements externes différés."
     calendar_required = (
         reference.uses_campaign or reference.uses_creation
         or application.purpose_type in {"EQUIPMENT", "REAL_ESTATE"}

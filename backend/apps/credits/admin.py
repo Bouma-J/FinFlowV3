@@ -52,6 +52,12 @@ class CreditApplicationAdmin(admin.ModelAdmin):
     readonly_fields = ["reference", "last_due_date"]
     inlines = [FinancialAnalysisInline, StockPhotoInline, ExternalBankAccountInline, CreditDocumentInline]
 
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        if obj and obj.surety_engagements.exists():
+            return [*fields, "currency"]
+        return fields
+
 
 class InstallmentInline(admin.TabularInline):
     model = Installment

@@ -3,6 +3,7 @@ import io
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 from django.db.models import Count, Q
 from django.http import HttpResponse
 from rest_framework import status
@@ -147,6 +148,16 @@ class RepaymentViewSet(TenantScopedViewSet):
     def create(self, request, *args, **kwargs):
         raise ValidationError({"detail": CBS_REPAYMENT_DENIED})
 
+    def perform_update(self, serializer):
+        if hasattr(serializer.instance, "statement_posting"):
+            raise ValidationError("Cet encaissement rapproché est figé dans son relevé.")
+        return super().perform_update(serializer)
+
+    def perform_destroy(self, instance):
+        if hasattr(instance, "statement_posting"):
+            raise ValidationError("Cet encaissement rapproché est figé dans son relevé.")
+        return super().perform_destroy(instance)
+
 
 class CollectionCaseViewSet(TenantScopedViewSet):
     queryset = CollectionCase.objects.select_related(
@@ -163,7 +174,7 @@ class CollectionCaseViewSet(TenantScopedViewSet):
         "actions__updated_by",
         "actions__dialogue_messages",
         "actions__dialogue_messages__created_by",
-        "promises",
+        "promises__allocations",
         "promises__created_by",
         "dialogue_messages",
         "dialogue_messages__created_by",
@@ -204,6 +215,9 @@ class CollectionCaseViewSet(TenantScopedViewSet):
         "set_stage": ["collections.change_collectioncase"],
         "set_next_action_view": ["collections.change_collectioncase"],
         "send_reminder": ["collections.change_collectioncase"],
+        "sms_tracking": ["collections.view_collectioncase"],
+        "sms_consent": ["collections.change_collectioncase"],
+        "sms_delivery": ["collections.change_collectioncase"],
         "refresh_overdue": ["collections.change_collectioncase"],
         "import_cbs_portfolio": ["collections.view_collectioncase"],
         "restructure": ["collections.add_loanrestructure"],
@@ -597,7 +611,7 @@ class CollectionCaseViewSet(TenantScopedViewSet):
 
     @action(detail=True, methods=["post"], url_path="send-reminder")
     def send_reminder(self, request, pk=None):
-        """Envoie immédiatement une relance EMAIL ou SMS (force)."""
+        """Envoi de courriel ou préparation du bordereau SMS."""
         case = self.get_object()
         require_case_operate(request.user, case)
         serializer = CaseReminderSerializer(data=request.data)
@@ -606,6 +620,7 @@ class CollectionCaseViewSet(TenantScopedViewSet):
             case,
             channel=serializer.validated_data["channel"],
             force=True,
+            user=request.user,
         )
         case.refresh_from_db()
         return Response({
@@ -614,6 +629,39 @@ class CollectionCaseViewSet(TenantScopedViewSet):
                 case, context={"request": request}
             ).data,
         })
+
+    @action(detail=True, methods=["get"], url_path="sms-tracking")
+    def sms_tracking(self, request, pk=None):
+        from apps.notifications.sms import SmsContactChoice, details, mask, phone_number
+        case = self.get_object()
+        client = case.loan.application.client
+        phone = phone_number(client)
+        choice = SmsContactChoice.objects.filter(client=client, phone=phone).first()
+        rows = self.paginate_queryset(case.sms_dispatches.select_related("log").all())
+        page = self.get_paginated_response([details(row) for row in rows])
+        page.data.update(phone=mask(phone), choice={"granted":choice.granted, "reference":choice.reference} if choice else None)
+        return page
+
+    @action(detail=True, methods=["post"], url_path="sms-consent")
+    def sms_consent(self, request, pk=None):
+        from apps.notifications.sms import ContactInput, record_choice
+        case = self.get_object()
+        require_case_operate(request.user, case)
+        form = ContactInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        record_choice(case, request.user, form.validated_data)
+        return Response({"registered":True})
+
+    @action(detail=True, methods=["post"], url_path="sms-delivery")
+    def sms_delivery(self, request, pk=None):
+        from apps.notifications.sms import ReceiptInput, record_receipt
+        case = self.get_object()
+        form = ReceiptInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        receipt_only = form.validated_data["state"] in {"ACCEPTED", "DELIVERED", "AMBIGUOUS", "REJECTED", "CANCEL"}
+        if not (case.stage == "CLOSED" and receipt_only and request.user.has_perm("notifications.change_smsdispatch")):
+            require_case_operate(request.user, case)
+        return Response(record_receipt(case, request.user, form.validated_data))
 
     @action(detail=True, methods=["post", "put", "patch"], url_path="litigation")
     def litigation(self, request, pk=None):
@@ -801,12 +849,23 @@ class CollectionActionViewSet(TenantScopedViewSet):
 
 
 class PaymentPromiseViewSet(TenantScopedViewSet):
-    queryset = PaymentPromise.objects.select_related("case", "created_by").all()
+    queryset = PaymentPromise.objects.select_related("case", "created_by").prefetch_related("allocations")
     serializer_class = PaymentPromiseSerializer
     filterset_fields = ["case", "status"]
 
     def get_queryset(self):
-        return filter_qs_by_visible_case(super().get_queryset(), self.request.user)
+        qs = filter_qs_by_visible_case(super().get_queryset(), self.request.user)
+        if self.action in ("update", "partial_update", "destroy"):
+            return qs.select_for_update(of=("self",))
+        return qs
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        return super().destroy(request, *args, **kwargs)
 
     def perform_create(self, serializer):
         case = serializer.validated_data["case"]
@@ -819,6 +878,8 @@ class PaymentPromiseViewSet(TenantScopedViewSet):
 
     def perform_destroy(self, instance):
         require_authored_edit(self.request.user, instance)
+        if instance.allocations.exists():
+            raise ValidationError("Cette promesse conserve des règlements imputés.")
         super().perform_destroy(instance)
 
 
@@ -1170,7 +1231,31 @@ def _decision_error(exc):
     raise ValidationError({"detail": str(exc)}) from exc
 
 
-class LoanRestructureViewSet(TenantScopedViewSet):
+class PostingActions:
+    @action(detail=True, methods=["get"], url_path="posting-evidence")
+    def posting_evidence(self, request, pk=None):
+        from .financial_postings import available_evidence
+        docs = available_evidence(self.get_object(), request.user).order_by("-created_at")
+        page = self.paginate_queryset(docs.values("id", "name", "version"))
+        return self.get_paginated_response(page)
+
+    def _post_entry(self, request, kind):
+        from .financial_postings import reconcile_posting
+        from .serializers import PostingInputSerializer
+        record = self.get_object()
+        require_loan_financial_ops(record.loan, user=request.user)
+        form = PostingInputSerializer(data=request.data)
+        form.is_valid(raise_exception=True)
+        if kind == "RESTRUCTURE" and not form.validated_data["terms_matched"]:
+            raise ValidationError("Confirmez le rapprochement de l’avenant et des échéances avec la pièce.")
+        try:
+            record = reconcile_posting(record, kind, user=request.user, data=form.validated_data)
+        except ValueError as exc:
+            _decision_error(exc)
+        return Response(self.get_serializer(record).data)
+
+
+class LoanRestructureViewSet(PostingActions, TenantScopedViewSet):
     queryset = LoanRestructure.objects.select_related(
         "loan", "case", "requested_by", "applied_by"
     ).all()
@@ -1180,6 +1265,8 @@ class LoanRestructureViewSet(TenantScopedViewSet):
         "approve": ["collections.change_loanrestructure"],
         "reject": ["collections.change_loanrestructure"],
         "cancel": [],
+        "confirm": ["collections.reconcile_financialposting", "documents.view_document"],
+        "posting_evidence": ["collections.reconcile_financialposting", "documents.view_document"],
     }
 
     def get_queryset(self):
@@ -1190,6 +1277,10 @@ class LoanRestructureViewSet(TenantScopedViewSet):
 
     def _record(self):
         return self.get_object()
+
+    @action(detail=True, methods=["post"])
+    def confirm(self, request, pk=None):
+        return self._post_entry(request, "RESTRUCTURE")
 
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
@@ -1224,22 +1315,30 @@ class LoanRestructureViewSet(TenantScopedViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         try:
-            record = cancel_restructure(self._record(), user=request.user)
+            form = DecisionCommentSerializer(data=request.data or {})
+            form.is_valid(raise_exception=True)
+            record = cancel_restructure(self._record(), user=request.user, reason=form.validated_data.get("comment", ""))
         except ValueError as exc:
             _decision_error(exc)
         return Response(LoanRestructureSerializer(record).data)
 
 
-class WriteOffViewSet(TenantScopedViewSet):
+class WriteOffViewSet(PostingActions, TenantScopedViewSet):
     queryset = WriteOff.objects.select_related(
         "loan", "case", "requested_by", "approved_by"
     ).all()
     serializer_class = WriteOffSerializer
     http_method_names = ["get", "post", "head", "options"]
     action_perms = {
+        "release": ["collections.add_writeoffrelease", "documents.view_document"],
+        "review_release": ["collections.authorize_writeoffrelease", "documents.view_document"],
+        "release_evidence": ["collections.add_writeoffrelease", "documents.view_document"],
+        "recover": ["collections.reconcile_financialposting", "documents.view_document"],
         "approve": ["collections.change_writeoff"],
         "reject": ["collections.change_writeoff"],
         "cancel": [],
+        "confirm": ["collections.reconcile_financialposting", "documents.view_document"],
+        "posting_evidence": ["collections.reconcile_financialposting", "documents.view_document"],
     }
 
     def get_queryset(self):
@@ -1250,6 +1349,46 @@ class WriteOffViewSet(TenantScopedViewSet):
 
     def _record(self):
         return self.get_object()
+
+    @action(detail=True, methods=["post"])
+    def confirm(self, request, pk=None):
+        return self._post_entry(request, "LOSS")
+
+    @action(detail=True, methods=["post"])
+    def recover(self, request, pk=None):
+        return self._post_entry(request, "RECOVERY")
+
+    @action(detail=True, methods=["get"], url_path="release-evidence")
+    def release_evidence(self, request, pk=None):
+        from .financial_postings import available_evidence
+        docs = available_evidence(self.get_object(), request.user).filter(category__code="REMISE_CREANCE").order_by("-created_at")
+        return self.get_paginated_response(self.paginate_queryset(docs.values("id","name","version")))
+
+    @action(detail=True, methods=["post"])
+    def release(self, request, pk=None):
+        from .legal_releases import ActInput, ActSummary, submit_release
+        loss = self.get_object()
+        require_loan_financial_ops(loss.loan, user=request.user)
+        form = ActInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        try:
+            act, created = submit_release(loss, request.user, form.validated_data)
+        except ValueError as exc:
+            _decision_error(exc)
+        return Response(ActSummary(act).data, status=201 if created else 200)
+
+    @action(detail=True, methods=["post"], url_path="review-release")
+    def review_release(self, request, pk=None):
+        from .legal_releases import ActSummary, ReviewInput, review_release
+        loss = self.get_object()
+        require_loan_financial_ops(loss.loan, user=request.user)
+        form = ReviewInput(data=request.data)
+        form.is_valid(raise_exception=True)
+        try:
+            act = review_release(loss, request.user, form.validated_data)
+        except ValueError as exc:
+            _decision_error(exc)
+        return Response(ActSummary(act).data)
 
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
@@ -1284,7 +1423,9 @@ class WriteOffViewSet(TenantScopedViewSet):
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         try:
-            record = cancel_write_off(self._record(), user=request.user)
+            form = DecisionCommentSerializer(data=request.data or {})
+            form.is_valid(raise_exception=True)
+            record = cancel_write_off(self._record(), user=request.user, reason=form.validated_data.get("comment", ""))
         except ValueError as exc:
             _decision_error(exc)
         return Response(WriteOffSerializer(record).data)

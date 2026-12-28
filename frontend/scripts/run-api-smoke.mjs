@@ -167,10 +167,17 @@ try {
 
   isolatedDirectory = await mkdtemp(join(tmpdir(), "finflow-api-smoke-"));
   const sqliteFile = join(isolatedDirectory, "finflow.sqlite3");
+  const postgresUrl = process.env.FINFLOW_SMOKE_POSTGRES_URL;
+  if (postgresUrl) {
+    const target = new URL(postgresUrl);
+    if (!["postgresql:", "postgres:"].includes(target.protocol) || !/^\/finflow_smoke_[a-z0-9_]+$/.test(target.pathname)) {
+      throw new Error("Indiquez une base PostgreSQL dédiée de nom finflow_smoke_… pour le jeu de recette.");
+    }
+  }
   const mailbox = join(isolatedDirectory, "mail");
   const backendEnv = {
     ...process.env,
-    DATABASE_URL: sqliteUrl(sqliteFile),
+    DATABASE_URL: postgresUrl || sqliteUrl(sqliteFile),
     DJANGO_SETTINGS_MODULE: "config.settings.dev",
     DJANGO_SECRET_KEY: randomBytes(48).toString("base64url"),
     DJANGO_ALLOWED_HOSTS: "127.0.0.1,localhost",
@@ -180,7 +187,12 @@ try {
     PYTHONUTF8: "1",
   };
 
-  console.log("Migrations de la base SQLite temporaire…");
+  if (postgresUrl) {
+    await runCommand(python, ["manage.py", "shell", "-c",
+      "from django.db import connection; import sys; sys.exit('La base de recette doit être vide.') if connection.introspection.table_names() else None"],
+      {cwd:backendRoot, env:backendEnv}, "Vérification de la base de recette");
+  }
+  console.log(postgresUrl ? "Migrations de la base PostgreSQL de recette…" : "Migrations de la base SQLite temporaire…");
   await runCommand(python, ["manage.py", "migrate", "--noinput"], { cwd: backendRoot, env: backendEnv }, "Les migrations");
   console.log("Création du jeu de démonstration simulé…");
   await runCommand(
@@ -252,7 +264,7 @@ try {
       failed = true;
       console.error(error instanceof Error ? error.message : error);
     });
-    if (!failed) console.log("Base et artefacts temporaires supprimés.");
+    if (!failed) console.log("Fichiers de travail temporaires supprimés.");
   }
 }
 

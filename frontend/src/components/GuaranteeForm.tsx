@@ -292,6 +292,7 @@ export interface GuaranteeFormProps {
   applicationId?: string;
   /** Montant du prêt pour le calcul du ratio LTV. */
   loanAmount?: number;
+  loanCurrency?: string;
   /** Lien de retour / annulation. */
   backTo: string;
   onSaved: () => void;
@@ -308,6 +309,7 @@ export function GuaranteeForm({
   clientId,
   applicationId,
   loanAmount = 0,
+  loanCurrency,
   backTo,
   onSaved,
   initialSuretyId = "",
@@ -334,6 +336,7 @@ export function GuaranteeForm({
     ...initText(initial),
     ...(draft?.text ?? {}),
   }));
+  const [unit, setUnit] = useState(initial ? initial.valuation_currency || "" : loanCurrency || "XOF");
   const [files, setFiles] = useState<FileState>(emptyFiles());
   const [photos, setPhotos] = useState<File[]>([]);
   const [jewelry, setJewelry] = useState<JewelryItem[]>(() =>
@@ -351,15 +354,16 @@ export function GuaranteeForm({
 
   const ltv = useMemo(() => {
     const v = Number(text.value_to_consider);
-    if (!v || !loanAmount) return null;
+    if (!v || !loanAmount || unit !== loanCurrency) return null;
     return v / loanAmount;
-  }, [text.value_to_consider, loanAmount]);
+  }, [text.value_to_consider, loanAmount, unit, loanCurrency]);
 
   const mutation = useMutation({
     mutationFn: async (acceptExisting?: boolean) => {
       const fd = new FormData();
       if (acceptExisting) fd.append("accept_existing", "true");
       fd.append("guarantee_type", gType);
+      fd.append("valuation_currency", unit);
       if (gType === "PLEDGE") fd.append("pledge_category", pledgeCat);
       fd.append("is_insured", isInsured ? "true" : "false");
       fd.append("belongs_to_applicant", belongsToApplicant ? "true" : "false");
@@ -664,6 +668,11 @@ export function GuaranteeForm({
           })}
         </div>
         <div className="form-grid two-col" style={{ marginTop: 16 }}>
+          <label className="field">
+            <span>Devise de tous les montants de la garantie</span>
+            <input required pattern="[A-Z]{3}" maxLength={3} value={unit} readOnly={Boolean(initial?.valuation_currency)}
+              onChange={(e) => setUnit(e.target.value.toUpperCase())} aria-label="Devise de la garantie" />
+          </label>
           <Text label="Référence (optionnel)" value={text.reference} onChange={set("reference")} />
         </div>
       </Card>
@@ -960,7 +969,7 @@ function MortgageSection({
           />
           <Text label="Adresse du bien" value={text.address} onChange={set("address")} />
           <Text
-            label="Valeur expertisée (XOF) *"
+            label="Valeur expertisée *"
             type="number"
             value={text.expertise_value}
             onChange={set("expertise_value")}
@@ -986,7 +995,7 @@ function MortgageSection({
             value={text.expertise_reference}
             onChange={set("expertise_reference")}
           />
-          <Text label="Valeur à considérer (XOF)" type="number" value={text.value_to_consider} onChange={set("value_to_consider")} />
+          <Text label="Valeur à considérer" type="number" value={text.value_to_consider} onChange={set("value_to_consider")} />
           <label className="field">
             <span>Valeur à considérer / montant du crédit</span>
             <input
@@ -1065,8 +1074,8 @@ function VehicleSection({
           <Text label="Puissance" value={text.power} onChange={set("power")} />
           <Text label="Année de 1re mise en circulation" type="number" value={text.first_registration_year} onChange={set("first_registration_year")} />
           <Text label="Date d'acquisition" type="date" value={text.acquisition_date} onChange={set("acquisition_date")} />
-          <Text label="Valeur d'acquisition (XOF)" type="number" value={text.acquisition_value} onChange={set("acquisition_value")} />
-          <Text label="Valeur estimée à la revente (XOF)" type="number" value={text.resale_value} onChange={set("resale_value")} />
+          <Text label="Valeur d'acquisition" type="number" value={text.acquisition_value} onChange={set("acquisition_value")} />
+          <Text label="Valeur estimée à la revente" type="number" value={text.resale_value} onChange={set("resale_value")} />
           <Text label="Date d'estimation" type="date" value={text.estimation_date} onChange={set("estimation_date")} />
           <InsuranceFields text={text} set={set} isInsured={isInsured} setIsInsured={setIsInsured} />
         </div>
@@ -1115,7 +1124,7 @@ function VehicleSection({
       >
         <div className="form-grid two-col">
           <Text
-            label="Valeur expertisée (XOF) *"
+            label="Valeur expertisée *"
             type="number"
             value={text.expertise_value}
             onChange={set("expertise_value")}
@@ -1215,11 +1224,11 @@ function ValuableSection({
           <textarea rows={2} value={text.description} onChange={(e) => set("description")(e.target.value)} />
         </label>
         <div className="form-grid two-col">
-          <Text label="Valeur estimée (XOF)" type="number" value={text.expertise_value} onChange={set("expertise_value")} />
+          <Text label="Valeur estimée" type="number" value={text.expertise_value} onChange={set("expertise_value")} />
           <Text label="Date d'expertise" type="date" value={text.expertise_date} onChange={set("expertise_date")} />
           <Text label="Cabinet d'expertise" value={text.expertise_firm} onChange={set("expertise_firm")} />
           <Text label="Nom de l'expert" value={text.expert_name} onChange={set("expert_name")} />
-          <Text label="Cours actuel de la matière première (XOF)" type="number" value={text.raw_material_price} onChange={set("raw_material_price")} />
+          <Text label="Cours actuel de la matière première" type="number" value={text.raw_material_price} onChange={set("raw_material_price")} />
         </div>
       </Card>
 
@@ -1315,7 +1324,7 @@ function FinancialSection({
         <div className="form-grid two-col">
           <Select label="Type" value={text.financial_type} onChange={set("financial_type")} options={FINANCIAL_TYPES} />
           <Text label="Numéro de compte" value={text.account_number} onChange={set("account_number")} />
-          <Text label="Solde (XOF)" type="number" value={text.balance} onChange={set("balance")} />
+          <Text label="Solde" type="number" value={text.balance} onChange={set("balance")} />
           <Text label="Taux de rémunération (%)" type="number" value={text.remuneration_rate} onChange={set("remuneration_rate")} />
           {isDAT && (
             <Text label="Date d'échéance du dépôt" type="date" value={text.deposit_maturity_date} onChange={set("deposit_maturity_date")} />

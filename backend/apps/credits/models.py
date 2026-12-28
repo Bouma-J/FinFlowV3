@@ -1,10 +1,12 @@
 """Dossiers de crédit et cycle de vie associé."""
 import math
 from .exposure_models import BorrowerGroup, CreditExposureObservation  # noqa: F401
+from .local_statement_models import LocalLoanStatement  # noqa: F401
 from dateutil.relativedelta import relativedelta
 from datetime import timedelta
 from decimal import Decimal
 
+from django.conf import settings
 from django.contrib.contenttypes.fields import GenericRelation
 from django.core.validators import MinValueValidator
 from django.db import models, transaction
@@ -1467,7 +1469,7 @@ class FinancialAnalysis(TenantScopedModel, AuthoredModel):
     )
     existing_debt_monthly = models.DecimalField(
         "mensualités des crédits en cours (total consolidé)", max_digits=18,
-        decimal_places=2, default=0,
+        decimal_places=2, default=0, null=True, blank=True,
     )
 
     # ------------------------------------------------------------------ #
@@ -2584,3 +2586,17 @@ class Installment(TenantScopedModel):
     @property
     def balance(self):
         return self.total_due - self.amount_paid
+
+class CreditOfferReceipt(TenantScopedModel):
+    """Offre réglementée remise au client et justificatif de réception."""
+    application = models.ForeignKey(CreditApplication, on_delete=models.PROTECT, related_name="offer_receipts")
+    document = models.ForeignKey("documents.Document", on_delete=models.PROTECT, related_name="credit_offer_receipts")
+    version = models.PositiveIntegerField()
+    sha256 = models.CharField(max_length=64)
+    terms = models.JSONField()
+    fingerprint = models.CharField(max_length=64)
+    received_on = models.DateField()
+    recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["application","document","version","fingerprint"], name="unique_credit_offer_receipt")]

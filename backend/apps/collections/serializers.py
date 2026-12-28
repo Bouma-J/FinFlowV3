@@ -173,6 +173,30 @@ class CollectionActionSerializer(CaseRecordSerializer):
 
 
 class PaymentPromiseSerializer(CaseRecordSerializer):
+    paid_amount = serializers.SerializerMethodField()
+    remaining_amount = serializers.SerializerMethodField()
+
+    def get_paid_amount(self, obj):
+        payments = list(obj.allocations.all())
+        if obj.status == PaymentPromise.Status.KEPT and not payments:
+            return None  # Les anciennes décisions ne documentaient pas les règlements.
+        return str(sum((entry.amount for entry in payments), Decimal(0)))
+
+    def get_remaining_amount(self, obj):
+        paid = self.get_paid_amount(obj)
+        return None if paid is None else str(max(Decimal(0), obj.amount - Decimal(paid)))
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if attrs.get("status") == PaymentPromise.Status.KEPT:
+            raise serializers.ValidationError({"status": "Une promesse est honorée par ses règlements confirmés."})
+        if self.instance and self.instance.allocations.exists():
+            if any(key in attrs and attrs[key] != getattr(self.instance, key) for key in ("amount", "promised_date")):
+                raise serializers.ValidationError("Une promesse avec un règlement imputé conserve son montant et sa date.")
+            if self.instance.status == "KEPT" and "status" in attrs:
+                raise serializers.ValidationError("Cette promesse est déjà entièrement honorée.")
+        return attrs
+
     def validate_amount(self, value):
         if value <= 0:
             raise serializers.ValidationError("Une promesse de paiement doit porter sur un montant strictement positif.")
@@ -188,7 +212,7 @@ class PaymentPromiseSerializer(CaseRecordSerializer):
         model = PaymentPromise
         fields = [
             "id", "case", "amount", "promised_date", "status", "status_display",
-            "created_by", "created_by_name", "created_at", "can_edit",
+            "created_by", "created_by_name", "created_at", "can_edit", "paid_amount", "remaining_amount",
         ]
         read_only_fields = [
             "id", "status_display", "created_by", "created_by_name",
@@ -360,6 +384,7 @@ class CollectionCaseListSerializer(serializers.ModelSerializer):
     application_id = serializers.UUIDField(
         source="loan.application_id", read_only=True
     )
+    currency = serializers.CharField(source="loan.application.currency", read_only=True)
     application_reference = serializers.CharField(
         source="loan.application.reference", read_only=True, default=""
     )
@@ -389,7 +414,7 @@ class CollectionCaseListSerializer(serializers.ModelSerializer):
         model = CollectionCase
         fields = [
             "id", "loan", "loan_status", "loan_principal",
-            "application_id", "application_reference", "product_name",
+            "application_id", "application_reference", "product_name", "currency",
             "client_id", "client_name", "agency_name",
             "stage", "stage_display", "par_class", "par_class_display",
             "tranche", "tranche_name", "tranche_owner_kind",
@@ -436,6 +461,8 @@ class CollectionCaseListSerializer(serializers.ModelSerializer):
         return obj.get_next_action_type_display()
 
     def get_next_due_date(self, obj):
+        if obj.loan.status != "ACTIVE":
+            return None
         inst = (
             obj.loan.installments.exclude(status=Installment.Status.PAID)
             .order_by("due_date")
@@ -784,7 +811,27 @@ class LitigationFileWriteSerializer(serializers.Serializer):
 LitigationUpsertSerializer = LitigationFileWriteSerializer
 
 
+class PostingInputSerializer(serializers.Serializer):
+    reference = serializers.CharField(max_length=100)
+    source = serializers.ChoiceField(choices=["CBS", "LEDGER"])
+    value_date = serializers.DateField()
+    amount = serializers.DecimalField(max_digits=18, decimal_places=2, min_value=Decimal("0.01"))
+    currency = serializers.CharField(min_length=3, max_length=3)
+    evidence = serializers.UUIDField()
+    terms_matched = serializers.BooleanField(default=False)
+
+
+class PostingSerializer(serializers.ModelSerializer):
+    class Meta:
+        from .models import CollectionFinancialPosting
+        model = CollectionFinancialPosting
+        fields = ["kind", "source", "reference", "value_date", "currency", "amount", "evidence",
+                  "evidence_version", "evidence_sha256", "reconciled_by", "created_at"]
+        read_only_fields = fields
+
+
 class LoanRestructureSerializer(serializers.ModelSerializer):
+    postings = PostingSerializer(many=True, read_only=True)
     applied_by_name = serializers.SerializerMethodField()
     requested_by_name = serializers.SerializerMethodField()
     status_display = serializers.CharField(source="get_status_display", read_only=True)
@@ -807,7 +854,7 @@ class LoanRestructureSerializer(serializers.ModelSerializer):
             "requested_by", "requested_by_name",
             "applied_by", "applied_by_name",
             "decided_at", "decision_comment",
-            "cbs_note", "created_at",
+            "cbs_note", "postings", "created_at",
         ]
         read_only_fields = fields
 
@@ -824,6 +871,10 @@ class LoanRestructureSerializer(serializers.ModelSerializer):
 
 
 class WriteOffSerializer(serializers.ModelSerializer):
+    from .legal_releases import ActSummary
+    releases = ActSummary(many=True, read_only=True)
+    post_loss = serializers.SerializerMethodField()
+    postings = PostingSerializer(many=True, read_only=True)
     approved_by_name = serializers.SerializerMethodField()
     requested_by_name = serializers.SerializerMethodField()
     status_display = serializers.CharField(source="get_status_display", read_only=True)
@@ -832,7 +883,7 @@ class WriteOffSerializer(serializers.ModelSerializer):
         model = WriteOff
         fields = [
             "id", "loan", "case", "amount", "write_off_date", "reason",
-            "status", "status_display",
+            "status", "status_display", "balance_evidence", "postings", "releases", "post_loss",
             "requested_by", "requested_by_name",
             "approved_by", "approved_by_name",
             "decided_at", "decision_comment", "created_at",
@@ -841,6 +892,11 @@ class WriteOffSerializer(serializers.ModelSerializer):
 
     def get_approved_by_name(self, obj):
         return user_display_name(obj.approved_by)
+
+    def get_post_loss(self, obj):
+        from .legal_releases import post_loss_balance
+        balance = post_loss_balance(obj)
+        return {key: str(value) for key, value in balance.items()} if balance else None
 
     def get_requested_by_name(self, obj):
         return user_display_name(obj.requested_by)
@@ -926,9 +982,9 @@ class CollectionCaseSerializer(CollectionCaseListSerializer):
         return LitigationFileSerializer(lit, context=self.context).data
 
     def get_outstanding_principal(self, obj):
-        from .services import outstanding_principal
+        from .services import estimated_on_book_principal
 
-        return None if obj.loan.status == "CBS_REVIEW" else outstanding_principal(obj.loan)
+        return estimated_on_book_principal(obj.loan)
 
     def get_repayments(self, obj):
         qs = obj.loan.repayments.select_related("created_by").all().order_by(
@@ -1068,7 +1124,7 @@ class CaseNextActionSerializer(serializers.Serializer):
 class CaseRestructureSerializer(serializers.Serializer):
     new_duration_months = serializers.IntegerField(min_value=1, max_value=360)
     new_rate = serializers.DecimalField(
-        max_digits=6, decimal_places=3, required=False, allow_null=True
+        max_digits=6, decimal_places=3, min_value=Decimal(0), required=False, allow_null=True
     )
     first_due_date = serializers.DateField(required=False)
     effective_date = serializers.DateField(required=False)

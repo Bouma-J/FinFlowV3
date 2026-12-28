@@ -112,7 +112,7 @@ class GeneratedContractSerializer(serializers.ModelSerializer):
         fields = [
             "id", "application", "surety_engagement", "template", "template_name",
             "category", "file", "status", "status_display", "signed_file",
-            "signed_at", "notes", "extra_values", "created_by_name", "created_at",
+            "signed_at", "signature_date", "notes", "extra_values", "created_by_name", "created_at",
             "replaces", "revision_reason",
         ]
         read_only_fields = tuple(name for name in fields if name != "notes")
@@ -157,6 +157,7 @@ class GenerateContractSerializer(ContractRevisionSerializer):
 
 class SignedContractUploadSerializer(serializers.Serializer):
     signed_file = serializers.FileField()
+    signature_date = serializers.DateField()
     notes = serializers.CharField(required=False, allow_blank=True)
     contract_id = serializers.UUIDField(required=False)
 

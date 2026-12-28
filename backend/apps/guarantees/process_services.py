@@ -7,11 +7,10 @@ from decimal import Decimal, InvalidOperation
 from django.db import transaction
 from django.utils import timezone
 
+from .dation_claim import dation_loan_claim
 from apps.corebanking.services import (
     CoreBankingError,
-    assert_client_outstanding_for_dation,
     assert_loan_settled,
-    get_client_outstanding,
     get_loan_status,
 )
 from apps.credits.amounts import reference_amount
@@ -167,6 +166,8 @@ def _create_release_fee_lines(request: GuaranteeReleaseRequest, fees):
     for item in fees:
         if not isinstance(item, dict):
             raise ProcessError("Chaque frais doit être un objet.")
+        if item.get("currency", "XOF") != request.cbs_currency:
+            raise ProcessError("La devise des frais doit correspondre à la devise de la dation.")
         amount = _to_decimal_or_none(item.get("amount"))
         if amount is None:
             raise ProcessError("Le montant du frais est obligatoire.")
@@ -899,7 +900,9 @@ def _build_dation_asset_lines(
     *,
     client,
     guarantee_ids,
+    currency,
     additional_assets,
+    application_id=None,
     legacy_description="",
     legacy_value=None,
     exclude_dation_id=None,
@@ -937,6 +940,10 @@ def _build_dation_asset_lines(
         busy = occupied.get(gid)
         if busy:
             raise ProcessError(busy["message"])
+        if guarantee.application_id and application_id and guarantee.application_id != application_id:
+            raise ProcessError("Cette garantie est affectée à un autre dossier de crédit.")
+        if guarantee.valuation_currency != currency or guarantee.guarantee_type == Guarantee.GuaranteeType.DATION:
+            raise ProcessError(f"Le bien doit être une garantie valorisée dans la devise {currency}.")
         if guarantee.status != Guarantee.Status.ACTIVE:
             raise ProcessError(
                 f"La garantie {guarantee.reference or gid} n'est pas active."
@@ -977,6 +984,8 @@ def _build_dation_asset_lines(
     for item in additional_assets:
         if not isinstance(item, dict):
             raise ProcessError("Chaque bien additionnel doit être un objet.")
+        if item.get("currency", "XOF") != currency:
+            raise ProcessError(f"Le bien additionnel doit être valorisé en {currency}.")
         desc = (item.get("description") or "").strip()
         value = _to_decimal_or_none(item.get("value"))
         if not desc and value is None:
@@ -1001,6 +1010,8 @@ def _build_dation_asset_lines(
 
     # Compatibilité ancien formulaire (un seul bien libre).
     if not lines and (legacy_description or legacy_value not in (None, "")):
+        if currency != "XOF":
+            raise ProcessError("Confirmez la devise du bien additionnel.")
         lines.append(
             {
                 "source": DationAsset.Source.ADDITIONAL,
@@ -1022,6 +1033,8 @@ def _create_fee_lines(request: DationRequest, fees):
     for item in fees:
         if not isinstance(item, dict):
             raise ProcessError("Chaque frais doit être un objet.")
+        if item.get("currency", "XOF") != request.cbs_currency:
+            raise ProcessError("La devise des frais doit correspondre à la devise de la dation.")
         amount = _to_decimal_or_none(item.get("amount"))
         if amount is None:
             raise ProcessError("Le montant du frais est obligatoire.")
@@ -1043,6 +1056,7 @@ def _create_fee_lines(request: DationRequest, fees):
             except DationAsset.DoesNotExist as exc:
                 raise ProcessError("Bien lié au frais introuvable.") from exc
         DationFee.objects.create(
+            currency=request.cbs_currency,
             tenant_id=request.tenant_id,
             dation=request,
             asset=asset,
@@ -1074,7 +1088,7 @@ def initiate_dation_request(
     settlement_notes="",
 ):
     """
-    Vérifie l'encours CBS client puis crée le dossier de dation.
+    Vérifie la situation individuelle du prêt puis crée le dossier de dation.
 
     Par défaut en brouillon (`as_draft=True`) pour permettre l'ajout de
     pièces / frais avant soumission au circuit. Avec `as_draft=False`,
@@ -1090,15 +1104,16 @@ def initiate_dation_request(
         currency = application.currency
 
     try:
-        cbs = assert_client_outstanding_for_dation(
-            client.tenant_id, cbs_id, currency=currency
+        cbs = dation_loan_claim(
+            client.tenant_id, cbs_id, currency=currency, application=application, client=client
         )
     except CoreBankingError as exc:
         raise ProcessError(str(exc)) from exc
 
     lines = _build_dation_asset_lines(
-        client=client,
+        application_id=getattr(application, "pk", None), client=client,
         guarantee_ids=guarantee_ids or [],
+        currency=currency,
         additional_assets=additional_assets or [],
         legacy_description=asset_description or "",
         legacy_value=asset_value,
@@ -1139,6 +1154,7 @@ def initiate_dation_request(
         DationAsset.objects.create(
             tenant_id=client.tenant_id,
             dation=req,
+            currency=currency,
             source=line["source"],
             guarantee=line.get("guarantee"),
             description=line["description"],
@@ -1160,6 +1176,7 @@ def add_dation_asset(
     request: DationRequest,
     *,
     guarantee_id=None,
+    currency=None,
     description="",
     value=None,
     asset_type=None,
@@ -1169,7 +1186,8 @@ def add_dation_asset(
     _assert_dation_editable(request)
     if guarantee_id:
         lines = _build_dation_asset_lines(
-            client=request.client,
+            application_id=request.application_id, client=request.client,
+            currency=request.cbs_currency,
             guarantee_ids=[guarantee_id],
             additional_assets=[],
             exclude_dation_id=request.pk,
@@ -1177,11 +1195,13 @@ def add_dation_asset(
         line = lines[0]
     else:
         lines = _build_dation_asset_lines(
-            client=request.client,
+            application_id=request.application_id, client=request.client,
+            currency=request.cbs_currency,
             guarantee_ids=[],
             additional_assets=[
                 {
                     "description": description,
+                    "currency": "XOF" if currency is None else currency,
                     "value": value,
                     "asset_type": asset_type,
                     "notes": notes,
@@ -1195,6 +1215,7 @@ def add_dation_asset(
     asset = DationAsset.objects.create(
         tenant_id=request.tenant_id,
         dation=request,
+        currency=request.cbs_currency,
         source=line["source"],
         guarantee=line.get("guarantee"),
         description=line["description"],
@@ -1266,6 +1287,20 @@ def update_dation_request(request: DationRequest, *, user=None, **fields):
             and application.client_id != request.client_id
         ):
             raise ProcessError("Le dossier n'appartient pas à ce client.")
+        pinned = (request.cbs_raw or {}).get("loan_claim") or {}
+        if pinned and request.application_id != getattr(application, "pk", None):
+            raise ProcessError("Le prêt de cette dation est déjà identifié. Ouvrez une proposition pour l’autre prêt.")
+        if application and application.currency != request.cbs_currency:
+            raise ProcessError("Le dossier et les valorisations de cette dation doivent utiliser la même devise.")
+        if application and request.application_id != application.pk:
+            try:
+                balance = dation_loan_claim(request.tenant_id, request.cbs_client_id, currency=application.currency,
+                                           application=application, client=request.client, request=request)
+            except CoreBankingError as exc:
+                raise ProcessError(str(exc)) from exc
+            request.cbs_total_outstanding = balance["total_outstanding"]
+            request.cbs_checked_at = timezone.now()
+            request.cbs_raw = balance["raw"]
         request.application = application
         request.agency_id = getattr(application, "agency_id", None) or request.client.agency_id
     if user is not None:
@@ -1285,13 +1320,15 @@ def refresh_dation_cbs(request: DationRequest, *, user=None):
         raise ProcessError("Impossible de rafraîchir le CBS sur ce statut.")
     currency = request.cbs_currency or tenant_currency(request.tenant_id)
     try:
-        cbs = assert_client_outstanding_for_dation(
-            request.tenant_id,
-            request.cbs_client_id,
-            currency=currency,
+        cbs = dation_loan_claim(
+            request.tenant_id, request.cbs_client_id, currency=currency, application=request.application, client=request.client, request=request,
         )
     except CoreBankingError as exc:
         raise ProcessError(str(exc)) from exc
+    previous = (request.cbs_raw or {}).get("loan_claim") or {}
+    latest = (cbs.get("raw") or {}).get("loan_claim") or {}
+    if request.status in ("APPROVED", "IN_APPROVAL", "BLOCKED") and latest and previous.get("loan_id") != latest.get("loan_id"):
+        raise ProcessError("Le prêt n’était pas identifié par la décision initiale. Reprenez la proposition et son visa.")
     request.cbs_total_outstanding = cbs["total_outstanding"]
     request.cbs_currency = cbs["currency"]
     request.cbs_checked_at = timezone.now()
@@ -1316,8 +1353,16 @@ def submit_dation_request(request: DationRequest, *, user=None):
     if not request.assets.exists():
         raise ProcessError("Ajoutez au moins un bien avant de soumettre.")
 
+    if request.assets.filter(guarantee__application_id__isnull=False).exclude(guarantee__application_id=request.application_id).exists():
+        raise ProcessError("Une garantie est affectée à un autre prêt. Rapprochez son affectation.")
+    if request.assets.filter(source=DationAsset.Source.EXISTING_GUARANTEE).exclude(
+        guarantee__valuation_currency=request.cbs_currency, guarantee__status=Guarantee.Status.ACTIVE,
+    ).exists():
+        raise ProcessError("Une garantie présente une devise inconnue ou incompatible ou a été réalisée.")
     refresh_dation_cbs(request, user=user)
     settlement = request.apply_settlement_snapshot(persist=True)
+    if not settlement["currency_verified"]:
+        raise ProcessError("Les devises des biens ou frais historiques doivent être confirmées. Reprenez les lignes concernées.")
     if request.require_full_coverage and not settlement["covers_claim"]:
         raise ProcessError(
             "Couverture insuffisante : la créance à couvrir n'est pas "
@@ -1365,13 +1410,11 @@ def cancel_dation_request(request: DationRequest, *, user=None, comment=""):
     return request
 
 
-def preview_dation_cbs(*, tenant_id, cbs_client_id, currency=None) -> dict:
+def preview_dation_cbs(*, tenant_id, cbs_client_id, currency=None, application=None, client=None) -> dict:
     """Lecture encours CBS (créance) sans créer de demande."""
     currency = (currency or "").strip().upper() or tenant_currency(tenant_id)
     try:
-        return get_client_outstanding(
-            tenant_id, cbs_client_id, currency=currency
-        )
+        return dation_loan_claim(tenant_id, cbs_client_id, currency=currency, application=application, client=client, reserve=False)
     except CoreBankingError as exc:
         raise ProcessError(str(exc)) from exc
 
@@ -1421,8 +1464,8 @@ def _notify_collection_on_dation_complete(request: DationRequest):
 @transaction.atomic
 def complete_dation_request(request: DationRequest):
     """
-    Re-vérifie l'encours CBS, réalise les garanties sources, puis enregistre
-    la garantie type DATION résultante.
+    Reconfirme la créance individuelle et réserve les biens en attente
+    des actes de transfert et des écritures du prêt.
     """
     request.refresh_from_db(from_queryset=DationRequest.all_tenants.select_for_update())
     if request.status not in (DationRequest.Status.APPROVED, DationRequest.Status.BLOCKED):
@@ -1431,10 +1474,8 @@ def complete_dation_request(request: DationRequest):
         raise ProcessError("Cette dation a déjà produit une garantie.")
     currency = request.cbs_currency or tenant_currency(request.tenant_id)
     try:
-        cbs = assert_client_outstanding_for_dation(
-            request.tenant_id,
-            request.cbs_client_id,
-            currency=currency,
+        cbs = dation_loan_claim(
+            request.tenant_id, request.cbs_client_id, currency=currency, application=request.application, client=request.client, request=request,
         )
     except CoreBankingError as exc:
         request.status = DationRequest.Status.BLOCKED
@@ -1446,6 +1487,13 @@ def complete_dation_request(request: DationRequest):
         request.save()
         return request
 
+    previous = (request.cbs_raw or {}).get("loan_claim") or {}
+    latest = (cbs.get("raw") or {}).get("loan_claim") or {}
+    if latest and previous.get("loan_id") != latest["loan_id"]:
+        request.status = DationRequest.Status.BLOCKED
+        request.comment = ((request.comment or "") + "\nLe prêt de la décision n’est pas documenté ou a changé. Reconstituez la proposition et son visa.").strip()
+        request.save(update_fields=["status", "comment", "updated_at"])
+        return request
     request.cbs_total_outstanding = cbs["total_outstanding"]
     request.cbs_currency = cbs["currency"]
     request.cbs_checked_at = timezone.now()
@@ -1457,12 +1505,16 @@ def complete_dation_request(request: DationRequest):
         tenant_id=request.tenant_id, pk__in=[asset.guarantee_id for asset in assets if asset.guarantee_id]
     ).order_by("pk").in_bulk()
     reason = ""
-    if not assets or settlement["assets_total"] <= 0:
+    if not settlement["currency_verified"]:
+        reason = "Les devises des biens ou frais ne sont pas confirmées."
+    elif not assets or settlement["assets_total"] <= 0:
         reason = "Le dossier ne contient aucun bien valorisé."
     elif request.require_full_coverage and not settlement["covers_claim"]:
         reason = "L’encours actualisé du CBS dépasse la valeur des biens alors que la couverture intégrale est exigée."
+    elif any(g.application_id and g.application_id != request.application_id for g in guarantees.values()):
+        reason = "Une garantie source est affectée à un autre prêt."
     elif (any(asset.source == DationAsset.Source.EXISTING_GUARANTEE and asset.guarantee_id not in guarantees for asset in assets)
-          or any(g.status != Guarantee.Status.ACTIVE or g.client_id != request.client_id for g in guarantees.values())):
+          or any(g.status != Guarantee.Status.ACTIVE or g.client_id != request.client_id or g.valuation_currency != currency for g in guarantees.values())):
         reason = "Une garantie de la dation ne correspond plus à un bien actif du client."
     if reason:
         request.status = DationRequest.Status.BLOCKED
@@ -1474,15 +1526,7 @@ def complete_dation_request(request: DationRequest):
         guarantee = guarantees.get(asset.guarantee_id)
         if guarantee is None:
             continue
-        GuaranteeMovement.objects.create(
-            tenant_id=guarantee.tenant_id,
-            guarantee=guarantee,
-            movement_type=GuaranteeMovement.MovementType.REALIZATION,
-            movement_date=timezone.now().date(),
-            value=asset.value or guarantee.current_value,
-            comment=f"Réalisée par dation {request.reference}",
-        )
-        guarantee.status = Guarantee.Status.REALIZED
+        guarantee.status = Guarantee.Status.AWAITING_TRANSFER
         guarantee.save(update_fields=["status", "updated_at"])
 
     value = settlement["assets_total"]
@@ -1498,10 +1542,11 @@ def complete_dation_request(request: DationRequest):
         application=request.application,
         agency_id=request.agency_id,
         guarantee_type=Guarantee.GuaranteeType.DATION,
+        valuation_currency=currency,
         description=description,
         expertise_value=value or 0,
         current_value=value or 0,
-        status=Guarantee.Status.ACTIVE,
+        status=Guarantee.Status.AWAITING_TRANSFER,
         created_by=request.created_by,
         updated_by=request.updated_by,
     )

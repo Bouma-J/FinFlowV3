@@ -8,6 +8,8 @@ Envoi des alertes e-mail liées aux circuits d'approbation.
 from __future__ import annotations
 
 import logging
+import smtplib
+import socket
 from datetime import timedelta
 
 from django.conf import settings
@@ -449,6 +451,7 @@ def _send_email(
     workflow_instance_id=None,
     approval_task_id=None,
     sla_reminder=False,
+    event_key=None,
 ) -> NotificationLog | None:
     # all_tenants : création hors requête HTTP (Celery / batchs).
     log = NotificationLog(
@@ -461,7 +464,25 @@ def _send_email(
         workflow_instance_id=workflow_instance_id,
         approval_task_id=approval_task_id,
     )
-    if sla_reminder:
+    if event_key:
+        with transaction.atomic():
+            log, created = NotificationLog.all_tenants.select_for_update().get_or_create(
+                event_key=event_key, defaults={
+                    "tenant": tenant, "kind": kind, "workflow_instance_id": workflow_instance_id,
+                    "approval_task_id": approval_task_id,
+                },
+            )
+            now = timezone.now()
+            if not created and (log.status != NotificationLog.Status.FAILED or
+                                log.retry_at is None or log.retry_at > now or log.attempts >= 3):
+                return log
+            log.attempts += 1
+            log.status = NotificationLog.Status.PENDING
+            log.retry_at = None
+            log.error_message = ""
+            log.subject, log.recipients, log.body_preview = subject, recipients, text_body[:2000]
+            log.save()
+    elif sla_reminder:
         from apps.workflow.models import ApprovalTask
 
         # Réserver le rappel sous verrou, puis libérer la tâche avant le transport SMTP.
@@ -506,7 +527,17 @@ def _send_email(
         logger.exception("Échec d'envoi de notification e-mail")
         log.status = NotificationLog.Status.FAILED
         log.error_message = str(exc)
-        log.save(update_fields=["status", "error_message", "updated_at"])
+        # Après une perte de connexion pendant DATA, le serveur a pu accepter le mail.
+        # Réserver les reprises aux échecs dont le refus de livraison est certain.
+        retryable = isinstance(exc, (ConnectionRefusedError, socket.gaierror)) or (
+            isinstance(exc, smtplib.SMTPResponseException) and 400 <= exc.smtp_code < 500
+        ) or (
+            isinstance(exc, smtplib.SMTPRecipientsRefused) and bool(exc.recipients)
+            and all(400 <= code < 500 for code, _ in exc.recipients.values())
+        )
+        if event_key and retryable and log.attempts < 3:
+            log.retry_at = timezone.now() + timedelta(minutes=5 * log.attempts)
+        log.save(update_fields=["status", "error_message", "retry_at", "updated_at"])
     return log
 
 
@@ -524,6 +555,8 @@ def _send_workflow_email(*, tenant, prefs, recipients, **message):
             subject="[FIN_FLOW] Suivi des notifications de circuit",
             text_body=text, html_body=f"<p>{escape(text)}</p>",
             workflow_instance_id=message["workflow_instance_id"],
+            approval_task_id=message.get("approval_task_id"),
+            event_key=(message["event_key"] + ":copy") if message.get("event_key") else None,
         )
     return log
 
@@ -574,6 +607,7 @@ def notify_step_opened(instance, step, task=None):
         html_body=html,
         workflow_instance_id=instance.id,
         approval_task_id=getattr(task, "id", None),
+        event_key=f"step:{task.pk}" if task is not None else None,
     )
 
 
@@ -594,13 +628,9 @@ def notify_workflow_outcome(instance, outcome: str):
 
     if outcome == "APPROVED" and not prefs.notify_on_completion:
         return None
-    if outcome == "REJECTED" and not (
-        prefs.notify_on_rejection or prefs.notify_on_completion
-    ):
+    if outcome == "REJECTED" and not prefs.notify_on_rejection:
         return None
-    if outcome == "RETURNED" and not (
-        prefs.notify_on_return or prefs.notify_on_completion
-    ):
+    if outcome == "RETURNED" and not prefs.notify_on_return:
         return None
 
     is_credit = _is_credit_application(instance)
@@ -715,6 +745,7 @@ def notify_workflow_outcome(instance, outcome: str):
         text_body=text,
         html_body=html,
         workflow_instance_id=instance.id,
+        event_key=f"outcome:{instance.id}:{outcome}",
     )
 
 

@@ -1,8 +1,11 @@
 """Pont dation ↔ recouvrement : gel financier et historique à la clôture."""
+from decimal import Decimal
+
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 
-from apps.guarantees.models import DationRequest
+from apps.guarantees.models import DationRequest, DationSettlement
 
 from .models import CollectionAction, CollectionActionType, CollectionCase
 
@@ -15,9 +18,8 @@ _OPEN_DATION_STATUSES = (
 )
 
 _DENY_FINANCIAL = (
-    "Opération financière suspendue : une dation est en cours ou vient "
-    "de couvrir intégralement la créance. Attendez la clôture CBS, "
-    "le rejet ou le solde résiduel."
+    "Opération suspendue pendant la décision ou le rapprochement des biens, "
+    "des écritures de dation et du solde du prêt."
 )
 
 
@@ -76,6 +78,29 @@ def open_dation_for_case(case: CollectionCase):
     return None
 
 
+def _awaits_loan_reconciliation(dation):
+    """Une valorisation estimée ne permet pas de reprendre les encaissements."""
+    totals = DationSettlement.all_tenants.filter(
+        tenant_id=dation.tenant_id, asset__dation=dation, status="VERIFIED",
+    ).aggregate(
+        transferred=Count("asset_id", distinct=True, filter=Q(kind="TRANSFER")),
+        opening=Sum("amount", filter=Q(kind="OPENING")),
+        extinguished=Sum("amount", filter=Q(kind__in=("DISCHARGE", "CLAIM"))),
+    )
+    if not totals["extinguished"] or totals["transferred"] != dation.assets.count():
+        return True
+    source = (dation.cbs_raw or {}).get("loan_claim") or {}
+    balance = Decimal(source["total"]) if source.get("total") is not None else totals["opening"]
+    if balance is None:
+        return True
+    if source.get("prior_booked_debt") is not None:
+        from apps.guarantees.dation_claim import booked_debt
+        all_payments = DationSettlement.all_tenants.filter(tenant_id=dation.tenant_id,
+            asset__dation__application_id=dation.application_id, status="VERIFIED")
+        return booked_debt(all_payments) - Decimal(source["prior_booked_debt"]) >= balance
+    return totals["extinguished"] >= balance
+
+
 def covering_completed_dation(case: CollectionCase):
     completed = [
         d
@@ -87,7 +112,7 @@ def covering_completed_dation(case: CollectionCase):
         reverse=True,
     )
     for dation in completed:
-        if dation.covers_claim():
+        if _awaits_loan_reconciliation(dation):
             return dation
     return None
 
@@ -116,8 +141,8 @@ def financial_ops_block(case: CollectionCase) -> tuple[bool, str, object]:
         return (
             True,
             (
-                f"Dation {ref} clôturée avec couverture intégrale. "
-                "Attendez le solde CBS (recalcul des impayés)."
+                f"Dation {ref} décidée. Rapprochez les transferts et l’extinction comptabilisée "
+                "ou confirmez la clôture du prêt soldé."
             ),
             covering,
         )
@@ -140,7 +165,7 @@ def financial_ops_block_for_loan(loan) -> tuple[bool, str, object]:
         if (
             covering is None
             and dation.status == DationRequest.Status.COMPLETED
-            and dation.covers_claim()
+            and _awaits_loan_reconciliation(dation)
         ):
             covering = dation
     if open_dation is not None:
@@ -159,8 +184,8 @@ def financial_ops_block_for_loan(loan) -> tuple[bool, str, object]:
         return (
             True,
             (
-                f"Dation {ref} clôturée avec couverture intégrale. "
-                "Attendez le solde CBS (recalcul des impayés)."
+                f"Dation {ref} décidée. Rapprochez les transferts et l’extinction comptabilisée "
+                "ou confirmez la clôture du prêt soldé."
             ),
             covering,
         )
@@ -206,25 +231,25 @@ def sync_collection_on_dation_complete(request: DationRequest) -> None:
     ref = request.reference or str(request.id)
     author = request.updated_by or request.created_by
     if covers:
-        result = "Couverture intégrale"
+        result = "Couverture intégrale estimée"
         comment = (
-            f"Dation {ref} clôturée — la créance CBS est couverte. "
+            f"Dation {ref} décidée — couverture intégrale estimée. "
             "Contrôler le solde CBS ; ne pas encaisser avant confirmation."
         )
         note = (
-            f"Dation {ref} clôturée (couverture intégrale). "
+            f"Dation {ref} décidée (couverture intégrale estimée). "
             "Contrôler le solde CBS."
         )
     else:
         residual_txt = residual if residual is not None else "—"
-        result = "Solde résiduel"
+        result = "Solde résiduel estimé"
         comment = (
-            f"Dation {ref} clôturée — résiduel {residual_txt}. "
-            "Reprendre le recouvrement du solde."
+            f"Dation {ref} décidée — résiduel estimé {residual_txt}. "
+            "Rapprocher le transfert, la dette effectivement éteinte et le solde du prêt."
         )
         note = (
-            f"Dation {ref} clôturée — résiduel {residual_txt}. "
-            "Reprendre le recouvrement."
+            f"Dation {ref} décidée — résiduel estimé {residual_txt}. "
+            "Rapprocher les pièces et le solde du prêt."
         )
 
     CollectionAction.objects.create(

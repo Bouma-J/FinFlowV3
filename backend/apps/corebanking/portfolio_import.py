@@ -4,26 +4,30 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import re
+from uuid import uuid4
 import unicodedata
-from datetime import date, timedelta
-from decimal import Decimal
+from datetime import date, datetime, time
+from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q, Value, TextField
+from django.db.models.functions import Concat
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from apps.catalog.models import CreditProduct, ProductCategory
+from apps.catalog.models import CreditProduct, LoanPeriodicity, RepaymentMethod
 from apps.clients.models import Client
 from apps.common.tenancy import get_current_tenant_id, tenant_context
-from apps.credits.models import CreditApplication, Installment, Loan
+from apps.credits.models import CreditApplication, Installment, Loan, Periodicity, RepaymentMechanism
 from apps.tenants.models import Agency, Tenant
 
-from .models import CoreBankingConnector
+from .models import CoreBankingConnector, PortfolioImportLine
 from .services import (
     CoreBankingError,
     credit_snapshot_from_cbs_row,
-    get_client_situation,
+    _parse_schedule_date, _is_paid_schedule_status, _normalize_status_token,
+    _OPEN_INSTALLMENT_STATUSES, _datas_looks_like_schedule, _datas_looks_like_loans, _credit_rows_for_loan,
     get_loan_status,
     list_cbs_outstanding_credits,
     resolve_active_connector,
@@ -31,8 +35,6 @@ from .services import (
 
 logger = logging.getLogger("finflow")
 
-CBS_IMPORT_CATEGORY_CODE = "CBS"
-CBS_IMPORT_PRODUCT_CODE = "CBS-IMP"
 MAX_DOSSIER_REFS = 5000
 _REF_HEADER_TOKENS = {
     "numero",
@@ -98,26 +100,19 @@ def _is_header_cell(value: str) -> bool:
         return False
     if token in _REF_HEADER_TOKENS:
         return True
-    return any(
-        key in token
-        for key in ("dossier", "demande", "contrat", "reference", "numero")
-    )
+    return token in {"numerodedossier", "numerodedossiercbs", "numerodecontrat", "referencedossier"}
 
 
-def _dedupe_refs(values) -> list[str]:
-    seen = set()
-    out = []
+def _file_refs(values) -> list[str]:
+    refs = []
     for raw in values:
         ref = _cell_ref(raw)
-        if not ref or _is_header_cell(ref):
+        if not ref or (not refs and _is_header_cell(ref)):
             continue
-        if ref in seen:
-            continue
-        seen.add(ref)
-        out.append(ref)
-        if len(out) >= MAX_DOSSIER_REFS:
-            break
-    return out
+        refs.append(ref)
+        if len(refs) > MAX_DOSSIER_REFS:
+            raise ValueError(f"Le lot dépasse {MAX_DOSSIER_REFS} lignes. Scindez le fichier avant de le soumettre.")
+    return refs
 
 
 def parse_cbs_dossier_refs(file_obj) -> list[str]:
@@ -146,12 +141,9 @@ def _parse_xlsx_dossier_refs(file_obj) -> list[str]:
     workbook = load_workbook(file_obj, read_only=True, data_only=True)
     try:
         sheet = workbook.active
-        values = []
-        for row in sheet.iter_rows(min_col=1, max_col=1, values_only=True):
-            values.append(row[0] if row else None)
+        return _file_refs(row[0] for row in sheet.iter_rows(min_col=1, max_col=1, values_only=True))
     finally:
         workbook.close()
-    return _dedupe_refs(values)
 
 
 def _parse_text_dossier_refs(file_obj) -> list[str]:
@@ -163,274 +155,184 @@ def _parse_text_dossier_refs(file_obj) -> list[str]:
     sample = text.lstrip()
     delimiter = ";" if sample[:200].count(";") > sample[:200].count(",") else ","
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    return _file_refs(row[0] for row in reader if row)
+
+
+def _one(queryset, description):
+    matches = list(queryset[:2])
+    if len(matches) != 1:
+        raise CoreBankingError(f"{description} : correspondance absente ou ambiguë.")
+    return matches[0]
+
+
+def _number(value, label, *, places=2, positive=False, maximum=Decimal("1e16")):
+    try:
+        amount = Decimal(str(value))
+        if (not amount.is_finite() or amount < 0 or amount >= maximum or positive and not amount
+                or amount != amount.quantize(Decimal(1).scaleb(-places))):
+            raise ValueError
+        return amount
+    except (InvalidOperation, TypeError, ValueError):
+        raise CoreBankingError(f"{label} absent ou invalide.") from None
+
+
+def _source_value(rows, label, *keys, required=True, parse=str):
     values = []
-    for row in reader:
-        values.append(row[0] if row else "")
-    return _dedupe_refs(values)
-
-
-def _snapshots_from_loan_refs(loan_refs) -> list[dict]:
-    snapshots = []
-    for ref in _dedupe_refs(loan_refs or []):
-        snapshots.append(
-            credit_snapshot_from_cbs_row({"refDemande": ref, "loan_ref": ref})
-        )
-    return snapshots
-
-
-def ensure_cbs_import_product(tenant) -> CreditProduct:
-    category, _ = ProductCategory.objects.get_or_create(
-        tenant=tenant,
-        code=CBS_IMPORT_CATEGORY_CODE,
-        defaults={"label": "Crédits importés CBS", "is_active": True},
-    )
-    product, _ = CreditProduct.objects.get_or_create(
-        tenant=tenant,
-        code=CBS_IMPORT_PRODUCT_CODE,
-        defaults={
-            "label": "Crédit existant (CBS)",
-            "category": category,
-            "client_type": CreditProduct.ClientType.ALL,
-            "amount_min": Decimal("0"),
-            "amount_max": Decimal("999999999"),
-            "duration_min_months": 1,
-            "duration_max_months": 360,
-            "interest_rate": Decimal("0"),
-            "is_active": True,
-        },
-    )
-    return product
-
-
-def _find_loan_by_cbs_refs(*refs) -> Loan | None:
-    query = Q()
-    seen = set()
-    for ref in refs:
-        text = _blank(ref)
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        query |= (
-            Q(core_banking_reference=text)
-            | Q(cbs_demande_ref=text)
-            | Q(cbs_contract_number=text)
-            | Q(cbs_demande_number=text)
-            | Q(cbs_external_id=text)
-        )
-    if not seen:
+    for row in rows:
+        for key in keys:
+            value = row.get(key)
+            if value is not None and str(value).strip():
+                normalized = parse(str(value).strip())
+                if normalized is None:
+                    raise CoreBankingError(f"{label} invalide.")
+                values.append(normalized)
+    if not values:
+        if required:
+            raise CoreBankingError(f"{label} absent de la source CBS.")
         return None
-    return Loan.objects.filter(query).select_related("application__client").first()
+    if any(value != values[0] for value in values):
+        raise CoreBankingError(f"{label} contradictoire dans les lignes CBS.")
+    return values[0]
 
 
-def _find_client(snapshot: dict) -> Client | None:
-    code = _blank(snapshot.get("code_adherent"))
-    if code:
-        match = Client.objects.filter(cbs_client_id=code).first()
-        if match:
-            return match
-    piece = _blank(snapshot.get("num_piece_identite"))
-    if piece:
-        match = Client.objects.filter(national_id=piece).first()
-        if match:
-            return match
-    manuel = _blank(snapshot.get("num_manuel"))
-    if manuel:
-        match = Client.objects.filter(cbs_account_number=manuel).first()
-        if match:
-            return match
-    return None
+def _reference_code(model, choices, value):
+    if value in choices.values:
+        return value
+    return _one(model.objects.filter(Q(code=value) | Q(cbs_code=value)), model._meta.verbose_name).code
 
 
-def _resolve_agency(tenant, point_of_service: str = "") -> Agency | None:
-    qs = Agency.objects.filter(tenant=tenant)
-    if point_of_service:
-        match = qs.filter(cbs_point_of_service_id=point_of_service).first()
-        if match:
-            return match
-    return qs.order_by("created_at").first()
+def _installment_rows(schedule, principal, first_due, currency):
+    if not schedule or not _datas_looks_like_schedule(schedule):
+        raise CoreBankingError("Échéancier contractuel CBS absent ou non reconnu.")
+    rows = []
+    for index, raw in enumerate(schedule, 1):
+        if not isinstance(raw, dict):
+            raise CoreBankingError("Échéancier illisible.")
+        row_currency = _source_value([raw], "Devise d’échéance", "currency", "devise", required=False)
+        if row_currency and row_currency != currency:
+            raise CoreBankingError("Devise d’échéance incompatible.")
+        due = _parse_schedule_date(raw.get("date") or raw.get("dateEcheance") or raw.get("dueDate"))
+        capital = _number(raw.get("montantCapital"), "Capital de l’échéance")
+        interest = _number(raw.get("montantInteret"), "Intérêts de l’échéance")
+        savings = _number(raw.get("montantEpargne", 0), "Épargne de l’échéance")
+        total = _number(raw.get("montantTotal"), "Montant de l’échéance")
+        if not due or total != capital + interest + savings or rows and due <= rows[-1]["due_date"]:
+            raise CoreBankingError("Dates ou ventilation de l’échéancier incohérentes.")
+        token = _normalize_status_token(str(raw.get("statut") or raw.get("status") or ""))
+        paid_raw = _source_value([raw], "Montant réglé", "montantPaye", "amount_paid", required=False)
+        if paid_raw is not None:
+            paid = _number(paid_raw, "Montant réglé")
+        elif _is_paid_schedule_status(token):
+            paid = total
+        elif token in _OPEN_INSTALLMENT_STATUSES:
+            paid = Decimal("0")
+        else:
+            raise CoreBankingError("Montant réglé inconnu pour une échéance.")
+        if paid > total or (_is_paid_schedule_status(token) and paid != total):
+            raise CoreBankingError("Montant réglé incompatible avec l’échéance.")
+        state = Installment.Status.PAID if paid == total else Installment.Status.PARTIAL if paid else Installment.Status.PENDING
+        rows.append(dict(number=index, due_date=due, principal_due=capital, interest_due=interest,
+                         savings_due=savings, total_due=total, amount_paid=paid, status=state))
+    if rows[0]["due_date"] != first_due or sum(r["principal_due"] for r in rows) != principal:
+        raise CoreBankingError("Échéancier partiel ou incompatible avec le contrat.")
+    return rows
 
 
-def find_or_create_cbs_client(tenant, snapshot: dict, *, user=None) -> Client:
-    existing = _find_client(snapshot)
-    if existing:
-        return existing
-
-    preview = {}
-    ids = {
-        "code_adherent": _blank(snapshot.get("code_adherent")),
-        "num_manuel": _blank(snapshot.get("num_manuel")),
-        "num_piece_identite": _blank(snapshot.get("num_piece_identite")),
-    }
-    if any(ids.values()):
-        try:
-            preview = get_client_situation(tenant.id, **ids)
-        except CoreBankingError:
-            preview = {}
-
-    code = _blank(preview.get("code_adherent")) or _blank(snapshot.get("code_adherent"))
-    if code:
-        existing = Client.objects.filter(cbs_client_id=code).first()
-        if existing:
-            return existing
-
-    name = _blank(preview.get("full_name")) or _blank(snapshot.get("client_name"))
-    last_name = _blank(preview.get("last_name"))
-    first_name = _blank(preview.get("first_name"))
-    company = _blank(preview.get("company_name"))
-    is_corporate = bool(
-        company
-        or preview.get("identification_nationale")
-        or preview.get("num_carte_operateur")
-    )
-    if not last_name and not first_name and name and not is_corporate:
-        parts = name.split(None, 1)
-        last_name = parts[0]
-        first_name = parts[1] if len(parts) > 1 else ""
-
-    agency = _resolve_agency(tenant, _blank(preview.get("id_point_service")))
-    fields = {
-        "tenant": tenant,
-        "client_type": (
-            Client.ClientType.CORPORATE
-            if is_corporate
-            else Client.ClientType.INDIVIDUAL
-        ),
-        "agency": agency,
-        "phone": _blank(preview.get("phone")),
-        "email": _blank(preview.get("email")),
-        "city": _blank(preview.get("city")),
-        "address": _blank(preview.get("address") or preview.get("head_office")),
-        "cbs_client_id": code,
-        "cbs_account_number": _blank(preview.get("num_manuel"))
-        or _blank(snapshot.get("num_manuel")),
-        "kyc_status": Client.KycStatus.PENDING,
-        "created_by": user if getattr(user, "is_authenticated", False) else None,
-        "updated_by": user if getattr(user, "is_authenticated", False) else None,
-    }
-    if is_corporate:
-        fields["company_name"] = company or name or f"Adhérent CBS {code or ''}".strip()
-        fields["ifu"] = _blank(preview.get("identification_nationale"))
-        fields["rccm"] = _blank(preview.get("num_carte_operateur"))
-    else:
-        fields["last_name"] = last_name or name or f"Adhérent CBS {code or ''}".strip()
-        fields["first_name"] = first_name
-        fields["national_id"] = _blank(preview.get("num_piece_identite")) or _blank(
-            snapshot.get("num_piece_identite")
-        )
-    return Client.objects.create(**fields)
-
-
-def _sync_local_schedule(loan: Loan, schedule: list, tenant) -> None:
-    if loan.installments.exists() or not isinstance(schedule, list):
-        return
-    number = 0
-    for row in schedule:
-        if not isinstance(row, dict):
-            continue
-        from apps.corebanking.services import _is_paid_schedule_status, _parse_schedule_date
-
-        due = _parse_schedule_date(
-            row.get("date")
-            or row.get("dateEcheance")
-            or row.get("dueDate")
-            or row.get("date_echeance")
-        )
-        if due is None:
-            continue
-        try:
-            if row.get("montantTotal") not in (None, ""):
-                total = Decimal(str(row["montantTotal"]))
-            else:
-                total = Decimal(str(row.get("montantCapital") or "0"))
-                total += Decimal(str(row.get("montantInteret") or "0"))
-            principal = Decimal(str(row.get("montantCapital") or total))
-            interest = Decimal(str(row.get("montantInteret") or "0"))
-        except Exception:  # noqa: BLE001
-            continue
-        number += 1
-        paid = _is_paid_schedule_status(str(row.get("statut") or row.get("status") or ""))
-        Installment.objects.create(
-            tenant=tenant,
-            loan=loan,
-            number=number,
-            due_date=due,
-            principal_due=principal,
-            interest_due=interest,
-            total_due=total,
-            amount_paid=total if paid else Decimal("0"),
-            status=Installment.Status.PAID if paid else Installment.Status.PENDING,
-        )
-
-
-def _upsert_loan_from_cbs(tenant, snapshot: dict, status: dict, *, user=None) -> tuple[Loan, bool]:
-    refs = (
-        snapshot.get("loan_ref"),
-        snapshot.get("ref_demande"),
-        snapshot.get("num_contrat"),
-        snapshot.get("num_demande"),
-        status.get("ref_demande"),
-        status.get("num_contrat"),
-        status.get("num_demande"),
-    )
-    existing = _find_loan_by_cbs_refs(*refs)
-    if existing:
+def _upsert_loan_from_cbs(tenant, snapshot, status, *, connector, user=None, existing_only=False):
+    ref = snapshot["loan_ref"]
+    raw = status.get("raw") or {}
+    source_rows = [snapshot.get("raw") or snapshot, raw]
+    if _datas_looks_like_loans(raw.get("datas") or []) and not _datas_looks_like_schedule(raw["datas"]):
+        source_rows.extend(_credit_rows_for_loan(raw, ref))
+    ref_fields = ("refDemande", "numDemande", "numContrat", "numeroDemande", "numeroPret", "loan_ref")
+    matching_refs = {str(r[k]).strip() for r in source_rows[1:] for k in ref_fields if r.get(k)}
+    listed_refs = {str(snapshot[k]).strip() for k in ("loan_ref", "ref_demande", "num_demande", "num_contrat") if snapshot.get(k)}
+    if not matching_refs.intersection(listed_refs):
+        raise CoreBankingError("La situation CBS ne confirme pas la référence interrogée.")
+    refs = listed_refs | matching_refs
+    if any(len(key) > 100 for key in refs):
+        raise CoreBankingError("Référence bancaire trop longue.")
+    # Serialize identity resolution across concurrent imports and connector aliases.
+    Tenant.objects.select_for_update().get(pk=tenant.pk)
+    known = list(Loan.objects.filter(Q(core_banking_reference__in=refs) | Q(cbs_demande_ref__in=refs)
+        | Q(cbs_contract_number__in=refs) | Q(cbs_demande_number__in=refs) | Q(cbs_external_id__in=refs)
+    ).select_for_update(of=("self",)).select_related("application")[:2])
+    if len(known) > 1:
+        raise CoreBankingError("Plusieurs prêts correspondent aux références CBS.")
+    existing = known[0] if known else None
+    if existing_only and existing is None:
+        return None, False
+    code = _source_value(source_rows, "Code client", "codeAdherent", "code_adherent")
+    client = _one(Client.objects.filter(cbs_client_id=code), "Client CBS")
+    iso = _source_value(source_rows, "Devise du contrat", "currency", "devise", "codeDevise", parse=str.upper)
+    if not re.fullmatch("[A-Z]{3}", iso):
+        raise CoreBankingError("La devise d’origine doit être un code explicite à trois lettres.")
+    if existing and (existing.application.client_id != client.id or existing.application.currency != iso):
+        raise CoreBankingError("L’identité ou la devise d’un prêt déjà enregistré diffère du CBS.")
+    if existing and (existing_only or existing.cbs_disbursement_status != "IMPORTED"):
         return existing, False
 
-    client = find_or_create_cbs_client(tenant, snapshot, user=user)
-    product = ensure_cbs_import_product(tenant)
-    days = int(status.get("days_overdue") or snapshot.get("days_overdue") or 0)
-    principal = snapshot.get("principal") or status.get("outstanding") or Decimal("0")
-    if not isinstance(principal, Decimal):
-        principal = Decimal(str(principal or "0"))
-    if principal <= 0:
-        principal = Decimal(str(snapshot.get("overdue_amount") or "1"))
-    first_due = status.get("oldest_due") or (date.today() - timedelta(days=max(days, 1)))
-    if hasattr(first_due, "isoformat") and not isinstance(first_due, date):
-        first_due = date.today() - timedelta(days=max(days, 1))
-    disbursed_at = first_due - timedelta(days=30) if first_due else date.today()
-    agency = client.agency or _resolve_agency(tenant)
-
-    app = CreditApplication.objects.create(
-        tenant=tenant,
-        client=client,
-        product=product,
-        agency=agency,
-        amount_requested=principal,
-        amount_approved=principal,
-        duration_months=12,
-        first_due_date=first_due,
-        interest_rate=product.interest_rate,
-        currency=getattr(tenant, "currency", None) or "XOF",
-        purpose="Crédit existant importé depuis le CBS (recouvrement).",
-        status=CreditApplication.Status.DISBURSED,
-        disbursed_at=timezone.now(),
-        created_by=user if getattr(user, "is_authenticated", False) else None,
-        updated_by=user if getattr(user, "is_authenticated", False) else None,
-    )
-    loan_ref = _blank(snapshot.get("loan_ref")) or _blank(status.get("ref_demande"))
-    loan = Loan.objects.create(
-        tenant=tenant,
-        application=app,
-        principal=principal,
-        interest_rate=product.interest_rate or Decimal("0"),
-        duration_months=12,
-        disbursed_at=disbursed_at,
-        first_due_date=first_due,
-        status=Loan.Status.ACTIVE,
-        core_banking_reference=(
-            _blank(status.get("num_contrat"))
-            or _blank(snapshot.get("num_contrat"))
-            or loan_ref
-        )[:100],
-        cbs_external_id=loan_ref[:100],
-        cbs_demande_number=_blank(status.get("num_demande") or snapshot.get("num_demande"))[:100],
-        cbs_demande_ref=_blank(status.get("ref_demande") or snapshot.get("ref_demande") or loan_ref)[:100],
-        cbs_contract_number=_blank(status.get("num_contrat") or snapshot.get("num_contrat"))[:100],
-        cbs_disbursement_status="IMPORTED",
-        cbs_disbursement_payload=snapshot.get("raw") or {},
-    )
-    _sync_local_schedule(loan, status.get("schedule") or [], tenant)
-    return loan, True
+    point = _source_value(source_rows, "Point de service du prêt", "idPointService", "point_of_service")
+    agency = _one(Agency.objects.filter(tenant=tenant, cbs_point_of_service_id=point), "Agence CBS")
+    product_code = _source_value(source_rows, "Produit d’origine", "idProduitCrd", "product_code")
+    products = CreditProduct.objects.filter(Q(cbs_credit_product__connector=connector, cbs_credit_product__cbs_code=product_code)
+        | Q(cbs_credit_product__isnull=True, cbs_product_code=product_code), currency=iso)
+    product = _one(products, "Produit et devise CBS")
+    capital = _source_value(source_rows, "Capital initial", "principal", "montantCredit", "capitalInitial",
+                            parse=lambda v: _number(v, "Capital initial", positive=True))
+    rate = _source_value(source_rows, "Taux contractuel", "taux", "interest_rate",
+                         parse=lambda v: _number(v, "Taux contractuel", places=3, maximum=1000))
+    savings_rate = _source_value(source_rows, "Taux d’épargne", "mandatory_savings_rate", "tauxEpargneObligatoire",
+                         parse=lambda v: _number(v, "Taux d’épargne", places=3, maximum=1000))
+    months = int(_source_value(source_rows, "Durée en mois", "duration_months", "dureeMois",
+                         parse=lambda v: _number(v, "Durée en mois", places=0, positive=True, maximum=32768)))
+    start = _source_value(source_rows, "Date de mise en place", "dateDeblocage", "disbursed_at", parse=_parse_schedule_date)
+    first = _source_value(source_rows, "Première échéance contractuelle", "datePremiereEcheance", "first_due_date", parse=_parse_schedule_date)
+    if first <= start or start > timezone.localdate():
+        raise CoreBankingError("Dates de mise en place et de première échéance incohérentes.")
+    periodicity = _reference_code(LoanPeriodicity, Periodicity, _source_value(source_rows, "Périodicité", "periodicity", "idPeriodicite"))
+    mechanism = _reference_code(RepaymentMethod, RepaymentMechanism, _source_value(source_rows, "Mécanisme", "repayment_mechanism", "idMecanisme"))
+    rows = _installment_rows(status.get("schedule"), capital, first, iso)
+    maturity = _source_value(source_rows, "Dernière échéance", "dateDerniereEcheance", "last_due_date",
+                             required=False, parse=_parse_schedule_date)
+    if maturity is not None and maturity != rows[-1]["due_date"]:
+        raise CoreBankingError("Dernière échéance incompatible avec le contrat.")
+    terms = dict(interest_rate=rate, mandatory_savings_rate=savings_rate, duration_months=months, first_due_date=first)
+    contract_terms = dict(**terms, amount_approved=capital, agency=agency, product=product,
+                          disbursed_at=timezone.make_aware(datetime.combine(start, time.min)),
+                          currency=iso, periodicity=periodicity, repayment_mechanism=mechanism)
+    created = existing is None
+    if created:
+        app = CreditApplication.objects.create(tenant=tenant, client=client, amount_requested=capital,
+            status=CreditApplication.Status.DISBURSED, purpose="Prêt historique repris du CBS.",
+            created_by=user, updated_by=user, **contract_terms)
+        loan = Loan.objects.create(tenant=tenant, application=app, principal=capital, disbursed_at=start, **terms,
+            core_banking_reference=status.get("num_contrat") or snapshot.get("num_contrat") or ref,
+            cbs_external_id=ref, cbs_demande_number=status.get("num_demande") or snapshot.get("num_demande") or "",
+            cbs_demande_ref=status.get("ref_demande") or ref,
+            cbs_contract_number=status.get("num_contrat") or snapshot.get("num_contrat") or "",
+            cbs_disbursement_status="IMPORTED", cbs_disbursement_payload={"source_log": status.get("log_id")})
+    else:
+        loan = existing
+        if (loan.principal != capital or loan.disbursed_at != start or any(getattr(loan, k) != v for k,v in terms.items())
+                or any(getattr(loan.application, k) != v for k,v in contract_terms.items())):
+            raise CoreBankingError("Conditions historiques différentes. Rapprochement requis avant modification du prêt.")
+    if rows:
+        prior = list(loan.installments.order_by("number"))
+        if prior and (len(prior) != len(rows) or any(any(getattr(inst,k) != v for k,v in row.items()
+                if k not in {"amount_paid", "status"}) for inst,row in zip(prior,rows))):
+            raise CoreBankingError("L’échéancier contractuel déjà enregistré diffère de la situation CBS.")
+        for index, row in enumerate(rows):
+            if not prior:
+                Installment.objects.create(tenant=tenant, loan=loan, **row)
+            else:
+                inst = prior[index]
+                if row["amount_paid"] < inst.amount_paid:
+                    raise CoreBankingError("Un règlement antérieur a diminué. Vérifiez le mouvement de régularisation ou de contrepassation.")
+                inst.amount_paid, inst.status = row["amount_paid"], row["status"]
+                inst.save(update_fields=["amount_paid", "status"])
+        CreditApplication.objects.filter(pk=loan.application_id).update(last_due_date=rows[-1]["due_date"])
+    return loan, created
 
 
 @transaction.atomic
@@ -461,75 +363,105 @@ def import_cbs_portfolio(
     interrogé via ``crd/situation`` — sans appeler la liste des impayés.
     """
     from apps.collections.services import refresh_loan_overdue
+    from apps.collections.models import CollectionCase
 
     tenant_id = str(tenant_id)
-    explicit_refs = _dedupe_refs(loan_refs or [])
+    explicit_refs = list(loan_refs or [])
+    if len(explicit_refs) > MAX_DOSSIER_REFS:
+        raise ValidationError(f"Le lot dépasse {MAX_DOSSIER_REFS} lignes.")
     with tenant_context(tenant_id):
         tenant = Tenant.objects.get(pk=tenant_id)
+        list_log = None
         try:
             connector = resolve_active_connector(tenant_id, expected=connector)
             if explicit_refs:
-                credits = _snapshots_from_loan_refs(explicit_refs)
+                credits = [credit_snapshot_from_cbs_row({"refDemande": ref}) for ref in explicit_refs]
                 overdue_only = False
             else:
-                listed = list_cbs_outstanding_credits(
-                    tenant_id, overdue_only=overdue_only, connector=connector
-                )
-                credits = listed.get("credits") or []
+                listed = list_cbs_outstanding_credits(tenant_id, overdue_only=overdue_only, connector=connector)
+                credits = listed["credits"]
+                list_log = listed.get("log_id")
         except CoreBankingError as exc:
             raise ValidationError({"detail": str(exc)}) from exc
-        stats = {
-            "discovered": len(credits),
-            "source": "file" if explicit_refs else "cbs_list",
-            "loans_created": 0,
-            "loans_updated": 0,
-            "cases_opened": 0,
-            "skipped": 0,
-            "errors": [],
-        }
-        for raw in credits:
-            snapshot = (
-                raw
-                if raw.get("loan_ref")
-                else credit_snapshot_from_cbs_row(raw.get("raw") or raw)
-            )
+        batch = uuid4()
+        stats = {"batch": str(batch), "discovered": len(credits), "source": "file" if explicit_refs else "cbs_list",
+                 "loans_created": 0, "loans_updated": 0, "cases_opened": 0, "duplicates": 0, "review": 0,
+                 "skipped": 0, "errors": []}
+        State = PortfolioImportLine.State
+        entries = [PortfolioImportLine(tenant=tenant, connector=connector, batch=batch, position=i,
+                                       reference=s.get("loan_ref") or "", list_log=list_log)
+                   for i,s in enumerate(credits, 1)]
+        PortfolioImportLine.objects.bulk_create(entries, batch_size=500)
+        by_reference = {}
+        conflicting = set()
+        for snapshot in credits:
             ref = snapshot.get("loan_ref")
-            if not ref:
-                stats["skipped"] += 1
-                continue
+            if ref in by_reference and by_reference[ref] != snapshot:
+                conflicting.add(ref)
+            by_reference[ref] = snapshot
+        seen = set()
+        for entry, snapshot in zip(entries, credits):
+            ref = entry.reference
             try:
-                with transaction.atomic():
-                    status = get_loan_status(
-                        tenant_id,
-                        ref,
+                if not ref or ref in conflicting:
+                    raise CoreBankingError("Référence absente ou lignes contradictoires pour cette référence.")
+                if len(ref) > 100:
+                    raise CoreBankingError("Référence bancaire trop longue.")
+                if ref in seen:
+                    entry.state = State.DUPLICATE
+                    stats["duplicates"] += 1
+                else:
+                    seen.add(ref)
+                    source = snapshot.get("raw") or {}
+                    status = get_loan_status(tenant_id, ref, currency=source.get("currency") or source.get("devise"),
                         code_adherent=snapshot.get("code_adherent") or None,
                         num_manuel=snapshot.get("num_manuel") or None,
-                        num_piece_identite=snapshot.get("num_piece_identite") or None,
-                        connector=connector,
-                    )
-                    if status.get("overdue_status_known") is False:
+                        num_piece_identite=snapshot.get("num_piece_identite") or None, connector=connector)
+                    entry.situation_log = status.get("log_id")
+                    if status.get("overdue_status_known") is not True:
                         raise CoreBankingError("Situation des impayés non confirmée par le CBS.")
-                    if status.get("settled"):
-                        stats["skipped"] += 1
-                        continue
-                    if overdue_only and int(status.get("days_overdue") or 0) <= 0:
-                        stats["skipped"] += 1
-                        continue
-                    loan, created = _upsert_loan_from_cbs(
-                        tenant, snapshot, status, user=user
-                    )
-                    if created:
-                        stats["loans_created"] += 1
-                    else:
-                        stats["loans_updated"] += 1
-                    case = refresh_loan_overdue(loan, cbs_status=status)
-                    if case is not None and case.stage != case.Stage.CLOSED:
+                    if not (status.get("raw") or {}).get("simulated") and (
+                        status.get("source_as_of") != timezone.localdate().isoformat() or not status.get("source_ref_confirmed")
+                    ):
+                        raise CoreBankingError("La banque doit confirmer le prêt et la date d’arrêté du jour.")
+                    skip_new = status.get("settled") or overdue_only and int(status.get("days_overdue") or 0) <= 0
+                    with transaction.atomic():
+                        loan, created = _upsert_loan_from_cbs(tenant, snapshot, status, connector=connector, user=user,
+                                                            existing_only=skip_new)
+                        if loan is None:
+                            entry.state = State.SKIPPED
+                            entry.detail = "Prêt soldé." if status.get("settled") else "Prêt sans retard."
+                            stats["skipped"] += 1
+                            entry.save()
+                            continue
+                        if status.get("currency") != loan.application.currency:
+                            raise CoreBankingError("Devise de la situation absente ou incompatible avec le contrat.")
+                        had_open_case = CollectionCase.objects.filter(loan=loan).exclude(stage="CLOSED").exists()
+                        case = refresh_loan_overdue(loan, cbs_status=status)
+                        if case and case.cbs_sync_error:
+                            raise CoreBankingError(case.cbs_sync_error)
+                        entry.loan = loan
+                        entry.state = State.CREATED if created else State.UPDATED
+                        entry.save()
+                        PortfolioImportLine.objects.filter(connector=connector, reference=ref, state=State.REVIEW,
+                                                           created_at__lte=entry.created_at).update(
+                            state=State.RESOLVED, loan=loan, updated_at=timezone.now(),
+                            detail=Concat(F("detail"), Value(f" · Rapproché au lot {batch}, ligne {entry.position}."), output_field=TextField()),
+                        )
+                    stats["loans_created" if created else "loans_updated"] += 1
+                    if not had_open_case and case is not None and case.stage != case.Stage.CLOSED:
                         stats["cases_opened"] += 1
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Import portefeuille CBS ref=%s", ref)
+                    continue
+            except Exception as exc:
+                if not isinstance(exc, CoreBankingError):
+                    logger.exception("Échec technique du lot %s ligne %s", batch, entry.position)
+                entry.state = State.REVIEW
+                entry.loan = None
+                entry.detail = str(exc)[:500] if isinstance(exc, CoreBankingError) else "Échec du traitement. Consultez le journal technique."
+                stats["review"] += 1
                 if len(stats["errors"]) < 25:
-                    stats["errors"].append({"ref": ref, "error": str(exc)[:240]})
-                stats["skipped"] += 1
+                    stats["errors"].append({"ref": ref, "error": entry.detail})
+            entry.save()
         _mark_connector_import(connector, stats)
         return stats
 

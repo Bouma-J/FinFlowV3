@@ -24,7 +24,7 @@ pytestmark = pytest.mark.django_db
 
 CBS_OK = {
     "total_outstanding": Decimal("100000"),
-    "currency": "XAF",
+    "currency": "XOF",
     "breakdown": [],
     "raw": {},
     "log_id": "x",
@@ -91,7 +91,7 @@ def _guarantee(tenant, client_obj, *, value="60000", ref="GAR-1"):
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_initiate_draft_with_fees_and_settlement(
@@ -142,7 +142,7 @@ def test_initiate_draft_with_fees_and_settlement(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_complete_realizes_source_guarantees(
@@ -167,8 +167,8 @@ def test_complete_realizes_source_guarantees(
         g.refresh_from_db()
         assert req.status == DationRequest.Status.COMPLETED
         assert req.resulting_guarantee_id is not None
-        assert g.status == Guarantee.Status.REALIZED
-        assert g.movements.filter(
+        assert g.status == Guarantee.Status.AWAITING_TRANSFER
+        assert not g.movements.filter(
             movement_type="REALIZATION"
         ).exists()
         assert req.resulting_guarantee.guarantee_type == Guarantee.GuaranteeType.DATION
@@ -182,7 +182,7 @@ def test_complete_realizes_source_guarantees(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_busy_guarantee_blocked(
@@ -212,7 +212,7 @@ def test_busy_guarantee_blocked(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_submit_requires_full_coverage_when_flagged(
@@ -237,7 +237,7 @@ def test_submit_requires_full_coverage_when_flagged(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_api_documents_upload(
@@ -281,7 +281,7 @@ def test_api_documents_upload(
 
 
 @patch(
-    "apps.guarantees.process_services.assert_client_outstanding_for_dation",
+    "apps.guarantees.process_services.dation_loan_claim",
     return_value=CBS_OK,
 )
 def test_api_add_fee_updates_settlement(

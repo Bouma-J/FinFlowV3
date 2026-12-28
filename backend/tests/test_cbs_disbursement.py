@@ -103,6 +103,7 @@ def approved_app(tenant_a, product_a, client_a, agency_a, officer):
             amount_requested=Decimal("500000"),
             amount_approved=Decimal("500000"),
             interest_rate=Decimal("7"),
+            fees_rate=Decimal("1.5"),
             duration_months=12,
             periodicity="MONTHLY",
             repayment_mechanism="DEGRESSIVE",
@@ -326,11 +327,23 @@ def connector_admin(tenant_a):
 
 
 def change_execution_mode(api, connector, mode):
-    return api.patch(
-        f"/api/v1/cbs-connectors/{connector.pk}/",
+    from django.contrib.auth.models import Permission
+    url = f"/api/v1/cbs-connectors/{connector.pk}/"
+    proposed = api.patch(
+        url,
         {"mapping_rules": {"disbursement": {"execution_mode": mode}}},
         format="json",
     )
+    if proposed.status_code != 202:
+        return proposed
+    checker, _ = User.objects.get_or_create(username="visa-mise-en-place", tenant=connector.tenant,
+                                            defaults={"data_scope":"TENANT"})
+    checker.groups.add(ensure_filiale_admin_role(connector.tenant))
+    checker.user_permissions.add(Permission.objects.get(codename="approve_sensitivechange"))
+    decision = authenticated(checker).post(f"/api/v1/sensitive-changes/{proposed.data['id']}/decide/",
+                                            {"approve":True,"reason":"Visa du canal testé"}, format="json")
+    assert decision.status_code == 200, decision.data
+    return api.get(url)
 
 
 @override_settings(ALLOW_SIMULATED_CBS_SETUP=False)
@@ -372,6 +385,11 @@ def test_configured_local_disbursement_from_manual_client(approved_app, cbs_conn
     assert not (loan.cbs_contract_number or loan.core_banking_reference or loan.cbs_demande_number or loan.cbs_external_id)
     assert not loan.cbs_disbursement_payload
     approved_app.refresh_from_db()
+    terms = approved_app.setup_authorization["local_funding_terms"]
+    assert Decimal(terms["principal"]) == loan.principal
+    assert Decimal(terms["fees"]) == Decimal("7500")
+    assert Decimal(terms["net"]) == Decimal("492500")
+    assert terms["currency"] == approved_app.currency
     assert approved_app.status == CreditApplication.Status.DISBURSED
     installments = list(Installment.all_tenants.filter(loan=loan))
     assert len(installments) == 12
@@ -390,13 +408,27 @@ def test_configured_local_disbursement_from_manual_client(approved_app, cbs_conn
     call.assert_not_called()
 
 
+def bank_cash_flows(application):
+    """Simulated signed bank statement for the approved operation."""
+    current = CreditApplication.all_tenants.get(pk=application.pk)
+    state = current.cbs_settlement
+    plan = state["plan"]
+    return {"montant": plan["principal"], "codeDevise": state["wire_currency"],
+            "nombreEcheance": state["periods"], "dateOperation": state["start_date"],
+            "montantNetVerse": state["charges"]["net"], "totalFraisPreleves": state["charges"]["fees"],
+            "datas": [{"date": row["due_date"], "montantCapital": row["principal"], "montantInteret": row["interest"],
+                       "montantEpargne": row.get("savings", "0"), "montantTotal": row["total"]}
+                      for row in plan["schedule"]]}
+
+
 @pytest.mark.parametrize("cbs_reply", [
     {"responseCode": 200, "context": "DEBLOQUE", "numContrat": "CTR-RECETTE", "numDemande": "DEM-RECETTE"},
+    {"status":"FUNDED", "numContrat":"CTR-INCOMPLET"},
     {"responseCode": 200, "numContrat": "CTR-RECETTE", "numDemande": "DEM-RECETTE"},
     {"responseCode": 200, "numDemande": "DEM-RECETTE"},
     {"responseCode": 422, "message": "Crédit refusé par le CBS"},
     {},
-], ids=["fonds-confirmes", "contrat-seul", "demande-recue", "refuse", "sans-accuse"])
+], ids=["fonds-confirmes", "fonds-sans-conditions", "contrat-seul", "demande-recue", "refuse", "sans-accuse"])
 @override_settings(ALLOW_SIMULATED_CBS_SETUP=False)
 def test_configured_cbs_disbursement_when_client_lookup_is_disabled(
     approved_app, cbs_connector, connector_admin, monkeypatch, cbs_reply,
@@ -413,8 +445,13 @@ def test_configured_cbs_disbursement_when_client_lookup_is_disabled(
     assert connector_admin.get("/api/v1/clients/creation-options/").data["cbs_import_enabled"] is False
     response = Response()
     response.status_code = 200
-    response._content = dumps(cbs_reply).encode()
-    post = Mock(return_value=response)
+    def bank_reply(*args, **kwargs):
+        body = dict(cbs_reply)
+        if body.get("context") == "DEBLOQUE":
+            body.update(bank_cash_flows(approved_app))
+        response._content = dumps(body).encode()
+        return response
+    post = Mock(side_effect=bank_reply)
     monkeypatch.setattr("requests.post", post)
     executor = prepare_setup(approved_app)
     status_before_execution = approved_app.status
@@ -442,6 +479,11 @@ def test_configured_cbs_disbursement_when_client_lookup_is_disabled(
         assert replacement.status_code == 400
         loan.refresh_from_db()
         assert loan.core_banking_reference == "CTR-RECETTE"
+        original_terms = loan.cbs_disbursement_payload
+        apply_cbs_callback(approved_app.pk, {"status": "FUNDED", "numContrat": "CTR-RECETTE"},
+                           secret="test-callback-secret")
+        loan.refresh_from_db()
+        assert loan.cbs_disbursement_payload == original_terms and original_terms["datas"]
         apply_cbs_callback(approved_app.pk, {"status": "FUNDED", "numContrat": "AUTRE",
                           "montant": "1234", "dateDerniereEcheance": "2036-10-20"}, secret="test-callback-secret")
         approved_app.refresh_from_db()
@@ -461,6 +503,8 @@ def test_configured_cbs_disbursement_when_client_lookup_is_disabled(
             from apps.corebanking.disbursement import apply_cbs_callback
             confirmed = bool(cbs_reply.get("numContrat"))
             callback = {"numDemande": "DEM-RECETTE", "status": "FUNDED" if confirmed else "FAILED"}
+            if confirmed:
+                callback.update(bank_cash_flows(approved_app))
             for _ in range(2):
                 apply_cbs_callback(approved_app.pk, callback, secret="test-callback-secret")
             approved_app.refresh_from_db()
@@ -596,6 +640,7 @@ def test_uncertain_cbs_can_be_reconciled_only_with_independent_verified_evidence
         doc = Document.objects.create(
             tenant=approved_app.tenant, category=category, name="Mouvement bancaire",
             file=SimpleUploadedFile("mouvement.txt", b"confirmation de recette"),
+            uploaded_by=approved_app.created_by,
             content_type=ContentType.objects.get_for_model(approved_app), object_id=approved_app.pk,
         )
         fields = {"funded": True, "reference": "BANQUE-1", "operation_date": date.today(),
@@ -605,11 +650,15 @@ def test_uncertain_cbs_can_be_reconciled_only_with_independent_verified_evidence
         assert api.post(base + "reconcile-cbs/", fields, format="json").status_code == 400
         doc.verification_status = "VERIFIED"
         doc.verified_by = executor
+        doc.compute_hash()
+        doc.save(update_fields=["sha256", "size_bytes"])
         doc.save(update_fields=["verification_status", "verified_by"])
         terms = approved_app.setup_authorization["schedule"]
-        fields.update(principal=str(approved_app.amount_approved), currency=approved_app.currency,
+        charges = approved_app.cbs_settlement["charges"]
+        fields.update(principal=str(approved_app.amount_approved), currency=approved_app.currency, bank_loan_reference="PRET-CBS-001",
+                      fees_charged=charges["fees"], net_received=charges["net"], schedule_verified=True,
                       first_due=terms["first"], maturity=terms["last"], payments=terms["payments"])
-        for mismatch in ({"principal": "1"}, {"payments": 1}, {"currency": "EUR"}, {"maturity": fields["first_due"]}):
+        for mismatch in ({"schedule_verified":False}, {"net_received":"1"}, {"fees_charged":"123.45"}, {"principal": "1"}, {"payments": 1}, {"currency": "EUR"}, {"maturity": fields["first_due"]}):
             assert api.post(base + "reconcile-cbs/", {**fields, **mismatch}, format="json").status_code == 400
             assert not Loan.objects.filter(application=approved_app).exists()
         result = api.post(base + "reconcile-cbs/", fields, format="json")

@@ -33,6 +33,7 @@ from apps.common.access import apply_data_scope
 from apps.common.list_filters import apply_or_lookups
 from apps.contracts.models import GeneratedContract
 from apps.corebanking.models import IntegrationLog
+from apps.credits.amounts import APPROVED_STATUSES
 from apps.credits.models import CreditApplication, Installment, Loan
 from apps.guarantees.models import Guarantee
 from apps.workflow.models import ApprovalCondition, ApprovalTask, WorkflowInstance
@@ -53,13 +54,6 @@ FILTER_FIELDS = {
     "created_by": "created_by_id",
 }
 
-APPROVED_STATUSES = [
-    CreditApplication.Status.APPROVED,
-    CreditApplication.Status.CONTRACT_GENERATED,
-    CreditApplication.Status.DISBURSEMENT_PENDING,
-    CreditApplication.Status.DISBURSED,
-    CreditApplication.Status.CLOSED,
-]
 DISBURSED_STATUSES = (CreditApplication.Status.DISBURSED, CreditApplication.Status.CLOSED)
 
 PENDING_STATUSES = [
@@ -267,6 +261,26 @@ def recent_applications(application_qs):
 
 def portfolio_kpis(loan_qs, installment_qs):
     """Encours et santé du portefeuille de prêts."""
+    from apps.collections.models import CollectionFinancialPosting, WriteOff, WriteOffRelease
+    losses = WriteOff.all_tenants.filter(loan__in=loan_qs).values("loan__application__currency").order_by().annotate(
+        authorized=Sum("amount", filter=Q(status=WriteOff.Status.AUTHORIZED)),
+        booked=Sum("amount", filter=Q(status=WriteOff.Status.BOOKED)),
+        historical=Sum("amount", filter=Q(status=WriteOff.Status.APPLIED)),
+    )
+    recovery = CollectionFinancialPosting.all_tenants.filter(write_off__loan__in=loan_qs,
+        kind=CollectionFinancialPosting.Kind.RECOVERY).values("currency").order_by().annotate(total=Sum("amount"))
+    recovered = {row["currency"]: row["total"] for row in recovery}
+    waived = dict(WriteOffRelease.all_tenants.filter(write_off__loan__in=loan_qs, status=WriteOffRelease.Status.APPROVED)
+                  .values("currency").order_by().annotate(total=Sum("amount")).values_list("currency","total"))
+    loss_register = []
+    for row in losses:
+        unit = row["loan__application__currency"]
+        booked = row["booked"] or 0
+        paid, released = recovered.get(unit, 0), waived.get(unit, 0)
+        loss_register.append({"currency":unit, "authorized":row["authorized"] or 0, "booked":booked,
+                              "historical":row["historical"] or 0, "recovered":paid, "waived":released,
+                              "remaining":booked-paid-released})
+    installment_qs = installment_qs.filter(loan__status=Loan.Status.ACTIVE)
     remaining = installment_qs.filter(
         status__in=OPEN_INSTALLMENT_STATUSES
     ).values("loan__application__currency").order_by().annotate(
@@ -280,15 +294,23 @@ def portfolio_kpis(loan_qs, installment_qs):
     remaining_by_currency = {row["loan__application__currency"]: row["total"] for row in remaining}
     balances = []
     for row in loan_qs.values("application__currency").order_by("application__currency").annotate(
-        principal=Sum("principal"), loans=Count("id"), active=Count("id", filter=Q(status=Loan.Status.ACTIVE)),
+        disbursed_principal=Sum("principal", filter=~Q(cbs_disbursement_status="IMPORTED"), default=0),
+        imported=Count("id", filter=Q(cbs_disbursement_status="IMPORTED")),
+        local_unverified=Count("id", filter=Q(cbs_disbursement_status="LOCAL",local_funding_posting__isnull=True)),
+        local_unverified_capital=Sum("principal", filter=Q(cbs_disbursement_status="LOCAL",local_funding_posting__isnull=True), default=0),
+        local_verified=Count("id", filter=Q(cbs_disbursement_status="LOCAL",local_funding_posting__isnull=False)),
+        loans=Count("id"), active=Count("id", filter=Q(status=Loan.Status.ACTIVE)),
     ):
         currency = row["application__currency"]
-        balances.append({"currency": currency, "disbursed": row["principal"],
+        balances.append({"currency": currency, "disbursed": row["disbursed_principal"], "imported_loans": row["imported"],
+                         "local_funding_pending":row["local_unverified"],"local_pending_principal":row["local_unverified_capital"],
+                         "local_funding_reconciled":row["local_verified"],
                          "outstanding": remaining_by_currency.get(currency, 0), "active": row["active"], "loans": row["loans"]})
     from .performance import portfolio_cohorts
 
     return {
         "cohorts": portfolio_cohorts(loan_qs),
+        "loss_register": loss_register,
         "balances_by_currency": balances,
         "active_loans": sum(row["active"] for row in balances),
         "total_loans": sum(row["loans"] for row in balances),
@@ -457,31 +479,24 @@ def funnel_kpis(application_qs):
     in_approval = application_qs.filter(
         status=CreditApplication.Status.IN_APPROVAL
     ).count()
-    approved = application_qs.filter(
-        status__in=[
-            CreditApplication.Status.APPROVED,
-            CreditApplication.Status.CONTRACT_GENERATED,
-            CreditApplication.Status.DISBURSEMENT_PENDING,
-            CreditApplication.Status.DISBURSED,
-            CreditApplication.Status.CLOSED,
-        ]
-    ).count()
-    disbursed = application_qs.filter(
-        status__in=[
-            CreditApplication.Status.DISBURSED,
-            CreditApplication.Status.CLOSED,
-        ]
-    ).count()
+    approved = application_qs.filter(status__in=APPROVED_STATUSES).count()
+    disbursed = application_qs.filter(status__in=DISBURSED_STATUSES).count()
     rejected = application_qs.filter(
         status=CreditApplication.Status.REJECTED
     ).count()
     returned = application_qs.filter(
         status=CreditApplication.Status.RETURNED
     ).count()
+    bank_states = application_qs.aggregate(
+        cbs_pending=Count("id", filter=Q(status=CreditApplication.Status.CBS_PENDING)),
+        cbs_review=Count("id", filter=Q(status=CreditApplication.Status.CBS_REVIEW)),
+        cbs_declined=Count("id", filter=Q(status=CreditApplication.Status.CBS_DECLINED)),
+    )
     decided = approved + rejected
     return {
         "submitted": submitted,
         "in_approval": in_approval,
+        **bank_states,
         "approved": approved,
         "disbursed": disbursed,
         "rejected": rejected,
@@ -650,17 +665,18 @@ def build_dashboard(tenant_id=None, params=None, user=None):
         from apps.collections.access import scoped_collection_cases
         cases = scoped_collection_cases(cases, user)
 
-    credits = credit_kpis(applications)
+    originations = applications.exclude(loan__cbs_disbursement_status="IMPORTED")
+    credits = credit_kpis(originations)
     if tenant_id is None:
         preferred = settings.GROUP_CONSOLIDATION_CURRENCY
         credits["amounts_by_currency"].sort(key=lambda row: (row["currency"] != preferred, row["currency"]))
-    credits["monthly"] = monthly_trend(applications)
+    credits["monthly"] = monthly_trend(originations)
     credits["recent"] = (
-        recent_applications(applications)
+        recent_applications(originations)
         if user is None or user.has_perm("credits.view_creditapplication")
         else []
     )
-    credits["funnel"] = funnel_kpis(applications)
+    credits["funnel"] = funnel_kpis(originations)
 
     include_cbs = bool(
         user
@@ -713,7 +729,7 @@ def build_dashboard(tenant_id=None, params=None, user=None):
 def build_group_breakdown(params, dimension="tenant"):
     """Décomposition consolidée Groupe selon un axe (drill-down)."""
     field = FILTER_FIELDS.get(dimension, "tenant_id")
-    qs = _apply_filters(CreditApplication.all_tenants.all(), params)
+    qs = _apply_filters(CreditApplication.all_tenants.exclude(loan__cbs_disbursement_status="IMPORTED"), params)
     dimensions = ["currency"] if field == "currency" else [field, "currency"]
     return list(qs.values(*dimensions).annotate(
             count=Count("id"),

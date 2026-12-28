@@ -83,6 +83,7 @@ LOCAL_APPS = [
     "apps.contracts",
     "apps.corebanking",
     "apps.collections",
+    "apps.customer_care",
     "apps.audit",
     "apps.reporting",
     "apps.notifications",

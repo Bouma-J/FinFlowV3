@@ -119,6 +119,7 @@ def upload_engagement_signed_contract(
     engagement: SuretyEngagement,
     *,
     signed_file,
+    signature_date,
     user,
     notes: str | None = None,
     contract_id=None,
@@ -131,4 +132,4 @@ def upload_engagement_signed_contract(
         )
     if contract_id is None and gc.replaces_id:
         raise ValidationError("Précisez la version du cautionnement à signer.")
-    return record_signature(gc, signed_file=signed_file, user=user, notes=notes, contract_id=contract_id)
+    return record_signature(gc, signed_file=signed_file, signature_date=signature_date, user=user, notes=notes, contract_id=contract_id)

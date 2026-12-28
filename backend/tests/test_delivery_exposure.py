@@ -307,9 +307,23 @@ def test_cbs_client_limit_must_be_dated_fresh_and_sufficient(exposure_context, l
     ctx = exposure_context
     observation(ctx)
     ctx.client.cbs_credit_limit, ctx.client.cbs_synced_at = limit, synced
+    ctx.client.cbs_limit_currency = ctx.app.currency
+    ctx.client.cbs_limit_as_of = synced.date() if synced else None
     ctx.client.save()
     set_rules(ctx, use_cbs_client_limit=True, maximum_age_days=30)
     assert any(fragment in message for message in exposure_assessment(ctx.app)["failures"])
+
+
+@pytest.mark.parametrize("currency,as_of", [("EUR", timezone.localdate()), ("", timezone.localdate()), ("XOF", None)])
+def test_cbs_limit_requires_source_currency_and_value_date(exposure_context, currency, as_of):
+    ctx = exposure_context
+    observation(ctx)
+    ctx.client.cbs_credit_limit = Decimal("9999999")
+    ctx.client.cbs_synced_at = timezone.now()
+    ctx.client.cbs_limit_currency, ctx.client.cbs_limit_as_of = currency, as_of
+    ctx.client.save()
+    set_rules(ctx, use_cbs_client_limit=True, maximum_age_days=30)
+    assert any("devise ou la date" in issue for issue in exposure_assessment(ctx.app)["failures"])
 
 
 def test_latest_writer_cannot_verify_observation(exposure_context):

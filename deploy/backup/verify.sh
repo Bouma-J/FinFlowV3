@@ -78,6 +78,7 @@ print("minio", minio_files, "objets /", minio_bytes, "octets")
 print("secrets_included", m.get("secrets_included"))
 print("git_sha", m.get("git_sha"))
 PY
+run_python "$(host_path "${SCRIPT_DIR}/objects.py")" verify "$(host_path "$SNAP")"
 
 if command -v docker >/dev/null 2>&1; then
   log "TOC pg_restore (liste des objets)"

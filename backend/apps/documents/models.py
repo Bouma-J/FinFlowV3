@@ -24,6 +24,8 @@ class DocumentCategory(ReferenceModel):
         "suivi d'expiration", default=False,
         help_text="Génère des alertes à l'approche de la date d'expiration.",
     )
+    retention_days = models.PositiveIntegerField("conservation après retrait en jours", null=True, blank=True,
+        help_text="Vide : délai général. Zéro : conservation sans purge automatique.")
 
     class Meta(ReferenceModel.Meta):
         verbose_name = "catégorie de document"
@@ -101,10 +103,13 @@ class Document(SoftDeleteModel, TenantScopedModel):
         verbose_name = "document"
         verbose_name_plural = "documents"
         ordering = ["-created_at"]
+        permissions = [("hold_document", "Peut placer ou lever un gel de conservation documentaire")]
         indexes = [
             models.Index(fields=["content_type", "object_id"]),
             models.Index(fields=["tenant", "category"]),
         ]
+
+    hold_reason = models.TextField("motif du gel documentaire", blank=True)
 
     def __str__(self):
         return f"{self.name} (v{self.version})"
@@ -120,3 +125,22 @@ class Document(SoftDeleteModel, TenantScopedModel):
             size += len(chunk)
         self.sha256 = sha.hexdigest()
         self.size_bytes = size
+
+
+class DocumentRenewal(TenantScopedModel):
+    """Suit une échéance précise, y compris après le dépôt du justificatif suivant."""
+    document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name="renewals")
+    due_date = models.DateField()
+    mandatory = models.BooleanField(default=False)
+    owner = models.ForeignKey("accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    replacement = models.ForeignKey(Document, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
+    original_hash = models.CharField(max_length=64, blank=True)
+    reminded_on = models.DateField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-mandatory", "due_date", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["document", "due_date"], name="unique_document_renewal_due"),
+        ]

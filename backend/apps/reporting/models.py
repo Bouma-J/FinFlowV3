@@ -2,6 +2,7 @@
 import uuid
 
 from django.db import models
+from apps.common.models import TenantScopedModel
 
 
 class LoanPerformanceObservation(models.Model):
@@ -9,6 +10,7 @@ class LoanPerformanceObservation(models.Model):
 
     loan = models.ForeignKey("credits.Loan", on_delete=models.CASCADE, related_name="performance_observations")
     source_log = models.UUIDField(unique=True)
+    local_statement = models.OneToOneField("credits.LocalLoanStatement", null=True, blank=True, on_delete=models.PROTECT)
     observed_on = models.DateField(db_index=True)
     observed_at = models.DateTimeField()
     days_overdue = models.PositiveIntegerField()
@@ -80,3 +82,25 @@ class ReportingSnapshot(models.Model):
     def __str__(self):
         target = self.tenant_id or "GROUP"
         return f"{self.scope}/{self.kind} @ {target} ({self.computed_at})"
+
+
+class PortfolioClose(TenantScopedModel):
+    as_of = models.DateField()
+    currency = models.CharField(max_length=3)
+    version = models.PositiveIntegerField()
+    reason = models.CharField(max_length=255)
+    ledger_reference = models.CharField(max_length=100)
+    ledger_principal = models.DecimalField(max_digits=20, decimal_places=2)
+    evidence = models.ForeignKey("documents.Document", related_name="portfolio_closes", on_delete=models.PROTECT)
+    evidence_sha256 = models.CharField(max_length=64)
+    evidence_version = models.PositiveIntegerField()
+    prepared_by = models.ForeignKey("accounts.User", related_name="+", on_delete=models.PROTECT)
+    approved_by = models.ForeignKey("accounts.User", related_name="+", null=True, on_delete=models.PROTECT)
+    approved_at = models.DateTimeField(null=True)
+    inventory = models.JSONField()
+    summary = models.JSONField()
+
+    class Meta:
+        ordering = ["-as_of", "currency", "-version"]
+        constraints = [models.UniqueConstraint(fields=["tenant", "as_of", "currency", "version"], name="unique_portfolio_close")]
+        permissions = [("approve_portfolioclose", "Viser un arrêté du portefeuille rapproché")]

@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+from tests.setup_helpers import book_test_loss, local_write_off_statement
 import pytest
 from django.utils import timezone
 
@@ -31,6 +32,7 @@ from apps.notifications.models import NotificationLog, TenantNotificationSetting
 
 def _cbs(days, amount="0", *, settled=False):
     return {
+        "currency": "XOF",
         "settled": settled,
         "days_overdue": 0 if settled else days,
         "overdue_amount": Decimal("0") if settled else Decimal(str(amount)),
@@ -106,7 +108,7 @@ def test_cbs_overdue_decrease_then_settle(tenant_a, product_a, client_a):
         assert case2.days_overdue == 0
 
 
-def test_promise_kept_when_cbs_settles(tenant_a, product_a, client_a):
+def test_settlement_without_receipts_does_not_prove_a_promise(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         app = CreditApplication.objects.create(
             tenant=tenant_a,
@@ -154,7 +156,7 @@ def test_promise_kept_when_cbs_settles(tenant_a, product_a, client_a):
         )
         refresh_loan_overdue(loan, cbs_status=_cbs(0, settled=True))
         promise.refresh_from_db()
-        assert promise.status == PaymentPromise.Status.KEPT
+        assert promise.status == PaymentPromise.Status.PENDING
 
 
 def test_escalation_to_precontentious_and_history(tenant_a, product_a, client_a):
@@ -451,10 +453,10 @@ def test_broken_promises_and_next_action(tenant_a, product_a, client_a):
         )
         assert refresh_broken_promises() >= 1
         promise.refresh_from_db()
-        assert promise.status == PaymentPromise.Status.BROKEN
+        assert promise.status == PaymentPromise.Status.REVIEW
         case.refresh_from_db()
         assert case.next_action_type == "CALL"
-        assert "Promesse" in case.next_action_note
+        assert "promesse" in case.next_action_note.lower()
 
         set_next_action(
             case,
@@ -511,6 +513,7 @@ def test_apply_restructure_rebuilds_schedule(tenant_a, product_a, client_a):
         )
         before = outstanding_principal(loan)
         assert before == Decimal("12000")
+        local_write_off_statement(loan)
         record = apply_restructure(
             case,
             new_duration_months=3,
@@ -535,7 +538,13 @@ def test_write_off_defaults_loan(tenant_a, product_a, client_a):
         loan, case = _overdue_loan(
             tenant_a, product_a, client_a, days=100, principal="5000", ref="REF-WO"
         )
-        wo = write_off_case(case, reason="Irrécouvrable")
+        local_write_off_statement(loan)
+        from tests.setup_helpers import loss_actors
+        from apps.collections.services import approve_write_off
+        maker, checker = loss_actors(loan)
+        wo = write_off_case(case, reason="Irrécouvrable", user=maker)
+        approve_write_off(wo, user=checker)
+        book_test_loss(wo)
         loan.refresh_from_db()
         case.refresh_from_db()
         assert wo.amount == Decimal("5000")
@@ -579,7 +588,7 @@ def test_reminder_email_skipped_without_client_email(tenant_a, product_a, client
         ).exists()
 
 
-def test_reminder_sms_stub(tenant_a, product_a, client_a):
+def test_reminder_sms_disabled(tenant_a, product_a, client_a):
     with tenant_context(tenant_a.id):
         client_a.phone = "+22370000000"
         client_a.save(update_fields=["phone"])

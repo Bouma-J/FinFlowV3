@@ -48,6 +48,8 @@ CORE_DOCUMENT_CATEGORIES = (
     ("VISITE_TERRAIN", "Rapport de visite terrain", False),
     ("EXPERTISE", "Expertise / évaluation", False),
     ("CREDIT_PIECE", "Pièce du dossier de crédit", False),
+    ("OFFRE_CREDIT", "Offre de crédit remise au client", True),
+    ("REMISE_CREANCE", "Acte signé de remise de créance", False),
     ("CREDIT_OTHER", "Autre pièce crédit", False),
     ("CAUTION_PIECE", "Pièce de caution", False),
     ("GARANTIE_PIECE", "Pièce de garantie", False),

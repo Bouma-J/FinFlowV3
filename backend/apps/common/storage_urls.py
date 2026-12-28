@@ -14,27 +14,28 @@ def is_s3_storage() -> bool:
     return getattr(settings, "STORAGE_BACKEND", "local") == "s3"
 
 
-def sign_client_file_token(client_id, field: str) -> str:
+def sign_client_file_token(client_id, field: str, user_id) -> str:
     """Jeton court pour <img>/<a> sans JWT (stockage local / proxy API)."""
     signer = TimestampSigner(salt=CLIENT_FILE_TOKEN_SALT)
-    return signer.sign(f"{client_id}:{field}")
+    return signer.sign(f"{client_id}:{field}:{user_id}")
 
 
-def verify_client_file_token(
+def client_file_token_user(
     token: str | None,
     client_id,
     field: str,
     *,
     max_age: int = CLIENT_FILE_TOKEN_MAX_AGE,
-) -> bool:
+) -> str | None:
     if not token:
-        return False
+        return None
     signer = TimestampSigner(salt=CLIENT_FILE_TOKEN_SALT)
     try:
         value = signer.unsign(token, max_age=max_age)
     except (BadSignature, SignatureExpired):
-        return False
-    return value == f"{client_id}:{field}"
+        return None
+    subject, _, user_id = value.rpartition(":")
+    return user_id if user_id and subject == f"{client_id}:{field}" else None
 
 
 def _public_s3_endpoint() -> str | None:
@@ -185,8 +186,7 @@ def client_file_url(client, field: str, request=None) -> str | None:
     """
     URL d'un fichier client.
 
-    Préfère une URL MinIO présignée (navigateur → MinIO direct).
-    Repli : proxy API Django si le présigné est indisponible (stockage local).
+    Sert les pièces via le proxy qui recontrôle les droits du porteur à chaque consultation.
     """
     if client is None:
         return None
@@ -194,13 +194,10 @@ def client_file_url(client, field: str, request=None) -> str | None:
     if not file_field or not getattr(file_field, "name", None):
         return None
 
-    if is_s3_storage():
-        url = file_download_url(file_field, expires=3600)
-        if url:
-            return url
-
-    # Repli local / échec présigné : proxy API avec jeton signé (pas d'AllowAny nu)
-    token = sign_client_file_token(client.pk, field)
+    user = getattr(request, "user", None)
+    if not user or not user.is_authenticated:
+        return None
+    token = sign_client_file_token(client.pk, field, user.pk)
     path = f"/api/v1/clients/{client.pk}/files/{field}/?token={token}"
     if request is not None:
         return request.build_absolute_uri(path)

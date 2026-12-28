@@ -75,6 +75,7 @@ import {
 import {
   blankExternalCredit,
   deriveExternalDebt,
+  externalMonthlyService,
   identifiesLoan,
   initialExternalCredits,
   type ExternalCredit,
@@ -562,7 +563,11 @@ export function FinancialAnalysisForm({
     {supplements(stressNames, operatingPurpose ? ["receivable_delay_days"] : [])}
   </>;
   const investmentPurpose = application.purpose_type === "EQUIPMENT" || application.purpose_type === "REAL_ESTATE";
-  const showForecastPlan = path !== "SALARY" || investmentPurpose || ["IN_FINE", "BULLET"].includes(application.repayment_mechanism) || Array.isArray(details.cashflow) && details.cashflow.length > 0;
+  const hasDatedExternalPayment = externalCredits.some((credit) =>
+    identifiesLoan(credit) && credit.status !== "CLOSED" && Boolean(credit.next_payment_date),
+  );
+  const showForecastPlan = path !== "SALARY" || investmentPurpose || hasDatedExternalPayment ||
+    ["IN_FINE", "BULLET"].includes(application.repayment_mechanism) || Array.isArray(details.cashflow) && details.cashflow.length > 0;
   const salesWindowStart = detailNumber("analysis_period_start");
   const salesWindowEnd = detailNumber("analysis_period_end");
   const datedSalesOpen = salesPeriodReading(
@@ -834,16 +839,10 @@ export function FinancialAnalysisForm({
       completeLineTotal(readMoneyLines(details, "extra_charges"));
     income += completeActivityNet(readActivityLines(details));
     const monthlyFactor = period === "ANNUAL" ? 1 / 12 : period === "QUARTERLY" ? 1 / 3 : 1;
-    const paymentAmounts = externalCredits.filter((row) => row.status !== "CLOSED").map((row) => {
-      const raw = row.monthly_payment == null ? "" : String(row.monthly_payment).trim();
-      if (raw === "") return null;
-      const amount = Number(raw);
-      return Number.isFinite(amount) ? amount : null;
-    });
-    const existingInstallments = paymentAmounts.every((item) => item == null)
+    const paymentAmounts = externalCredits.filter((row) => identifiesLoan(row) && row.status !== "CLOSED").map(externalMonthlyService);
+    const existingInstallments = paymentAmounts.some((item) => item == null)
       ? null
       : paymentAmounts.reduce<number>((total, item) => total + (item ?? 0), 0);
-    const externalMonthly = existingInstallments ?? 0;
     const typedWeight = numbers.informal_income_weight.trim();
     const thresholdWeight = Number(configuration.data?.thresholds?.informal_income_weight);
     const weight = typedWeight !== "" && Number.isFinite(Number(typedWeight))
@@ -880,7 +879,8 @@ export function FinancialAnalysisForm({
     }
     const declaredMonthly = income * monthlyFactor;
     const retainedDiffers = Math.abs(declaredMonthly - retained) > 0.5;
-    const disposable = (retainedDiffers ? retained : declaredMonthly) - charges * monthlyFactor - externalMonthly;
+    const incomeBeforeCharges = retainedDiffers ? retained : declaredMonthly;
+    const disposable = existingInstallments == null ? null : incomeBeforeCharges - charges * monthlyFactor - existingInstallments;
     return {
       gross, opex, ebe, net, cashFlow,
       equity: assets - debts,
@@ -911,13 +911,14 @@ export function FinancialAnalysisForm({
       householdHaircut: informalMonthly > 0 && weight !== 100,
       hasOtherActivity,
       existingInstallments,
+      incomeBeforeCharges,
       otherActivityMonthly: otherActivityNet,
       familyMonthly: charges * monthlyFactor,
       retained: retainedDiffers ? retained : null,
       charges,
       disposable,
       perCapita:
-        dependents !== null && dependents !== undefined
+        disposable !== null && dependents !== null && dependents !== undefined
           ? disposable / (dependents + 1)
           : null,
       surplus: (() => {
@@ -959,11 +960,11 @@ export function FinancialAnalysisForm({
   const recordedInstallment = initial?.new_installment != null && String(initial.new_installment).trim() !== "" && Number.isFinite(Number(initial.new_installment))
     ? Number(initial.new_installment)
     : null;
-  const existingMonthly = recap.existingInstallments ?? 0;
-  const incomeBase = creationOpen ? recap.surplus : recap.retained ?? (recap.disposable + recap.familyMonthly + existingMonthly);
-  const availableBeforeLoan = incomeBase == null ? null : incomeBase - recap.familyMonthly - existingMonthly;
+  const existingMonthly = recap.existingInstallments;
+  const incomeBase = creationOpen ? recap.surplus : recap.incomeBeforeCharges;
+  const availableBeforeLoan = incomeBase == null || existingMonthly == null ? null : incomeBase - recap.familyMonthly - existingMonthly;
   const monthlyInstallment = presentAmount(initial?.metrics?.installment);
-  const debtService = monthlyInstallment == null ? null : monthlyInstallment + existingMonthly;
+  const debtService = monthlyInstallment == null || existingMonthly == null ? null : monthlyInstallment + existingMonthly;
   const liveDebtRatio = incomeBase != null && incomeBase > 0 && debtService != null ? Math.round(debtService / incomeBase * 10000) / 100 : null;
 
   const mutation = useMutation({
@@ -2225,7 +2226,7 @@ export function FinancialAnalysisForm({
             <div className="finance-recap">
               {recap.retained != null && <RecapItem label="Revenus retenus après pondération / mois" value={formatMoney(recap.retained, cur)} strong />}
               <RecapItem label="Total charges" value={formatMoney(recap.charges, cur)} />
-              <RecapItem label="Reste à vivre mensuel (avant nouvelle échéance)" value={formatMoney(recap.disposable, cur)} strong />
+              <RecapItem label="Reste à vivre mensuel (avant nouvelle échéance)" value={recap.disposable == null ? "Service des dettes à compléter" : formatMoney(recap.disposable, cur)} strong />
               {recap.perCapita !== null && (
                 <RecapItem
                   label={`Reste à vivre / personne (${(dependents ?? 0) + 1})`}
@@ -2303,7 +2304,15 @@ export function FinancialAnalysisForm({
                 <Money label="Date d'octroi" type="date" value={credit.grant_date} onChange={(value) => updateExternalCredit(index, { grant_date: value })} />
                 <Money label="Date de la dernière échéance" type="date" value={credit.final_due_date} onChange={(value) => updateExternalCredit(index, { final_due_date: value })} />
                 <Money label="Montant initial du crédit" value={credit.initial_amount} onChange={(value) => updateExternalCredit(index, { initial_amount: value })} cur={cur} />
-                <Money label="Mensualité" value={credit.monthly_payment} onChange={(value) => updateExternalCredit(index, { monthly_payment: value })} cur={cur} />
+                <Select label="Périodicité du versement" value={credit.payment_frequency || "MONTHLY"} onChange={(value) => updateExternalCredit(index, { payment_frequency: value, period_payment: "", monthly_payment: "" })}
+                  options={[{value:"WEEKLY",label:"Hebdomadaire"},{value:"FORTNIGHTLY",label:"Tous les 14 jours"},{value:"MONTHLY",label:"Mensuelle"},{value:"QUARTERLY",label:"Trimestrielle"},{value:"SEMIANNUAL",label:"Semestrielle"},{value:"ANNUAL",label:"Annuelle"}]} />
+                <Money label={credit.payment_frequency && credit.payment_frequency !== "MONTHLY" ? "Montant par versement" : "Mensualité"} value={credit.payment_frequency ? credit.period_payment : credit.monthly_payment}
+                  onChange={(value) => updateExternalCredit(index, credit.payment_frequency ? { period_payment: value } : { monthly_payment: value })} cur={cur} />
+                {credit.status !== "CLOSED" && <Text label="Référence du justificatif et motif du différé éventuel" value={credit.service_evidence} onChange={(value) => updateExternalCredit(index, { service_evidence: value })} />}
+                {credit.status !== "CLOSED" && (credit.payment_frequency ? credit.period_payment : credit.monthly_payment).trim() !== "" && Number(credit.payment_frequency ? credit.period_payment : credit.monthly_payment) === 0 && <>
+                  <Money type="date" label="Prochain règlement dû le" value={credit.next_payment_date} onChange={(value) => updateExternalCredit(index, { next_payment_date: value })} />
+                  <Money label="Montant du prochain règlement" value={credit.next_payment_amount} onChange={(value) => updateExternalCredit(index, { next_payment_amount: value })} cur={cur} />
+                </>}
                 <Money label="Encours restant" value={credit.outstanding} onChange={(value) => updateExternalCredit(index, { outstanding: value })} cur={cur} />
                 <Money label="Retard maximum constaté (jours)" value={credit.max_days_late} onChange={(value) => updateExternalCredit(index, { max_days_late: value })} />
               </div>

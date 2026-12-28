@@ -84,14 +84,26 @@ def _sanitize_check(result: dict) -> dict:
     return out
 
 
+class LivenessView(APIView):
+    """Confirme que le processus web répond pendant une indisponibilité de ses dépendances."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = []
+
+    def get(self, request):
+        return Response({"status": "ok"})
+
+
 class HealthView(APIView):
     """
-    Sonde liveness/readiness (DB, Redis, stockage).
+    Sonde de disponibilité des dépendances (base de données, cache, stockage).
     Public pour les probes K8s ; ne révèle pas de secrets.
     """
 
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_classes = []
 
     def get(self, request):
         checks = {

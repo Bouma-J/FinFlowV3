@@ -183,6 +183,7 @@ def seed_collection_list_widgets(*, tenant, user, stdout=None, limit: int = 12):
             case = refresh_loan_overdue(
                 loan,
                 cbs_status={
+                    "currency": "XOF",
                     "settled": False,
                     "days_overdue": days,
                     "overdue_amount": (loan.principal or Decimal("500000")) / 4,
@@ -940,6 +941,7 @@ def seed_bulk_operational_data(
             case = refresh_loan_overdue(
                 loan,
                 cbs_status={
+                    "currency": "XOF",
                     "settled": False,
                     "days_overdue": days_overdue,
                     "overdue_amount": principal / 3,

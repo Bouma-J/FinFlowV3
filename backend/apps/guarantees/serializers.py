@@ -326,7 +326,7 @@ class GuaranteeListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Guarantee
         fields = [
-            "id", "reference", "guarantee_type", "type_display", "agency",
+            "id", "reference", "valuation_currency", "guarantee_type", "type_display", "agency",
             "pledge_category", "client", "client_display",
             "application", "application_reference",
             "belongs_to_applicant", "surety", "surety_display",
@@ -430,7 +430,7 @@ class GuaranteeSerializer(serializers.ModelSerializer):
     class Meta:
         model = Guarantee
         fields = [
-            "id", "reference", "guarantee_type", "type_display", "agency",
+            "id", "reference", "valuation_currency", "guarantee_type", "type_display", "agency",
             "agency_name",
             "pledge_category", "client", "client_display",
             "application", "application_reference",
@@ -562,6 +562,18 @@ class GuaranteeSerializer(serializers.ModelSerializer):
         from apps.common.upload_validation import validate_attrs_uploads
 
         attrs = validate_attrs_uploads(attrs, self.context, check_quota=True)
+        application = attrs.get("application") or getattr(self.instance, "application", None)
+        currency = attrs.get("valuation_currency", getattr(self.instance, "valuation_currency", None))
+        if currency is None and (not application or application.currency == "XOF"):
+            currency = "XOF"  # Contrat des anciens formulaires libellés en XOF.
+        currency = (currency or "").strip().upper()
+        if len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+            raise serializers.ValidationError({"valuation_currency": "Confirmez la devise de l'expertise (code de trois lettres)."})
+        if self.instance and self.instance.valuation_currency and currency != self.instance.valuation_currency:
+            raise serializers.ValidationError({"valuation_currency": "La devise enregistrée ne peut pas être remplacée sur des montants historiques."})
+        if self.instance and (self.instance.guarantee_type == Guarantee.GuaranteeType.DATION or self.instance.status == Guarantee.Status.AWAITING_TRANSFER):
+            raise serializers.ValidationError("Le bien acquis par dation est conservé dans son dossier de réalisation.")
+        attrs["valuation_currency"] = currency
         belongs = attrs.get(
             "belongs_to_applicant",
             getattr(self.instance, "belongs_to_applicant", True),
@@ -955,6 +967,7 @@ class DationAssetSerializer(serializers.ModelSerializer):
     class Meta:
         model = DationAsset
         fields = [
+            "currency",
             "id",
             "source",
             "source_display",
@@ -982,6 +995,7 @@ class DationFeeSerializer(serializers.ModelSerializer):
     class Meta:
         model = DationFee
         fields = [
+            "currency",
             "id",
             "asset",
             "fee_type",
@@ -1127,20 +1141,35 @@ class DationRequestSerializer(serializers.ModelSerializer):
         client = obj.client
         return getattr(client, "display_name", str(client)) if client else ""
 
+    def _settlement_for(self, obj):
+        if getattr(self, "_settlement_pk", None) != obj.pk:
+            self._settlement_data = obj.compute_settlement()
+            self._settlement_pk = obj.pk
+        return self._settlement_data
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        current = data["settlement"]
+        for field in ("fees_client_total", "fees_institution_total", "claim_to_cover", "residual_balance", "surplus_amount"):
+            data[field] = current[field]
+        if not current["currency_verified"]:
+            data["asset_value"] = None
+        return data
+
     def get_assets_total_value(self, obj):
-        return obj.assets_total_value()
+        return self._settlement_for(obj)["assets_total"]
 
     def get_covers_claim(self, obj):
-        return obj.covers_claim()
+        return self._settlement_for(obj)["covers_claim"]
 
     def get_coverage_gap(self, obj):
-        data = obj.compute_settlement()
+        data = self._settlement_for(obj)
         if obj.cbs_total_outstanding is None:
             return None
         return data["coverage_gap"]
 
     def get_settlement(self, obj):
-        data = obj.compute_settlement()
+        data = self._settlement_for(obj)
         return {k: (str(v) if hasattr(v, "quantize") else v) for k, v in data.items()}
 
 

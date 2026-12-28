@@ -1,3 +1,4 @@
+import { formatSuretyCeiling, formatSuretyCommitted, formatSuretyAvailable } from "@/components/suretyAmounts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -169,9 +170,9 @@ export function SuretyDetailPage({
                   {s.is_active ? "Active" : "Inactive"}
                 </span>
                 <span className="muted">
-                  Plafond {Number(s.commitment_ceiling) === 0 ? "Non fixé" : formatMoney(s.commitment_ceiling)} · Engagé{" "}
-                  {formatMoney(s.total_committed)} · Dispo{" "}
-                  {s.available_ceiling == null ? "Sans plafond" : formatMoney(s.available_ceiling)}
+                  Plafond {formatSuretyCeiling(s)} · Engagé{" "}
+                  {formatSuretyCommitted(s)} · Dispo{" "}
+                  {formatSuretyAvailable(s)}
                 </span>
               </div>
             </div>
@@ -233,15 +234,15 @@ export function SuretyDetailPage({
             <dl className="def-list two">
               <div>
                 <dt>Plafond</dt>
-                <dd>{Number(s.commitment_ceiling) === 0 ? "Non fixé" : formatMoney(s.commitment_ceiling)}</dd>
+                <dd>{formatSuretyCeiling(s)}</dd>
               </div>
               <div>
                 <dt>Engagé (actif + appelé)</dt>
-                <dd>{formatMoney(s.total_committed)}</dd>
+                <dd>{formatSuretyCommitted(s)}</dd>
               </div>
               <div>
                 <dt>Disponible</dt>
-                <dd>{s.available_ceiling == null ? "Sans plafond" : formatMoney(s.available_ceiling)}</dd>
+                <dd>{formatSuretyAvailable(s)}</dd>
               </div>
               <div>
                 <dt>Engagements</dt>

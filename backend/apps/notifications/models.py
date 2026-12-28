@@ -33,8 +33,7 @@ class TenantNotificationSettings(BaseModel):
         help_text=(
             "Lorsque le circuit est approuvé : e-mail à l'initiateur du dossier "
             "(et aux intervenants) pour l'informer que le dossier est validé "
-            "et qu'il peut générer les contrats à faire signer. "
-            "Couvre aussi les autres fins de circuit selon les options ci-dessous."
+            "et qu'il peut générer les contrats à faire signer."
         ),
     )
     notify_on_rejection = models.BooleanField(
@@ -53,6 +52,8 @@ class TenantNotificationSettings(BaseModel):
             "lorsque le dossier est renvoyé pour correction."
         ),
     )
+    document_reminder_days = models.PositiveSmallIntegerField("Préavis de renouvellement GED (jours)", default=30)
+    document_repeat_days = models.PositiveSmallIntegerField("Intervalle des rappels GED (0 désactive les courriels)", default=7)
     notify_collection_email = models.BooleanField(
         "relances recouvrement par e-mail",
         default=False,
@@ -62,12 +63,11 @@ class TenantNotificationSettings(BaseModel):
         ),
     )
     notify_collection_sms = models.BooleanField(
-        "relances recouvrement par SMS (stub)",
-        default=False,
-        help_text=(
-            "Journalise une tentative SMS (provider non branché : statut SKIPPED)."
-        ),
+        "relances recouvrement par SMS", default=False,
     )
+    sms_provider = models.CharField("prestataire de remise SMS", max_length=100, blank=True)
+    sms_policy = models.CharField("référence de la politique de contact", max_length=120, blank=True)
+    sms_consent_required = models.BooleanField("accord explicite exigé", default=True)
     notify_collection_transfer = models.BooleanField(
         "alerte transfert de tranche",
         default=True,
@@ -150,6 +150,7 @@ class NotificationLog(TenantScopedModel):
         REJECTION = "REJECTION", "Rejet"
         RETURN = "RETURN", "Renvoi"
         COLLECTION_REMINDER = "COLLECTION_REMINDER", "Relance recouvrement"
+        DOCUMENT_RENEWAL = "DOCUMENT_RENEWAL", "Renouvellement de pièce"
         COLLECTION_TRANSFER = "COLLECTION_TRANSFER", "Transfert de tranche"
         COLLECTION_DIALOGUE = "COLLECTION_DIALOGUE", "Dialogue recouvrement"
 
@@ -158,7 +159,15 @@ class NotificationLog(TenantScopedModel):
         SENT = "SENT", "Envoyé"
         FAILED = "FAILED", "Échec"
         SKIPPED = "SKIPPED", "Ignoré"
+        HANDOFF = "HANDOFF", "Bordereau retiré"
+        ACCEPTED = "ACCEPTED", "Accepté par le prestataire"
+        DELIVERED = "DELIVERED", "Remis au destinataire"
+        REJECTED = "REJECTED", "Rejeté par le prestataire"
+        AMBIGUOUS = "AMBIGUOUS", "Remise à rapprocher"
 
+    event_key = models.CharField(max_length=180, unique=True, null=True, editable=False)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
     kind = models.CharField(max_length=20, choices=Kind.choices)
     status = models.CharField(
         max_length=10, choices=Status.choices, default=Status.PENDING
@@ -184,3 +193,34 @@ class NotificationLog(TenantScopedModel):
 
     def __str__(self):
         return f"{self.get_kind_display()} — {self.get_status_display()}"
+
+
+class SmsContactChoice(TenantScopedModel):
+    client = models.ForeignKey("clients.Client", on_delete=models.PROTECT)
+    phone = models.CharField(max_length=20)
+    granted = models.BooleanField()
+    reference = models.CharField(max_length=160)
+    recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+
+
+class SmsDispatch(TenantScopedModel):
+    log = models.OneToOneField(NotificationLog, on_delete=models.PROTECT)
+    case = models.ForeignKey("collections.CollectionCase", on_delete=models.PROTECT, related_name="sms_dispatches")
+    day = models.DateField()
+    phone = models.CharField(max_length=20)
+    provider = models.CharField(max_length=100)
+    policy = models.CharField(max_length=120)
+    contact_choice = models.ForeignKey(SmsContactChoice, null=True, on_delete=models.PROTECT)
+    provider_id = models.CharField(max_length=120, blank=True)
+    events = models.JSONField(default=list)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["case", "day"], name="one_sms_reminder_per_case_day"),
+            models.UniqueConstraint(fields=["tenant", "provider", "provider_id"], condition=~models.Q(provider_id=""),
+                                    name="unique_sms_provider_message"),
+        ]

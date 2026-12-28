@@ -5,10 +5,12 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from apps.collections.access import require_finflow_admin
+from apps.accounts.sensitive_changes import IndependentReviewMixin, connector_summary, live_routing_change, request_change
+from apps.common.tenancy import get_current_tenant_id
 
 from apps.common.viewsets import TenantScopedReadOnlyViewSet, TenantScopedViewSet
 
-from .models import CoreBankingConnector, IntegrationLog
+from .models import CoreBankingConnector, IntegrationLog, PortfolioImportLine
 from .portfolio_import import (
     enqueue_initial_portfolio_import,
     import_cbs_portfolio,
@@ -23,12 +25,13 @@ from .serializers import (
 from .services import CoreBankingError, probe_credit_situation, resolve_active_connector, send_operation
 
 
-class CoreBankingConnectorViewSet(TenantScopedViewSet):
+class CoreBankingConnectorViewSet(IndependentReviewMixin, TenantScopedViewSet):
     queryset = CoreBankingConnector.objects.all()
     serializer_class = CoreBankingConnectorSerializer
     action_perms = {
         "test_operation": ["corebanking.change_corebankingconnector"],
         "import_portfolio": ["corebanking.change_corebankingconnector"],
+        "portfolio_lines": ["corebanking.change_corebankingconnector"],
         "sync_referentials": ["corebanking.change_corebankingconnector"],
         "probe_situation": ["corebanking.view_corebankingconnector"],
     }
@@ -42,6 +45,15 @@ class CoreBankingConnectorViewSet(TenantScopedViewSet):
 
     def get_queryset(self):
         return super().get_queryset().order_by("name", "id")
+
+    def propose_change(self, connector, attrs):
+        if live_routing_change(connector, attrs, get_current_tenant_id()):
+            return request_change("CONNECTOR", connector, attrs, self.request.user, connector_summary(connector, attrs))
+
+    def perform_destroy(self, instance):
+        if instance.is_active and instance.base_url:
+            raise ValidationError("Faites viser la désactivation de ce connecteur avant sa suppression.")
+        super().perform_destroy(instance)
 
     def perform_create(self, serializer):
         super().perform_create(serializer)
@@ -148,6 +160,22 @@ class CoreBankingConnectorViewSet(TenantScopedViewSet):
         except CoreBankingError as exc:
             raise ValidationError({"detail": str(exc)}) from exc
         return Response(report)
+
+    @action(detail=True, methods=["get"], url_path="portfolio-lines")
+    def portfolio_lines(self, request, pk=None):
+        require_finflow_admin(request.user)
+        connector = self.get_object()
+        records = PortfolioImportLine.objects.filter(connector=connector)
+        state = request.query_params.get("state")
+        if state:
+            if state not in PortfolioImportLine.State.values:
+                raise ValidationError("Statut de reprise inconnu.")
+            records = records.filter(state=state)
+        batch = request.query_params.get("batch")
+        if batch:
+            records = records.filter(batch=batch)
+        rows = records.values("batch", "position", "reference", "state", "detail", "updated_at", "loan_id")
+        return self.get_paginated_response(self.paginate_queryset(rows))
 
     @action(detail=True, methods=["post"], url_path="import-portfolio")
     def import_portfolio(self, request, pk=None):

@@ -306,7 +306,7 @@ export function GuaranteeDetailPage({
                   <Badge value="DATION" label="Issue d'une dation" />
                 )}
                 <span className="muted">
-                  Valeur actualisée : {formatMoney(g.current_value)}
+                  Valeur actualisée : {formatMoney(g.current_value, g.valuation_currency || "devise à confirmer")}
                 </span>
               </div>
             </div>
@@ -377,7 +377,7 @@ export function GuaranteeDetailPage({
                 to={`/dations/${completedDationId}`}
               >
                 <Unlock size={15} />
-                Voir la dation de réalisation
+                Voir la décision de dation
               </Link>
             )}
             {canViewDations && originDationId && (
@@ -551,7 +551,7 @@ export function GuaranteeDetailPage({
               }
             />
             <Row
-              term="Réalisée par"
+              term="Décision de dation liée"
               value={
                 completedDationId ? (
                   <PermLink
@@ -613,7 +613,7 @@ export function GuaranteeDetailPage({
               term="Valeur d'expertise"
               value={
                 g.expertise_value != null && g.expertise_value !== ""
-                  ? formatMoney(g.expertise_value)
+                  ? formatMoney(g.expertise_value, g.valuation_currency || "devise à confirmer")
                   : undefined
               }
             />
@@ -621,7 +621,7 @@ export function GuaranteeDetailPage({
               term="Valeur actualisée"
               value={
                 g.current_value != null && g.current_value !== ""
-                  ? formatMoney(g.current_value)
+                  ? formatMoney(g.current_value, g.valuation_currency || "devise à confirmer")
                   : undefined
               }
             />
@@ -629,7 +629,7 @@ export function GuaranteeDetailPage({
               term="Valeur à considérer"
               value={
                 g.value_to_consider != null && g.value_to_consider !== ""
-                  ? formatMoney(g.value_to_consider)
+                  ? formatMoney(g.value_to_consider, g.valuation_currency || "devise à confirmer")
                   : undefined
               }
             />
@@ -660,7 +660,7 @@ export function GuaranteeDetailPage({
               term="Montant assuré"
               value={
                 g.insured_amount != null && g.insured_amount !== ""
-                  ? formatMoney(g.insured_amount)
+                  ? formatMoney(g.insured_amount, g.valuation_currency || "devise à confirmer")
                   : undefined
               }
             />
@@ -787,7 +787,7 @@ export function GuaranteeDetailPage({
                 term="Inscriptions antérieures"
                 value={
                   g.prior_lien_amount != null && g.prior_lien_amount !== ""
-                    ? formatMoney(g.prior_lien_amount)
+                    ? formatMoney(g.prior_lien_amount, g.valuation_currency || "devise à confirmer")
                     : undefined
                 }
               />
@@ -844,12 +844,12 @@ export function GuaranteeDetailPage({
               <Row
                 term="Valeur d'acquisition"
                 value={
-                  g.acquisition_value && formatMoney(g.acquisition_value)
+                  g.acquisition_value && formatMoney(g.acquisition_value, g.valuation_currency || "devise à confirmer")
                 }
               />
               <Row
                 term="Valeur estimée à la revente"
-                value={g.resale_value && formatMoney(g.resale_value)}
+                value={g.resale_value && formatMoney(g.resale_value, g.valuation_currency || "devise à confirmer")}
               />
               <Row
                 term="Date d'estimation"
@@ -870,7 +870,7 @@ export function GuaranteeDetailPage({
               <Row
                 term="Cours de la matière première"
                 value={
-                  g.raw_material_price && formatMoney(g.raw_material_price)
+                  g.raw_material_price && formatMoney(g.raw_material_price, g.valuation_currency || "devise à confirmer")
                 }
               />
             </dl>
@@ -920,7 +920,7 @@ export function GuaranteeDetailPage({
                 }
               />
               <Row term="Numéro de compte" value={g.account_number} />
-              <Row term="Solde" value={g.balance && formatMoney(g.balance)} />
+              <Row term="Solde" value={g.balance && formatMoney(g.balance, g.valuation_currency || "devise à confirmer")} />
               <Row
                 term="Taux de rémunération"
                 value={g.remuneration_rate && `${g.remuneration_rate} %`}
@@ -1029,7 +1029,7 @@ export function GuaranteeDetailPage({
                     <td>{m.movement_type_display || m.movement_type}</td>
                     <td>
                       {m.value != null && m.value !== ""
-                        ? formatMoney(m.value)
+                        ? formatMoney(m.value, g.valuation_currency || "devise à confirmer")
                         : "—"}
                     </td>
                     <td>{m.comment || "—"}</td>

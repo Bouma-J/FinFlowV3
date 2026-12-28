@@ -15,12 +15,13 @@ export type CollateralSummary = {
     reference: string;
     guarantee_type_display: string;
     gross_value: string | null;
+    valuation_currency: string;
     prior_lien_amount: string;
     realization_costs: string | null;
     retained_value: string;
     haircut_pct: string;
   }[];
-  guarantees_retained_total: string;
+  guarantees_retained_total: string | null;
   guarantee_gross_coverage_pct: string | null;
   guarantee_coverage_pct: string | null;
   guarantee_gap: string | null;
@@ -31,6 +32,7 @@ export type CollateralSummary = {
     surety_name: string;
     amount: string;
     ceiling: string;
+    ceiling_currency?: string;
     total_committed: string;
     available_ceiling: string | null;
   }[];
@@ -167,11 +169,11 @@ export function CollateralSummaryCard({
                       {g.guarantee_type_display}
                       {g.reference ? ` · ${g.reference}` : ""}
                     </td>
-                    <td>{g.gross_value != null ? formatMoney(g.gross_value, cur) : "À préciser"}</td>
+                    <td>{g.gross_value != null ? formatMoney(g.gross_value, g.valuation_currency || "devise à confirmer") : "À préciser"}</td>
                     <td>{g.haircut_pct} %</td>
-                    <td>{formatMoney(g.prior_lien_amount, cur)}</td>
-                    <td>{g.realization_costs != null ? formatMoney(g.realization_costs, cur) : "Non renseignés"}</td>
-                    <td>{formatMoney(g.retained_value, cur)}</td>
+                    <td>{formatMoney(g.prior_lien_amount, g.valuation_currency || "devise à confirmer")}</td>
+                    <td>{g.realization_costs != null ? formatMoney(g.realization_costs, g.valuation_currency || "devise à confirmer") : "Non renseignés"}</td>
+                    <td>{g.valuation_currency === cur ? formatMoney(g.retained_value, cur) : "Hors couverture"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -225,11 +227,11 @@ export function CollateralSummaryCard({
                     <td>{formatMoney(s.amount, cur)}</td>
                     <td>
                       {_dec(s.ceiling) > 0
-                        ? formatMoney(s.ceiling, cur)
+                        ? formatMoney(s.ceiling, s.ceiling_currency || "(devise à confirmer)")
                         : "Ouvert"}
                     </td>
                     <td>{formatMoney(s.total_committed, cur)}</td>
-                    <td>{s.available_ceiling != null ? formatMoney(s.available_ceiling, cur) : "Ouvert"}</td>
+                    <td>{s.available_ceiling != null ? formatMoney(s.available_ceiling, cur) : (_dec(s.ceiling) > 0 ? "À rapprocher" : "Ouvert")}</td>
                   </tr>
                 ))}
               </tbody>

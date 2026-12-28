@@ -28,6 +28,8 @@ from .models import (
     LitigationFile,
     LoanRestructure,
     PaymentPromise,
+    ConfirmedPromisePayment,
+    PromiseAllocation,
     Repayment,
     WriteOff,
 )
@@ -414,6 +416,14 @@ def fetch_cbs_overdue_for_loan(loan: Loan, as_of=None) -> dict:
     """Interroge le CBS (crd/situation) et calcule jours / montant de retard."""
     from apps.corebanking.services import CoreBankingError, get_loan_status
 
+    if loan.cbs_disbursement_status == "LOCAL" and not loan_cbs_reference(loan):
+        from apps.credits.local_statements import latest_statement, statement_status
+
+        statement = latest_statement(loan, on_date=as_of or timezone.localdate())
+        if statement is None:
+            raise CoreBankingError("Situation locale inconnue à cette date. Rapprochez un relevé vérifié.")
+        return statement_status(statement)
+
     ref = loan_cbs_reference(loan)
     if not ref:
         raise CoreBankingError(
@@ -425,6 +435,7 @@ def fetch_cbs_overdue_for_loan(loan: Loan, as_of=None) -> dict:
     status = get_loan_status(
         loan.tenant_id,
         ref,
+        currency=app.currency,
         code_adherent=getattr(client, "cbs_client_id", None) or None,
         num_manuel=getattr(client, "cbs_account_number", None) or None,
         num_piece_identite=getattr(client, "national_id", None) or None,
@@ -443,10 +454,13 @@ def fetch_cbs_overdue_for_loan(loan: Loan, as_of=None) -> dict:
         "outstanding": status.get("outstanding"),
         "oldest_due": status.get("oldest_due"),
         "observation_source": status.get("observation_source"),
+        "source_as_of": status.get("source_as_of"),
+        "source_ref_confirmed": status.get("source_ref_confirmed"),
         "observed_at": status.get("observed_at"),
         "log_id": status.get("log_id"),
         "currency": status.get("currency"),
         "schedule": status.get("schedule"),
+        "confirmed_payments": status.get("confirmed_payments", []),
     }
 
 
@@ -464,17 +478,22 @@ def _normalize_cbs_overdue_payload(cbs_status: dict) -> tuple[bool, int, Decimal
 @transaction.atomic
 def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
     """
-    Recalcule le retard d'un prêt **depuis le CBS** puis actualise le
-    dossier de recouvrement (tranches, PAR). L'échéancier FinFlow n'est
-    pas utilisé pour les jours / le montant d'impayé.
+    Actualise les tranches et le PAR avec la situation bancaire du prêt
+    ou l'arrêté de caisse rapproché pour un prêt en suivi local.
     """
-    if loan.status == Loan.Status.CBS_REVIEW:
+    if loan.status in (Loan.Status.CBS_REVIEW, Loan.Status.DEFAULTED):
         return CollectionCase.objects.filter(loan=loan).first()
     as_of = as_of or date.today()
     from apps.corebanking.services import CoreBankingError
     try:
         if cbs_status is None:
             cbs_status = fetch_cbs_overdue_for_loan(loan, as_of=as_of)
+        if cbs_status.get("currency") != loan.application.currency:
+            raise CoreBankingError("La devise du solde est absente ou différente de celle du prêt.")
+        if cbs_status.get("observation_source") == "CBS" and (
+            cbs_status.get("source_as_of") != as_of.isoformat() or not cbs_status.get("source_ref_confirmed")
+        ):
+            raise CoreBankingError("Le prêt et la date de la situation doivent être confirmés par la banque.")
         if (cbs_status.get("overdue_status_known") is False or
                 any(cbs_status.get(key) in (None, "") for key in ("days_overdue", "overdue_amount"))):
             raise CoreBankingError("Situation des impayés non confirmée par le CBS.")
@@ -490,12 +509,20 @@ def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
         cbs_status
     )
     from apps.reporting.performance import record_observation
-    record_observation(loan, cbs_status)
     existing = CollectionCase.objects.filter(loan=loan).first()
-    previous_amount = (
-        Decimal(existing.overdue_amount) if existing is not None else None
-    )
+    if existing and cbs_status.get("observation_source") == "CBS" and cbs_status.get("log_id"):
+        try:
+            with transaction.atomic():
+                for movement in cbs_status.get("confirmed_payments") or []:
+                    _allocate_promise_payment(loan, "CBS", movement["reference"], movement["amount"],
+                                              movement["date"], str(cbs_status["log_id"]))
+        except ValueError as exc:
+            existing.cbs_sync_error = str(exc)[:255]
+            existing.cbs_synced_at = timezone.now()
+            existing.save(update_fields=["cbs_sync_error", "cbs_synced_at"])
+            return existing
 
+    record_observation(loan, cbs_status)
     if settled or (days_overdue <= 0 and overdue_amount <= 0):
         case = existing
         if case:
@@ -513,18 +540,13 @@ def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
                     "cbs_sync_error",
                 ]
             )
-            _mark_promises_kept_from_cbs(
-                case,
-                previous_amount=previous_amount,
-                new_amount=Decimal("0"),
-                settled=settled,
-            )
             if case.stage != CollectionCase.Stage.CLOSED:
                 change_case_stage(
                     case,
                     CollectionCase.Stage.CLOSED,
                     automatic=True,
-                    reason="Soldé au CBS" if settled else "Impayés régularisés au CBS",
+                    reason=("Relevé local rapproché" if cbs_status.get("observation_source") == "LOCAL_STATEMENT"
+                            else ("Soldé au CBS" if settled else "Impayés régularisés au CBS")),
                 )
         if settled and loan.status == Loan.Status.ACTIVE:
             loan.status = Loan.Status.CLOSED
@@ -548,14 +570,6 @@ def refresh_loan_overdue(loan: Loan, as_of=None, *, cbs_status=None):
             "cbs_sync_error",
         ]
     )
-    if previous_amount is not None:
-        _mark_promises_kept_from_cbs(
-            case,
-            previous_amount=previous_amount,
-            new_amount=case.overdue_amount,
-            settled=False,
-        )
-
     if created:
         case.stage_changed_at = timezone.now()
         update_fields = ["stage_changed_at"]
@@ -612,12 +626,15 @@ def apply_repayment_to_schedule(repayment: Repayment, *, as_of=None, cbs_status=
     if repayment.loan.status == Loan.Status.CBS_REVIEW:
         raise ValueError("Le décaissement doit être rapproché avant tout encaissement.")
     as_of = as_of or repayment.payment_date or date.today()
-    remaining = Decimal(repayment.amount)
-    if remaining <= 0:
-        return refresh_loan_overdue(
-            repayment.loan, as_of=as_of, cbs_status=cbs_status
-        )
+    if repayment.amount > 0:
+        allocate_to_installments(repayment)
+        allocate_confirmed_repayment(repayment)
+    return refresh_loan_overdue(repayment.loan, as_of=as_of, cbs_status=cbs_status)
 
+
+def allocate_to_installments(repayment):
+    """Imputer dans l'ordre du calendrier sous la transaction de l'appelant."""
+    remaining = Decimal(repayment.amount)
     installments = (
         repayment.loan.installments.exclude(status=Installment.Status.PAID)
         .order_by("due_date", "number")
@@ -643,57 +660,49 @@ def apply_repayment_to_schedule(repayment: Repayment, *, as_of=None, cbs_status=
             inst.status = Installment.Status.PARTIAL
         inst.save(update_fields=["status", "amount_paid"])
 
-    _mark_kept_promises(repayment)
-    return refresh_loan_overdue(
-        repayment.loan, as_of=as_of, cbs_status=cbs_status
-    )
-
-
-def _mark_kept_promises(repayment: Repayment):
-    case = getattr(repayment.loan, "collection_case", None)
-    if case is None:
-        return
-    _mark_promises_kept_from_cbs(
-        case,
-        previous_amount=Decimal(repayment.amount),
-        new_amount=Decimal("0"),
-        settled=False,
-    )
-
-
-def _mark_promises_kept_from_cbs(
-    case: CollectionCase,
-    *,
-    previous_amount,
-    new_amount,
-    settled: bool,
-):
-    """Une baisse d'impayé CBS (ou un solde) honore les promesses en attente."""
-    pending = case.promises.filter(
-        status=PaymentPromise.Status.PENDING
-    ).order_by("promised_date")
-    if settled:
-        for promise in pending:
-            promise.status = PaymentPromise.Status.KEPT
-            promise.save(update_fields=["status"])
-        return
-    if previous_amount is None:
-        return
-    leftover = Decimal(previous_amount) - Decimal(new_amount)
-    if leftover <= 0:
-        return
-    for promise in pending:
-        if leftover <= 0:
-            break
-        if Decimal(promise.amount) <= leftover:
-            promise.status = PaymentPromise.Status.KEPT
-            promise.save(update_fields=["status"])
-            leftover -= Decimal(promise.amount)
+    return remaining
 
 
 @transaction.atomic
-def refresh_broken_promises(as_of=None) -> int:
-    """Passe en BROKEN les promesses PENDING dont la date est dépassée.
+def _allocate_promise_payment(loan, source, reference, amount, payment_date, evidence_reference):
+    case = CollectionCase.objects.select_for_update().filter(loan=loan).first()
+    if not case:
+        return
+    movement, created = ConfirmedPromisePayment.objects.get_or_create(
+        tenant_id=loan.tenant_id, loan=loan, source=source, reference=reference,
+        defaults={"amount": amount, "payment_date": payment_date, "evidence_reference": evidence_reference},
+    )
+    if not created:
+        if movement.amount != amount or movement.payment_date != payment_date:
+            raise ValueError("Le mouvement de règlement a changé. Un rapprochement est nécessaire.")
+        return
+    promises = case.promises.select_for_update().filter(
+        status__in=[PaymentPromise.Status.PENDING, PaymentPromise.Status.REVIEW, PaymentPromise.Status.BROKEN],
+        created_at__date__lte=payment_date, promised_date__gte=payment_date,
+    ).order_by("promised_date", "created_at", "pk")
+    remaining = amount
+    for promise in promises:
+        allocated = sum(promise.allocations.values_list("amount", flat=True), Decimal(0))
+        applied = min(promise.amount - allocated, remaining)
+        if applied <= 0:
+            continue
+        PromiseAllocation.objects.create(tenant_id=loan.tenant_id, promise=promise, payment=movement, amount=applied)
+        if allocated + applied == promise.amount:
+            promise.status = PaymentPromise.Status.KEPT
+            promise.save(update_fields=["status"])
+        remaining -= applied
+        if remaining == 0:
+            break
+
+
+def allocate_confirmed_repayment(repayment):
+    _allocate_promise_payment(repayment.loan, "LOCAL", str(repayment.pk), repayment.amount,
+                              repayment.payment_date, repayment.reference or str(repayment.pk))
+
+
+@transaction.atomic
+def refresh_broken_promises(as_of=None, *, tenant_id=None) -> int:
+    """Demande le rapprochement des promesses échues dont le paiement reste incomplet.
 
     Planifie une reprise de contact si aucune prochaine action future n'existe.
     """
@@ -708,21 +717,24 @@ def refresh_broken_promises(as_of=None) -> int:
         .select_related("case")
         .order_by("promised_date")
     )
+    if tenant_id is not None:
+        qs = qs.filter(tenant_id=tenant_id)
     count = 0
-    for promise in qs:
-        promise.status = PaymentPromise.Status.BROKEN
-        promise.save(update_fields=["status"])
-        count += 1
-        case = promise.case
-        if case is None:
+    for pk, case_id in qs.values_list("pk", "case_id"):
+        case = CollectionCase.all_tenants.select_for_update().get(pk=case_id)
+        changed = PaymentPromise.all_tenants.filter(pk=pk, status=PaymentPromise.Status.PENDING).update(
+            status=PaymentPromise.Status.REVIEW, updated_at=timezone.now(),
+        )
+        if not changed:
             continue
-        if case.next_action_date and case.next_action_date >= as_of:
+        count += 1
+        if case.stage == CollectionCase.Stage.CLOSED or (case.next_action_date and case.next_action_date >= as_of):
             continue
         set_next_action(
             case,
             action_date=as_of,
             action_type=CollectionActionType.CALL,
-            note="Promesse non tenue",
+            note="Vérifier les règlements de la promesse échue",
         )
     return count
 
@@ -905,11 +917,17 @@ def outstanding_principal(loan: Loan) -> Decimal:
     return total
 
 
-CBS_RESTRUCTURE_NOTE = (
-    "Perfect ne dispose pas d'API de restructuration. La décision est "
-    "interne à FinFlow : l'échéancier CBS reste inchangé tant qu'il n'est "
-    "pas saisi manuellement dans le core banking."
-)
+def estimated_on_book_principal(loan: Loan):
+    if loan.status == Loan.Status.CLOSED:
+        return Decimal(0)
+    if loan.status == Loan.Status.DEFAULTED:
+        return Decimal(0) if loan.write_offs.filter(status=WriteOff.Status.BOOKED).exists() else None
+    if loan.status != Loan.Status.ACTIVE or not loan.installments.exists():
+        return None
+    return outstanding_principal(loan)
+
+
+CBS_RESTRUCTURE_NOTE = "Après approbation, rapprochez l’avenant exécuté et l’écriture du CBS ou du grand livre."
 
 
 def _json_schedule_preview(schedule, outstanding, new_rate, new_duration):
@@ -954,17 +972,28 @@ def build_restructure_preview(
     if loan.status != Loan.Status.ACTIVE:
         raise ValueError("Seuls les prêts actifs peuvent être restructurés.")
     new_duration_months = int(new_duration_months)
-    if new_duration_months < 1:
-        raise ValueError("La durée doit être d'au moins 1 mois.")
+    if not 1 <= new_duration_months <= 360:
+        raise ValueError("La durée doit être comprise entre 1 et 360 mois.")
 
-    outstanding = outstanding_principal(loan)
-    if outstanding <= 0:
-        raise ValueError("Aucun capital restant dû à restructurer.")
+    evidence = financial_principal_evidence(loan)
+    outstanding = Decimal(evidence["principal"])
 
     effective_date = effective_date or timezone.localdate()
-    first_due_date = first_due_date or (effective_date + timedelta(days=30))
+    if effective_date < max(loan.disbursed_at, date.fromisoformat(evidence["as_of"])):
+        raise ValueError("La date d’effet doit suivre ou coïncider avec la situation de capital utilisée.")
+    from apps.credits.services import _add_periods, _next_business_day
+    from apps.credits.simulation import conventions_for_application
+    conventions = conventions_for_application(loan.application)
+    if first_due_date is None:
+        first_due_date = _add_periods(effective_date, loan.application.periodicity or "MONTHLY", 1)
+        if conventions["engine"] == "LEGACY":
+            first_due_date = _next_business_day(first_due_date)
+    if first_due_date <= effective_date:
+        raise ValueError("La première échéance doit suivre la date d’effet.")
     previous_rate = Decimal(loan.interest_rate)
     new_rate = Decimal(str(new_rate if new_rate is not None else previous_rate))
+    if not new_rate.is_finite() or new_rate < 0:
+        raise ValueError("Le taux de restructuration doit être positif ou nul.")
 
     app = loan.application
     mechanism = getattr(app, "repayment_mechanism", None) or RepaymentMechanism.DEGRESSIVE
@@ -978,29 +1007,40 @@ def build_restructure_preview(
         start_date=effective_date,
         first_due_date=first_due_date,
         savings_rate=loan.mandatory_savings_rate or 0,
-        mechanism=mechanism,
+        mechanism=mechanism, tenant_id=loan.tenant_id, conventions=conventions,
     )
     if not schedule:
         raise ValueError("Impossible de générer le nouvel échéancier.")
+    if schedule[0]["due_date"] <= effective_date:
+        raise ValueError("La première échéance ajustée doit suivre la date d’effet.")
 
     preview = _json_schedule_preview(
         schedule, outstanding, new_rate, new_duration_months
     )
+    preview["balance_evidence"] = evidence
+    preview["conventions"] = conventions
+    preview["currency"] = loan.application.currency
     preview["previous_duration_months"] = loan.duration_months
     preview["previous_rate"] = str(previous_rate)
     preview["effective_date"] = effective_date.isoformat()
-    preview["first_due_date"] = first_due_date.isoformat()
+    preview["nominal_schedule_anchor"] = first_due_date.isoformat()
     return preview
+
+
+def schedule_evidence(loan):
+    fields = ("number", "due_date", "principal_due", "interest_due", "savings_due", "total_due", "amount_paid", "status")
+    return [{key: str(value) for key, value in row.items()}
+            for row in loan.installments.order_by("number").values(*fields)]
 
 
 def _assert_no_pending_financial(loan: Loan) -> None:
     if loan.status == Loan.Status.CBS_REVIEW:
         raise ValueError("Le décaissement doit être rapproché avant une opération financière.")
     if LoanRestructure.objects.filter(
-        loan=loan, status=LoanRestructure.Status.PENDING
+        loan=loan, status__in=[LoanRestructure.Status.PENDING, LoanRestructure.Status.APPROVED]
     ).exists():
         raise ValueError("Une demande de restructuration est déjà en attente.")
-    if WriteOff.objects.filter(loan=loan, status=WriteOff.Status.PENDING).exists():
+    if WriteOff.objects.filter(loan=loan, status__in=[WriteOff.Status.PENDING, WriteOff.Status.AUTHORIZED]).exists():
         raise ValueError("Une demande de passage en perte est déjà en attente.")
 
 
@@ -1043,7 +1083,7 @@ def propose_restructure(
 ) -> LoanRestructure:
     """Enregistre une demande d'analyse. N'altère pas l'échéancier FinFlow."""
     loan = (
-        Loan.objects.select_for_update()
+        Loan.objects.select_for_update(of=("self",))
         .select_related("application", "collection_case")
         .get(pk=loan.pk)
     )
@@ -1055,6 +1095,8 @@ def propose_restructure(
         live = getattr(loan, "collection_case", None)
         if live is not None and live.stage != CollectionCase.Stage.CLOSED:
             case = live
+    elif case.loan_id != loan.pk or case.tenant_id != loan.tenant_id:
+        raise ValueError("Le dossier de recouvrement doit correspondre au prêt et à sa filiale.")
     elif case.stage == CollectionCase.Stage.CLOSED:
         raise ValueError("Le dossier de recouvrement est clôturé.")
 
@@ -1066,6 +1108,7 @@ def propose_restructure(
         first_due_date=first_due_date,
         effective_date=effective_date,
     )
+    preview["previous_installments"] = schedule_evidence(loan)
     effective = date.fromisoformat(preview["effective_date"])
     first_due = date.fromisoformat(preview["first_due_date"])
 
@@ -1108,8 +1151,9 @@ def propose_restructure(
 @transaction.atomic
 def approve_restructure(record: LoanRestructure, *, user=None, comment: str = "") -> LoanRestructure:
     """Valide l'analyse. N'injecte rien au CBS et ne rebuild pas l'échéancier."""
+    Loan.objects.select_for_update().get(pk=record.loan_id)
     record = (
-        LoanRestructure.objects.select_for_update()
+        LoanRestructure.objects.select_for_update(of=("self",))
         .select_related("loan", "case")
         .get(pk=record.pk)
     )
@@ -1118,18 +1162,27 @@ def approve_restructure(record: LoanRestructure, *, user=None, comment: str = ""
     if record.loan.status == Loan.Status.CBS_REVIEW:
         raise ValueError("Le prêt est en attente de rapprochement bancaire.")
     _require_other_decider(record, user)
+    if not record.requested_by_id or not user or not user.is_authenticated or not user.is_active:
+        raise ValueError("La demande et son visa nécessitent deux utilisateurs identifiés.")
+    evidence = financial_principal_evidence(record.loan)
+    original = (record.proposed_schedule or {}).get("balance_evidence") or {}
+    if (record.outstanding_principal != Decimal(evidence["principal"]) or
+            any(original.get(key) != evidence[key] for key in ("currency", "source")) or
+            (evidence["source"] == "CBS" and original.get("reference") != evidence["reference"])):
+        raise ValueError("La base du réaménagement a changé ou manque. Reprenez la proposition sur un arrêté vérifié.")
+    record.proposed_schedule = {**record.proposed_schedule, "approved_evidence": evidence}
     record.status = LoanRestructure.Status.APPROVED
     record.applied_by = user if user and getattr(user, "is_authenticated", False) else None
     record.decided_at = timezone.now()
     record.decision_comment = (comment or "").strip()
     record.save(
-        update_fields=["status", "applied_by", "decided_at", "decision_comment"]
+        update_fields=["status", "applied_by", "decided_at", "decision_comment", "proposed_schedule"]
     )
     _log_restructure_action(
         record.case,
         result="Restructuration approuvée",
         comment=(
-            f"Décision interne — à saisir dans Perfect. {CBS_RESTRUCTURE_NOTE}"
+            f"Décision interne. {CBS_RESTRUCTURE_NOTE}"
             + (f" — {record.decision_comment}" if record.decision_comment else "")
         ),
         action_date=timezone.localdate(),
@@ -1139,7 +1192,7 @@ def approve_restructure(record: LoanRestructure, *, user=None, comment: str = ""
 
 @transaction.atomic
 def reject_restructure(record: LoanRestructure, *, user=None, comment: str = "") -> LoanRestructure:
-    record = LoanRestructure.objects.select_for_update().select_related("case").get(
+    record = LoanRestructure.objects.select_for_update(of=("self",)).select_related("case").get(
         pk=record.pk
     )
     if record.status != LoanRestructure.Status.PENDING:
@@ -1164,11 +1217,28 @@ def reject_restructure(record: LoanRestructure, *, user=None, comment: str = "")
     return record
 
 
+def withdraw_before_posting(record, *, user, reason):
+    from rest_framework.exceptions import PermissionDenied
+    if not user or not user.is_active or not user.has_perm(f"collections.change_{record._meta.model_name}"):
+        raise PermissionDenied("Le retrait d’une décision autorisée nécessite une habilitation de décision.")
+    _require_other_decider(record, user)
+    if not (reason or "").strip():
+        raise ValueError("Indiquez le motif de retrait après vérification de la non-exécution.")
+    field = "proposed_schedule" if isinstance(record, LoanRestructure) else "balance_evidence"
+    detail = {"reason": reason.strip(), "by": str(user.pk), "at": timezone.now().isoformat()}
+    setattr(record, field, {**(getattr(record, field) or {}), "withdrawal": detail})
+    record.status = record.Status.CANCELLED
+    record.save(update_fields=["status", field])
+    return record
+
+
 @transaction.atomic
-def cancel_restructure(record: LoanRestructure, *, user=None) -> LoanRestructure:
-    record = LoanRestructure.objects.select_for_update().select_related("case").get(
+def cancel_restructure(record: LoanRestructure, *, user=None, reason="") -> LoanRestructure:
+    record = LoanRestructure.objects.select_for_update(of=("self",)).select_related("case").get(
         pk=record.pk
     )
+    if record.status == LoanRestructure.Status.APPROVED:
+        return withdraw_before_posting(record, user=user, reason=reason)
     if record.status != LoanRestructure.Status.PENDING:
         raise ValueError("Cette demande n'est plus en attente.")
     initiator_id = record.requested_by_id
@@ -1220,6 +1290,33 @@ def apply_restructure(
     )
 
 
+def financial_principal_evidence(loan):
+    from apps.corebanking.services import CoreBankingError, loan_balance_evidence
+    if loan.status != Loan.Status.ACTIVE:
+        raise ValueError("Seul un prêt actif peut faire l’objet de cette décision financière.")
+    if loan.cbs_disbursement_status == "LOCAL" and not loan_cbs_reference(loan):
+        from apps.credits.local_statements import latest_statement
+        statement = latest_statement(loan, on_date=timezone.localdate())
+        if not statement or statement.as_of != timezone.localdate() or statement.currency != loan.application.currency:
+            raise ValueError("Rapprochez le capital du prêt avec un arrêté local du jour dans la devise du dossier.")
+        doc = statement.evidence
+        if (doc.is_deleted or doc.verification_status != "VERIFIED" or not doc.file
+                or (doc.expiry_date and doc.expiry_date < timezone.localdate())
+                or not doc.sha256 or doc.sha256 != statement.evidence_sha256 or doc.version != statement.evidence_version):
+            raise ValueError("La pièce de l’arrêté local doit correspondre à sa version vérifiée.")
+        evidence = {"source": "LOCAL", "observation": str(statement.pk), "reference": statement.reference,
+                    "principal": str(statement.principal_balance), "currency": statement.currency,
+                    "as_of": statement.as_of.isoformat()}
+    else:
+        try:
+            evidence = loan_balance_evidence(loan, loan_cbs_reference(loan))
+        except CoreBankingError as exc:
+            raise ValueError(str(exc)) from exc
+    if Decimal(evidence["principal"]) <= 0:
+        raise ValueError("Le capital restant dû doit être strictement positif.")
+    return evidence
+
+
 @transaction.atomic
 def propose_write_off(
     case: CollectionCase,
@@ -1229,11 +1326,7 @@ def propose_write_off(
     reason: str = "",
     user=None,
 ) -> WriteOff:
-    loan = (
-        Loan.objects.select_for_update()
-        .select_related("collection_case")
-        .get(pk=case.loan_id)
-    )
+    loan = Loan.objects.select_for_update().get(pk=case.loan_id)
     if loan.status == Loan.Status.CLOSED:
         raise ValueError("Le prêt est déjà soldé.")
     if loan.status == Loan.Status.DEFAULTED:
@@ -1244,17 +1337,19 @@ def propose_write_off(
     _assert_no_pending_financial(loan)
 
     write_off_date = write_off_date or timezone.localdate()
-    if amount is None:
-        amount = case.overdue_amount or outstanding_principal(loan)
-    amount = Decimal(str(amount))
-    if amount <= 0:
-        amount = outstanding_principal(loan)
+    evidence = financial_principal_evidence(loan)
+    principal = Decimal(evidence["principal"])
+    if amount is not None and Decimal(str(amount)) != principal:
+        raise ValueError("Le passage en perte intégral doit porter sur la totalité du capital restant dû confirmé.")
+    if write_off_date != timezone.localdate():
+        raise ValueError("La date du passage en perte doit correspondre à l’arrêté du jour.")
 
     record = WriteOff.objects.create(
         tenant_id=case.tenant_id,
         case=case,
         loan=loan,
-        amount=amount,
+        amount=principal,
+        balance_evidence={"requested": evidence},
         write_off_date=write_off_date,
         reason=reason,
         status=WriteOff.Status.PENDING,
@@ -1266,13 +1361,14 @@ def propose_write_off(
         action_type=CollectionActionType.LEGAL,
         action_date=write_off_date,
         result="Demande de passage en perte",
-        comment=f"Montant {amount} — {reason}",
+        comment=f"Montant {principal} — {reason}",
     )
     return record
 
 
 @transaction.atomic
 def approve_write_off(record: WriteOff, *, user=None, comment: str = "") -> WriteOff:
+    Loan.objects.select_for_update().get(pk=record.loan_id)
     record = (
         WriteOff.objects.select_for_update()
         .select_related("loan", "case")
@@ -1282,15 +1378,25 @@ def approve_write_off(record: WriteOff, *, user=None, comment: str = "") -> Writ
         raise ValueError("Cette demande n'est plus en attente.")
     if record.loan.status == Loan.Status.CBS_REVIEW:
         raise ValueError("Le prêt est en attente de rapprochement bancaire.")
+    if not record.requested_by_id or not user or not user.is_active or not user.is_authenticated:
+        from rest_framework.exceptions import PermissionDenied
+        raise PermissionDenied("La demande et son approbation doivent identifier deux intervenants actifs distincts.")
     _require_other_decider(record, user)
-    record.status = WriteOff.Status.APPLIED
+    evidence = financial_principal_evidence(record.loan)
+    original = (record.balance_evidence or {}).get("requested") or {}
+    if (record.amount != Decimal(evidence["principal"]) or original.get("currency") != evidence["currency"]
+            or original.get("source") != evidence["source"]
+            or (evidence["source"] == "CBS" and original.get("reference") != evidence["reference"])):
+        raise ValueError("Le capital confirmé ou sa source a changé. Une nouvelle demande est nécessaire.")
+    record.balance_evidence = {**record.balance_evidence, "approved": evidence}
+    record.write_off_date = timezone.localdate()
+    record.status = WriteOff.Status.AUTHORIZED
     record.approved_by = user if user and getattr(user, "is_authenticated", False) else None
     record.decided_at = timezone.now()
     record.decision_comment = (comment or "").strip()
     record.save(
-        update_fields=["status", "approved_by", "decided_at", "decision_comment"]
+        update_fields=["status", "approved_by", "decided_at", "decision_comment", "balance_evidence", "write_off_date"]
     )
-    _execute_write_off(record.case, record.loan, record, user=user)
     return record
 
 
@@ -1322,8 +1428,10 @@ def reject_write_off(record: WriteOff, *, user=None, comment: str = "") -> Write
 
 
 @transaction.atomic
-def cancel_write_off(record: WriteOff, *, user=None) -> WriteOff:
+def cancel_write_off(record: WriteOff, *, user=None, reason="") -> WriteOff:
     record = WriteOff.objects.select_for_update().select_related("case").get(pk=record.pk)
+    if record.status == WriteOff.Status.AUTHORIZED:
+        return withdraw_before_posting(record, user=user, reason=reason)
     if record.status != WriteOff.Status.PENDING:
         raise ValueError("Cette demande n'est plus en attente.")
     initiator_id = record.requested_by_id
@@ -1345,6 +1453,12 @@ def cancel_write_off(record: WriteOff, *, user=None) -> WriteOff:
 
 
 def _execute_write_off(case: CollectionCase, loan: Loan, record: WriteOff, *, user=None) -> None:
+    evidence = (record.balance_evidence or {}).get("approved") or {}
+    if (record.status != WriteOff.Status.BOOKED or not record.approved_by_id
+            or record.approved_by_id == record.requested_by_id or not record.requested_by_id
+            or evidence.get("principal") is None or Decimal(evidence["principal"]) != record.amount
+            or evidence.get("currency") != loan.application.currency):
+        raise ValueError("Le passage en perte nécessite une décision distincte sur le capital total confirmé.")
     if loan.status == Loan.Status.CLOSED:
         raise ValueError("Le prêt est déjà soldé.")
     if loan.status == Loan.Status.DEFAULTED:
@@ -1356,17 +1470,11 @@ def _execute_write_off(case: CollectionCase, loan: Loan, record: WriteOff, *, us
     case.next_action_date = None
     case.next_action_type = ""
     case.next_action_note = ""
-    case.days_overdue = 0
-    case.overdue_amount = 0
-    case.par_class = CollectionCase.ParClass.HEALTHY
     case.save(
         update_fields=[
             "next_action_date",
             "next_action_type",
             "next_action_note",
-            "days_overdue",
-            "overdue_amount",
-            "par_class",
         ]
     )
     if case.stage != CollectionCase.Stage.CLOSED:
@@ -1397,21 +1505,11 @@ def write_off_case(
     reason: str = "",
     user=None,
 ) -> WriteOff:
-    """Compat tests : propose puis applique (sans second regard)."""
-    record = propose_write_off(
-        case,
-        amount=amount,
-        write_off_date=write_off_date,
-        reason=reason or "Passage en perte",
-        user=user,
+    """Entrée historique : soumettre au circuit commun de second regard."""
+    return propose_write_off(
+        case, amount=amount, write_off_date=write_off_date,
+        reason=reason or "Passage en perte", user=user,
     )
-    # Les appels service historiques n'ont pas de second acteur : on exécute.
-    record.status = WriteOff.Status.APPLIED
-    record.approved_by = user if user and getattr(user, "is_authenticated", False) else None
-    record.decided_at = timezone.now()
-    record.save(update_fields=["status", "approved_by", "decided_at"])
-    _execute_write_off(record.case, record.loan, record, user=user)
-    return record
 
 
 LITIGATION_SCALAR_FIELDS = (
@@ -1758,26 +1856,6 @@ def notify_upcoming_hearings(*, within_days: int = 7) -> dict:
     return {"sent": sent, "skipped": skipped, "failed": failed, "as_of": target.isoformat()}
 
 
-def send_sms_stub(*, tenant, phone: str, message: str) -> tuple[str, str]:
-    """
-    Stub SMS — aucun provider branché (FEATURE_SMS=False par défaut).
-    Retourne (status, error_message) avec status SKIPPED.
-    """
-    from django.conf import settings
-
-    if not getattr(settings, "FEATURE_SMS", False):
-        return (
-            "SKIPPED",
-            "Canal SMS désactivé (FEATURE_SMS=0). Aucun envoi.",
-        )
-    if not phone:
-        return "SKIPPED", "Aucun numéro de téléphone."
-    return (
-        "SKIPPED",
-        "Provider SMS non configuré (stub). Message non envoyé.",
-    )
-
-
 def _loan_application(case):
     loan = getattr(case, "loan", None)
     return getattr(loan, "application", None) if loan else None
@@ -1796,7 +1874,7 @@ def _collection_reminder_body(case: CollectionCase) -> tuple[str, str, str]:
     tenant = getattr(case, "tenant", None)
     filiale = (getattr(tenant, "name", None) or "votre établissement").strip()
     phone = (getattr(tenant, "phone", None) or "").strip()
-    currency = getattr(tenant, "currency", None) or "XOF"
+    currency = app.currency
     amount_label = _format_money(case.overdue_amount, currency)
     days = case.days_overdue
     agency = getattr(app, "agency", None) if app else None
@@ -1836,9 +1914,10 @@ def send_collection_reminder(
     *,
     channel: str = "EMAIL",
     force: bool = False,
+    user=None,
 ) -> dict:
     """
-    Envoie une relance EMAIL (SMTP filiale) ou SMS (stub).
+    Envoie un courriel ou prépare la remise du SMS au prestataire de la filiale.
     Crée une CollectionAction et un NotificationLog.
     """
     from apps.notifications.mail import send_email_for_tenant
@@ -1846,15 +1925,25 @@ def send_collection_reminder(
 
     channel = (channel or "EMAIL").upper()
     if case.loan.status == Loan.Status.CBS_REVIEW:
-        return {"status": "SKIPPED", "reason": "Décaissement en attente de rapprochement"}
+        return {"status": "SKIPPED", "channel": channel, "reason": "Décaissement en attente de rapprochement"}
     if case.stage == CollectionCase.Stage.CLOSED:
-        return {"status": "SKIPPED", "reason": "Dossier clôturé"}
+        return {"status": "SKIPPED", "channel": channel, "reason": "Dossier clôturé"}
 
+    if case.loan.cbs_disbursement_status == "LOCAL" and not loan_cbs_reference(case.loan):
+        from apps.credits.local_statements import latest_statement
+        statement = latest_statement(case.loan, on_date=timezone.localdate())
+        if not statement or statement.overdue_amount <= 0 or statement.overdue_amount != case.overdue_amount:
+            return {"status": "SKIPPED", "channel": channel, "reason": "Impayé local à rapprocher sur un arrêté du jour"}
+
+    today = timezone.localdate()
+    if channel == "SMS":
+        from apps.notifications.sms import queue_reminder
+        day = case.next_action_date if case.next_action_type == "SMS" and case.next_action_date and case.next_action_date <= today else today
+        return queue_reminder(case, day=day, user=user)
     tenant = case.tenant
     prefs = TenantNotificationSettings.for_tenant(tenant)
     client = getattr(case.loan.application, "client", None)
     subject, text, html = _collection_reminder_body(case)
-    today = timezone.localdate()
 
     if channel == "EMAIL":
         if not force and (not prefs.enabled or not prefs.notify_collection_email):
@@ -1905,40 +1994,6 @@ def send_collection_reminder(
             )
         return {"status": status, "log_id": str(log.id), "channel": "EMAIL"}
 
-    if channel == "SMS":
-        from django.conf import settings
-
-        if not getattr(settings, "FEATURE_SMS", False):
-            return {
-                "status": "SKIPPED",
-                "channel": "SMS",
-                "reason": "Canal SMS désactivé (FEATURE_SMS=0)",
-            }
-        if not force and (not prefs.enabled or not prefs.notify_collection_sms):
-            return {"status": "SKIPPED", "reason": "Relances SMS désactivées"}
-        phone = (getattr(client, "phone", None) or "").strip()
-        sms_status, sms_error = send_sms_stub(
-            tenant=tenant, phone=phone, message=text[:160]
-        )
-        log = NotificationLog.objects.create(
-            tenant_id=case.tenant_id,
-            kind=NotificationLog.Kind.COLLECTION_REMINDER,
-            status=sms_status,
-            subject=f"SMS — {subject}"[:255],
-            recipients=[phone] if phone else [],
-            body_preview=text[:160],
-            error_message=sms_error,
-        )
-        CollectionAction.objects.create(
-            tenant_id=case.tenant_id,
-            case=case,
-            action_type=CollectionActionType.SMS,
-            action_date=today,
-            result="Relance SMS (stub)",
-            comment=sms_error,
-        )
-        return {"status": sms_status, "log_id": str(log.id), "channel": "SMS"}
-
     return {"status": "SKIPPED", "reason": f"Canal inconnu: {channel}"}
 
 
@@ -1962,7 +2017,7 @@ def send_due_collection_reminders(*, as_of=None) -> dict:
             "loan__application__client",
         )
     )
-    stats = {"email_sent": 0, "sms_stub": 0, "skipped": 0, "failed": 0}
+    stats = {"email_sent": 0, "sms_prepared": 0, "skipped": 0, "failed": 0}
     from apps.common.tenancy import tenant_context
 
     for case in qs.iterator():
@@ -1972,9 +2027,10 @@ def send_due_collection_reminders(*, as_of=None) -> dict:
             if status == "SENT":
                 stats["email_sent"] += 1
                 set_next_action(case, action_date=None, action_type="", note="")
-            elif status == "SKIPPED" and case.next_action_type == CollectionActionType.SMS:
-                stats["sms_stub"] += 1
-                set_next_action(case, action_date=None, action_type="", note="")
+            elif case.next_action_type == "SMS" and result.get("dispatch_id") and not result.get("previous"):
+                stats["sms_prepared"] += 1
+                CollectionCase.objects.filter(pk=case.pk, next_action_date=case.next_action_date, next_action_type="SMS",
+                                              next_action_note=case.next_action_note).update(next_action_date=None, next_action_type="", next_action_note="")
             elif status == "FAILED":
                 stats["failed"] += 1
             else:

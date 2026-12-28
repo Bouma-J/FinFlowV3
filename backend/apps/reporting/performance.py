@@ -1,4 +1,4 @@
-"""Cohortes des prêts, calculées sur des observations datées du CBS."""
+"""Cohortes des prêts, calculées sur des situations CBS et relevés locaux rapprochés."""
 from decimal import Decimal, InvalidOperation
 
 from django.db.models import OuterRef, Subquery
@@ -136,7 +136,9 @@ def portfolio_cohorts(loan_qs):
     for row in (*groups.values(), *by_currency.values()):
         row["par30_observed_pct"] = _rate(row["principal_at_risk"], row["principal"])
         row["first_late_observed_pct"] = _rate(row["first_late"], row["first_observed"])
+    from .score_performance import score_cohorts
     return {
+        "score_monitoring": score_cohorts(loan_qs, today),
         "as_of": today.isoformat(),
         "totals": [by_currency[currency] for currency in sorted(by_currency)],
         "rows": sorted(groups.values(), key=lambda g: (g["period"], g["product"], g["profile"], g["currency"]), reverse=True),

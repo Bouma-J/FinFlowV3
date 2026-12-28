@@ -10,7 +10,7 @@ export interface ParameterDefinition {
 export type ParameterValues = Record<string, string | number | boolean>;
 export interface CustomFieldDefinition { id: string; label: string; type: "text" | "number" | "boolean" | "date" | "choice"; required: boolean; choices: string[]; contract_variable?: boolean }
 export interface FormConfiguration { client_fields: CustomFieldDefinition[]; analysis_fields: CustomFieldDefinition[]; analysis_sections: { id: string; visible: boolean }[] }
-export interface KycConfiguration { required_fields: string[]; required_documents: string[]; check_expiry: boolean; validity_days: number; independent_review?: boolean }
+export interface KycConfiguration { required_fields: string[]; required_documents: string[]; check_expiry: boolean; validity_days: number; independent_review?: boolean; require_screening?: boolean; require_bic?: boolean; require_relations?: boolean }
 export interface ClientReferenceEntry { code: string; label: string; active: boolean; cbs_code: string }
 export type ClientReferences = Record<"civility" | "marital_status" | "id_document_type" | "legal_form", ClientReferenceEntry[]>;
 export interface EligibilityRule {
@@ -44,7 +44,14 @@ export interface PricingCharge {
   code: string; label: string; mode: "PERCENT" | "AMOUNT"; value: string;
   min_amount: string | null; max_amount: string | null; tax_rate: string;
 }
+export interface RegulatedOfferRule {
+  country: string; licence: "" | "BANK" | "CREDIT_INSTITUTION" | "MICROFINANCE";
+  from: string; until: string; qualification: string;
+  charges_complete: boolean; savings_at_maturity: boolean;
+  insurance_fee_code?: string; exempt_fee_codes?: string[];
+}
 export interface PricingTariff {
+  regulated_offer?: RegulatedOfferRule | null;
   engine: "LEGACY" | "CONFIGURED"; currency: string;
   interest_rate: PricingRate; fees_rate: PricingRate; mandatory_savings_rate: PricingRate;
   allow_manual_fees: boolean; max_total_fees_pct: string | null; processing_tax_rate: string;

@@ -2,7 +2,7 @@
 import { useState, type ReactNode } from "react";
 import { formatDate, formatMoney } from "@/components/ui";
 import { FINANCIAL_SUPPLEMENTS } from "@/components/FinancialAnalysisSupplements";
-import { identifiesLoan, savedExternalCredits } from "@/components/externalCredits";
+import { externalMonthlyService, identifiesLoan, savedExternalCredits } from "@/components/externalCredits";
 import { FinancialStatementsReadout, ActivityStatementReading } from "@/components/FinancialStatementsSection";
 import { PRODUCT_NATURES, PRODUCTION_IDENTITY, PRODUCTION_STOCKS, productAmount, productFigures, productNature, retainedActivityMargin } from "@/components/productLine";
 import { purchaseHistoryReading, purchaseLineAmount } from "@/components/purchaseHistory";
@@ -603,7 +603,10 @@ export function financialAnalysisWarnings(a: FinancialAnalysis, currency: string
   if (Array.isArray(m.forecast_incomplete_months) && m.forecast_incomplete_months.length) warnings.push(`Flux incomplets · ${monthSummary(m.forecast_incomplete_months)}.`);
   if (m.installment_known === false) warnings.push("L’échéancier ne peut pas être calculé. Les indicateurs dépendant du nouveau crédit sont indisponibles.");
   if (m.tpe_safety_ok === false) warnings.push("L’échéance dépasse la capacité restante après retenue de prudence.");
-  if (m.debt_service_reconciled === false) warnings.push("Le total des mensualités détaillées diffère de la dette mensuelle déclarée.");
+  if (m.debt_service_known === false) warnings.push("Capacité indéterminée. Vérifiez les échéances externes, leurs justificatifs et le total du service de la dette.");
+  if (Array.isArray(m.external_service_unverified_rows) && m.external_service_unverified_rows.length) {
+    warnings.push(`Justificatif à référencer pour les engagements externes n° ${m.external_service_unverified_rows.join(", ")}.`);
+  }
   const stress = m.stress_assumptions as { missing_bases?: string[] } | undefined;
   if (stress?.missing_bases?.length) warnings.push("Le scénario sous stress est incomplet. Vérifier les bases des hypothèses.");
   return warnings;
@@ -1110,13 +1113,15 @@ export function FinancialAnalysisReadout({ analysis: a, currency, part, paymentC
         {credit.grant_date && <div><dt>Date d'octroi</dt><dd>{shortDate(credit.grant_date)}</dd></div>}
         {credit.final_due_date && <div><dt>Dernière échéance</dt><dd>{shortDate(credit.final_due_date)}</dd></div>}
         {credit.initial_amount && <div><dt>Montant initial</dt><dd>{formatMoney(numeric(credit.initial_amount), currency)}</dd></div>}
-        {credit.monthly_payment && <div><dt>Mensualité</dt><dd>{formatMoney(numeric(credit.monthly_payment), currency)}</dd></div>}
+        <div><dt>Équivalent mensuel</dt><dd>{moneyCell(externalMonthlyService(credit), currency)}</dd></div>
+        {credit.next_payment_date && <div><dt>Prochain règlement</dt><dd>{shortDate(credit.next_payment_date)} · {moneyCell(numeric(credit.next_payment_amount), currency)}</dd></div>}
         {credit.outstanding && <div><dt>Encours restant</dt><dd>{formatMoney(numeric(credit.outstanding), currency)}</dd></div>}
         {credit.max_days_late && <div><dt>Retard maximum constaté</dt><dd>{credit.max_days_late} j</dd></div>}
         {credit.bureau_checked && <div><dt>Centrale des risques / BIC</dt><dd>{credit.bureau_checked === "yes" ? `Consultée${credit.bureau_date ? ` le ${shortDate(credit.bureau_date)}` : ""}` : "Non consultée"}</dd></div>}
         {credit.incidents && <div><dt>Incidents de paiement</dt><dd>{credit.incidents === "yes" ? "Oui" : "Non"}</dd></div>}
       </dl>
       <Note label="Détails des incidents / engagements externes" text={credit.incidents_detail} />
+      <Note label="Justificatif du service de la dette" text={credit.service_evidence} />
     </article>)}
     {hasExistingDebt && <dl className="def-list two">
       {a.existing_debt_institution && <div><dt>Institution</dt><dd>{a.existing_debt_institution}</dd></div>}

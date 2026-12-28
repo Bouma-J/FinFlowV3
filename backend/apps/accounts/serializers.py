@@ -883,6 +883,15 @@ class MeSerializer(serializers.ModelSerializer):
 
 
 class DelegationSerializer(serializers.ModelSerializer):
+    product_label = serializers.CharField(source="product.label", read_only=True, default="")
+    agency_name = serializers.CharField(source="agency.name", read_only=True, default="")
+    limit_currency = serializers.SerializerMethodField()
+
+    def get_limit_currency(self, obj):
+        if obj.product_id:
+            return obj.product.currency
+        return obj.delegator.tenant.currency if obj.delegator.tenant_id else None
+
     status_display = serializers.CharField(source="status.label", read_only=True)
     is_currently_valid = serializers.BooleanField(read_only=True)
     delegator_display = serializers.SerializerMethodField()
@@ -901,7 +910,7 @@ class DelegationSerializer(serializers.ModelSerializer):
             "end_date",
             "is_active",
             "is_currently_valid",
-            "status", "status_display",
+            "status", "status_display", "limit_currency", "product_label", "agency_name",
             "max_amount", "product", "agency", "step_kind", "approval_required", "approved_by", "approved_at",
             "created_at",
         ]

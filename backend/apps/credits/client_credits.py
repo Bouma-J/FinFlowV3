@@ -14,6 +14,7 @@ RECEIVED_STATUSES = {
 OPEN_EXCLUDED = {
     CreditApplication.Status.CANCELLED,
     CreditApplication.Status.REJECTED,
+    CreditApplication.Status.CBS_DECLINED,
 }
 
 
@@ -45,13 +46,18 @@ def _client_ids(client):
 
 def _verify_cbs(tenant_id, client, application, loan, reference, currency):
     if not reference:
+        local = loan is not None and loan.cbs_disbursement_status == "LOCAL"
+        day = getattr(loan, "latest_local_date", None)
+        balance = getattr(loan, "latest_local_balance", None)
         return {
             "cbs_loan_reference": "",
             "cbs_settled": None,
             "cbs_outstanding": None,
             "cbs_currency": currency,
             "cbs_error": None,
-            "cbs_status_label": "Pas de référence CBS",
+            "cbs_status_label": ("Suivi par relevé local" if day else "Situation locale inconnue")
+                                if local else "Pas de référence CBS",
+            "local_statement": {"as_of": day.isoformat(), "total_balance": str(balance)} if day else None,
         }
     try:
         situation = get_loan_status(tenant_id, reference, currency=currency, **_client_ids(client))
@@ -85,16 +91,26 @@ def received_credits(*, client, tenant_id, exclude_application_id=None):
     )
     if exclude_application_id:
         applications = applications.exclude(pk=exclude_application_id)
+    from django.db.models import OuterRef, Subquery
+    from .local_statement_models import LocalLoanStatement
+    latest = LocalLoanStatement.all_tenants.filter(tenant_id=tenant_id, loan_id=OuterRef("pk"))
     loans = {
         loan.application_id: loan
         for loan in Loan.all_tenants.filter(
             tenant_id=tenant_id, application__client_id=client.pk,
-        ).select_related("application")
+        ).select_related("application").annotate(
+            latest_local_date=Subquery(latest.values("as_of")[:1]),
+            latest_local_balance=Subquery(latest.values("total_balance")[:1]),
+        )
     }
     credits = []
     open_requests = 0
+    awaiting_reconciliation = 0
     for application in applications:
         loan = loans.get(application.pk)
+        if application.status == CreditApplication.Status.CBS_REVIEW or (loan and loan.status == Loan.Status.CBS_REVIEW):
+            awaiting_reconciliation += 1
+            continue
         received = loan is not None or application.status in RECEIVED_STATUSES
         if not received:
             if application.status not in OPEN_EXCLUDED:
@@ -135,5 +151,6 @@ def received_credits(*, client, tenant_id, exclude_application_id=None):
         "settled_count": settled,
         "defaulted_count": defaulted,
         "open_request_count": open_requests,
+        "awaiting_reconciliation_count": awaiting_reconciliation,
         "credits": credits,
     }

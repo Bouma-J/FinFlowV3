@@ -26,8 +26,16 @@ pytestmark = pytest.mark.django_db
 
 
 @pytest.fixture
-def sim_connector(tenant_a):
+def sim_connector(tenant_a, product_a):
+    from apps.clients.models import Client
+    from apps.tenants.models import Agency
     with tenant_context(tenant_a.id):
+        agency = Agency.objects.create(tenant=tenant_a, code="DEMO", name="Agence", cbs_point_of_service_id="DEMO-PS")
+        product_a.cbs_product_code = "DEMO-CREDIT"
+        product_a.save(update_fields=["cbs_product_code"])
+        for row in default_simulated_overdue_portfolio():
+            Client.objects.create(tenant=tenant_a, cbs_client_id=row["codeAdherent"], agency=agency,
+                                  last_name=row["nomAdherent"])
         return CoreBankingConnector.objects.create(
             tenant=tenant_a,
             name="CBS Simulate",
@@ -221,6 +229,7 @@ def test_parse_xlsx_and_csv_dossier_refs():
     assert parse_cbs_dossier_refs(xlsx) == [
         "CBS-IMP-GEST-001",
         "CBS-IMP-REC-002",
+        "CBS-IMP-GEST-001",
     ]
 
     csv_file = SimpleUploadedFile(
@@ -228,7 +237,7 @@ def test_parse_xlsx_and_csv_dossier_refs():
         b"reference\nCBS-IMP-JUR-003\n\nCBS-IMP-JUR-003\n",
         content_type="text/csv",
     )
-    assert parse_cbs_dossier_refs(csv_file) == ["CBS-IMP-JUR-003"]
+    assert parse_cbs_dossier_refs(csv_file) == ["CBS-IMP-JUR-003", "CBS-IMP-JUR-003"]
 
 
 def test_import_from_file_refs_calls_situation(tenant_a, sim_connector):
@@ -335,3 +344,66 @@ def test_import_task_catches_connector_failure(tenant_a, sim_connector):
         )
     assert stats["errors"]
     assert "interrompu" in stats["errors"][0]["error"]
+
+
+def test_unknown_terms_or_branch_quarantined_then_reimported(tenant_a, sim_connector):
+    from apps.corebanking.models import PortfolioImportLine
+
+    reference = default_simulated_overdue_portfolio()[0]["refDemande"]
+    def run(row):
+        sim_connector.mapping_rules["simulate"]["overdue_portfolio"] = [row]
+        sim_connector.save(update_fields=["mapping_rules"])
+        return import_cbs_portfolio(tenant_a.id, connector=sim_connector)
+
+    with tenant_context(tenant_a.id):
+        source = default_simulated_overdue_portfolio()[0]
+        for key in ("capitalInitial", "dateDeblocage", "dureeMois", "taux"):
+            row = dict(source)
+            del row[key]
+            result = run(row)
+            assert result["review"] == 1 and result["loans_created"] == 0, result
+            assert not Loan.objects.exists()
+        result = run({**source, "idPointService": "INCONNU"})
+        assert result["review"] == 1 and result["loans_created"] == 0
+        assert not CollectionCase.objects.exists()
+        result = run(source)
+        assert result["loans_created"] == 1, result
+        loan = Loan.objects.get()
+        assert loan.principal == int(source["capitalInitial"])
+        assert loan.application.agency.cbs_point_of_service_id == source["idPointService"]
+        assert str(loan.disbursed_at) == source["dateDeblocage"]
+        attempts = PortfolioImportLine.objects.filter(reference=reference)
+        assert attempts.filter(state="RESOLVED", loan=loan).count() == 5
+        assert not attempts.filter(state="REVIEW").exists()
+        assert attempts.filter(state="CREATED", loan=loan).count() == 1
+
+
+def test_import_duplicate_and_partial_installment(tenant_a, sim_connector):
+    from decimal import Decimal
+    from apps.corebanking.models import PortfolioImportLine
+    from apps.reporting.services import build_dashboard, build_group_breakdown
+
+    with tenant_context(tenant_a.id):
+        row = default_simulated_overdue_portfolio()[0]
+        row["datas"][0].update(statut="Partiellement payée", montantPaye="500", resteAPayer="24500")
+        sim_connector.mapping_rules["simulate"]["overdue_portfolio"] = [row]
+        sim_connector.save(update_fields=["mapping_rules"])
+        ref = row["refDemande"]
+        result = import_cbs_portfolio(tenant_a.id, connector=sim_connector, loan_refs=[ref, ref])
+        assert result["duplicates"] == result["loans_created"] == 1, result
+        assert PortfolioImportLine.objects.filter(batch=result["batch"]).count() == 2
+        assert Loan.objects.get().installments.get(number=1).amount_paid == Decimal("500")
+        dashboard = build_dashboard(tenant_a.pk)
+        assert dashboard["portfolio"]["active_loans"] == 1
+        assert dashboard["portfolio"]["disbursed_total"] == 0
+        assert dashboard["portfolio"]["balances_by_currency"][0]["imported_loans"] == 1
+        assert dashboard["credits"]["summary"]["total"] == 0
+        assert not build_group_breakdown({})
+
+
+def test_import_size_limit_and_refs_containing_header_words():
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    refs = [f"DOSSIER-{n}" for n in range(5001)]
+    with pytest.raises(ValueError, match="5000"):
+        parse_cbs_dossier_refs(SimpleUploadedFile("lot.csv", "\n".join(refs).encode()))
+    assert parse_cbs_dossier_refs(SimpleUploadedFile("petit.csv", b"reference\nDOSSIER-1\nCONTRAT-2")) == ["DOSSIER-1", "CONTRAT-2"]

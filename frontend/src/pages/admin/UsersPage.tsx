@@ -8,6 +8,7 @@ import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
 import { isFinflowAdmin } from "@/auth/routePerms";
 import { Card, PageHeader, PaginationBar, QueryStatus, TenantScopeNotice } from "@/components/ui";
+import { SensitiveChangePanel } from "@/components/SensitiveChangePanel";
 import { apiErrorMessage } from "@/utils/apiError";
 
 const DATA_SCOPE_OPTIONS: { value: DataScope; label: string }[] = [
@@ -237,9 +238,14 @@ export function AdminUsersPage() {
       id: string;
       data: Record<string, unknown>;
     }) => (await api.patch(`/users/${id}/`, data)).data,
-    onSuccess: (_, { id, data }) => {
+    onSuccess: (result, { id, data }) => {
       invalidate();
       setEditing(null);
+      if (result.status === "PENDING") {
+        void qc.invalidateQueries({queryKey: ["sensitive-changes"]});
+        setSuccess(result.detail);
+        return;
+      }
       if (data.idle_timeout_minutes !== undefined) setSuccess("Délai d’inactivité enregistré.");
       if (id === user?.id && data.idle_timeout_minutes !== undefined) void refreshUser();
     },
@@ -450,6 +456,7 @@ export function AdminUsersPage() {
       />
 
       {success && <div className="form-success" role="status" style={{ marginBottom: 12 }}>{success}</div>}
+      <SensitiveChangePanel kind="ASSIGNMENT" />
 
       {showForm && (
         <form className="inline-form" onSubmit={submit}>

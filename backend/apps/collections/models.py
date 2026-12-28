@@ -212,6 +212,7 @@ class PaymentPromise(TenantScopedModel, AuthoredModel):
         PENDING = "PENDING", "En attente"
         KEPT = "KEPT", "Tenue"
         BROKEN = "BROKEN", "Non tenue"
+        REVIEW = "REVIEW", "À vérifier"
 
     case = models.ForeignKey(
         CollectionCase,
@@ -232,6 +233,32 @@ class PaymentPromise(TenantScopedModel, AuthoredModel):
 
     def __str__(self):
         return f"{self.amount} — {self.promised_date}"
+
+
+class ConfirmedPromisePayment(TenantScopedModel):
+    """Mouvement rapproché, imputable aux promesses au plus une fois."""
+    loan = models.ForeignKey("credits.Loan", on_delete=models.PROTECT)
+    source = models.CharField(max_length=10)
+    reference = models.CharField(max_length=100)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    payment_date = models.DateField()
+    evidence_reference = models.CharField(max_length=100)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["loan", "source", "reference"], name="unique_promise_payment_reference",
+        )]
+
+
+class PromiseAllocation(TenantScopedModel):
+    payment = models.ForeignKey(ConfirmedPromisePayment, on_delete=models.PROTECT)
+    promise = models.ForeignKey(PaymentPromise, related_name="allocations", on_delete=models.PROTECT)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["payment", "promise"], name="unique_payment_promise_allocation",
+        )]
 
 
 class CollectionStageHistory(TenantScopedModel):
@@ -730,6 +757,7 @@ class LoanRestructure(TenantScopedModel):
         REJECTED = "REJECTED", "Rejetée"
         CANCELLED = "CANCELLED", "Annulée"
         APPLIED = "APPLIED", "Appliquée (historique)"
+        CONFIRMED = "CONFIRMED", "Exécution rapprochée"
 
     class Origin(models.TextChoices):
         LOAN = "LOAN", "Fiche prêt"
@@ -816,7 +844,9 @@ class WriteOff(TenantScopedModel):
 
     class Status(models.TextChoices):
         PENDING = "PENDING", "En attente"
-        APPLIED = "APPLIED", "Appliquée"
+        AUTHORIZED = "AUTHORIZED", "Autorisée, comptabilisation à rapprocher"
+        BOOKED = "BOOKED", "Comptabilisée et rapprochée"
+        APPLIED = "APPLIED", "Radiation historique à justifier"
         REJECTED = "REJECTED", "Rejetée"
         CANCELLED = "CANCELLED", "Annulée"
 
@@ -832,6 +862,7 @@ class WriteOff(TenantScopedModel):
         related_name="write_offs",
         verbose_name="prêt",
     )
+    balance_evidence = models.JSONField("justificatifs du capital restant dû", default=dict, blank=True)
     amount = models.DecimalField("montant passé en perte", max_digits=18, decimal_places=2)
     write_off_date = models.DateField("date")
     reason = models.CharField("motif", max_length=255)
@@ -866,3 +897,88 @@ class WriteOff(TenantScopedModel):
 
     def __str__(self):
         return f"Write-off {self.amount} — {self.write_off_date}"
+
+
+class WriteOffRelease(TenantScopedModel):
+    """Acte juridique distinct du registre des mouvements comptables."""
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "À contrôler"
+        APPROVED = "APPROVED", "Constatée"
+        REJECTED = "REJECTED", "Écartée"
+
+    write_off = models.ForeignKey(WriteOff, on_delete=models.PROTECT, related_name="releases")
+    reference = models.CharField("référence de l’acte", max_length=100)
+    authority = models.CharField("signataire ou organe habilité et délégation", max_length=200)
+    effect_on = models.DateField("date d’effet de la remise")
+    currency = models.CharField(max_length=3)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    evidence = models.ForeignKey("documents.Document", on_delete=models.PROTECT, related_name="write_off_releases")
+    evidence_version = models.PositiveIntegerField()
+    evidence_sha256 = models.CharField(max_length=64)
+    submitted_by = models.ForeignKey("accounts.User", on_delete=models.PROTECT, related_name="+")
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
+    reviewed_by = models.ForeignKey("accounts.User", null=True, on_delete=models.PROTECT, related_name="+")
+    reviewed_at = models.DateTimeField(null=True)
+    comment = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        ordering = ["effect_on", "created_at"]
+        permissions = [("authorize_writeoffrelease", "Constater une remise juridique de capital radié sur acte habilité")]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "reference"], name="unique_legal_release_reference"),
+            models.UniqueConstraint(fields=["write_off", "evidence_sha256"], condition=~models.Q(status="REJECTED"),
+                                    name="unique_legal_release_act"),
+            models.CheckConstraint(condition=models.Q(amount__gt=0), name="positive_legal_release"),
+            models.CheckConstraint(condition=(
+                models.Q(status="PENDING", reviewed_by__isnull=True, reviewed_at__isnull=True)
+                | (models.Q(status__in=["APPROVED","REJECTED"], reviewed_by__isnull=False, reviewed_at__isnull=False)
+                   & ~models.Q(reviewed_by=models.F("submitted_by")))
+            ), name="independent_legal_release_decision"),
+        ]
+
+
+class CollectionFinancialPosting(TenantScopedModel):
+    """Mouvement externe rapproché sur un justificatif du dossier."""
+
+    class Kind(models.TextChoices):
+        RESTRUCTURE = "RESTRUCTURE", "Réaménagement exécuté"
+        LOSS = "LOSS", "Radiation comptabilisée"
+        RECOVERY = "RECOVERY", "Capital récupéré après radiation"
+        LOCAL_FUNDING = "LOCAL_FUNDING", "Versement initial local rapproché"
+
+    restructure = models.ForeignKey(LoanRestructure, null=True, blank=True, on_delete=models.PROTECT, related_name="postings")
+    write_off = models.ForeignKey(WriteOff, null=True, blank=True, on_delete=models.PROTECT, related_name="postings")
+    local_loan = models.OneToOneField("credits.Loan", null=True, blank=True, on_delete=models.PROTECT, related_name="local_funding_posting")
+    cash_source = models.CharField(max_length=8, blank=True)
+    cash_reference = models.CharField(max_length=100, blank=True)
+    payment_evidence = models.ForeignKey("documents.Document", null=True, blank=True, on_delete=models.PROTECT, related_name="local_funding_payments")
+    terms_evidence = models.ForeignKey("documents.Document", null=True, blank=True, on_delete=models.PROTECT, related_name="local_funding_terms")
+    local_details = models.JSONField(default=dict, blank=True)
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    reference = models.CharField(max_length=100)
+    source = models.CharField(max_length=12, choices=[("CBS", "CBS"), ("LEDGER", "Grand livre")])
+    value_date = models.DateField()
+    currency = models.CharField(max_length=3)
+    amount = models.DecimalField(max_digits=18, decimal_places=2)
+    evidence = models.ForeignKey("documents.Document", on_delete=models.PROTECT, related_name="collection_postings")
+    evidence_version = models.PositiveIntegerField()
+    evidence_sha256 = models.CharField(max_length=64)
+    reconciled_by = models.ForeignKey("accounts.User", on_delete=models.PROTECT, related_name="+")
+
+    class Meta:
+        ordering = ["value_date", "created_at"]
+        permissions = [("reconcile_financialposting", "Rapprocher les écritures de perte, de récupération et de restructuration")]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "source", "reference"], name="unique_collection_posting_ref"),
+            models.UniqueConstraint(fields=["restructure"], condition=models.Q(kind="RESTRUCTURE"), name="unique_restructure_posting"),
+            models.UniqueConstraint(fields=["write_off"], condition=models.Q(kind="LOSS"), name="unique_loss_posting"),
+            models.UniqueConstraint(fields=["tenant","cash_source","cash_reference"], condition=models.Q(kind="LOCAL_FUNDING"),
+                                    name="unique_local_funding_movement"),
+            models.CheckConstraint(condition=(
+                models.Q(kind="RESTRUCTURE", restructure__isnull=False, write_off__isnull=True, local_loan__isnull=True)
+                | models.Q(kind__in=["LOSS", "RECOVERY"], restructure__isnull=True, write_off__isnull=False, local_loan__isnull=True)
+                | (models.Q(kind="LOCAL_FUNDING", local_loan__isnull=False, write_off__isnull=True, restructure__isnull=True,
+                            payment_evidence__isnull=False, source="LEDGER", cash_source__in=["CASH","BANK"]) & ~models.Q(cash_reference=""))
+            ) & models.Q(amount__gt=0), name="valid_collection_financial_posting"),
+        ]
