@@ -2017,6 +2017,8 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
   };
   const otherLoan = { ...loanApplication, id: "autre-pret", reference: "DOS-DATION-XOF", currency: "XOF" };
   const previewRequests: URLSearchParams[] = [];
+  let finishLoanDetails!: () => void;
+  const loanDetailsReady = new Promise<void>(resolve => { finishLoanDetails = resolve; });
   const created = {
     id: "dation-e2e", reference: "DAT-FIL01-0001", client: client.id,
     client_display: client.display_name, application: loanApplication.id, application_reference: loanApplication.reference,
@@ -2053,7 +2055,10 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
   });
   await page.route(/\/api\/v1\/credit-applications\//, async route => {
     const url = new URL(route.request().url());
-    if (url.pathname.endsWith("/"+loanApplication.id+"/")) return route.fulfill({json:loanApplication});
+    if (url.pathname.endsWith("/"+loanApplication.id+"/")) {
+      await loanDetailsReady;
+      return route.fulfill({json:loanApplication});
+    }
     if (url.searchParams.get("client") === client.id && url.searchParams.get("status") === "DISBURSED")
       return route.fulfill({json:paginated([otherLoan,loanApplication])});
     return route.fallback();
@@ -2099,6 +2104,9 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
 
   await page.getByRole("button", { name: "Ajouter", exact: true }).first().click();
   await page.getByLabel("Description du bien").fill("Terrain agricole");
+  finishLoanDetails();
+  await expect(page.getByText(/Dossier crédit lié/)).toContainText(loanApplication.reference);
+  await expect(page.getByLabel("Description du bien")).toHaveValue("Terrain agricole");
   await page.getByLabel("Type").selectOption("REAL_ESTATE");
   await page.getByLabel("Valeur retenue").fill("1500000");
   await page.getByRole("button", { name: "Ajouter", exact: true }).nth(1).click();
@@ -2122,6 +2130,7 @@ test("une dation transmet le bien additionnel, les frais et l'option de couvertu
   });
   await expect(page).toHaveURL(/\/dations\/dation-e2e$/);
   await expect(page.getByText("DAT-FIL01-0001")).toBeVisible();
+  expect(previewRequests).toHaveLength(1);
   const submitResponse = page.waitForResponse((response) =>
     response.url().endsWith("/api/v1/dation-requests/dation-e2e/submit/")
       && response.request().method() === "POST",

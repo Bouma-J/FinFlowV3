@@ -335,7 +335,7 @@ export function DationNewPage() {
   });
 
   const cbsPreview = useQuery({
-    queryKey: ["dation-cbs-preview", clientId, cbsClientId, applicationId, applicationCurrency],
+    queryKey: ["dation-cbs-preview", clientId, cbsClientId, applicationId],
     queryFn: async () =>
       (
         await api.get<CbsPreview>("/dation-requests/preview-cbs/", {
@@ -444,6 +444,7 @@ export function DationNewPage() {
     setClientLabel(label);
     setSelectedGuaranteeIds([]);
     setExtraAssets([]);
+    setFees([]);
     setError(null);
     setCbsClientId((client?.cbs_client_id || "").trim());
   }
@@ -469,7 +470,7 @@ export function DationNewPage() {
             nextClientId = app.client;
           }
         }
-        if (!nextClientId) return;
+        if (!nextClientId || nextClientId === clientId) return;
         const client = (await api.get<Client>(`/clients/${nextClientId}/`)).data;
         if (cancelled) return;
         onClientPicked(client.id, clientOptionLabel(client), client);
@@ -577,7 +578,14 @@ export function DationNewPage() {
                   />
                 </label>
                 {clientId && <PagedChoice label="Dossier du prêt visé" endpoint={`/credit-applications/?client=${clientId}&status=DISBURSED`} value={applicationId}
-                  onChange={id => { setApplicationCurrency(""); setApplicationId(id); }} required />}
+                  onChange={id => {
+                    setApplicationRef("");
+                    setApplicationCurrency("");
+                    setSelectedGuaranteeIds([]);
+                    setExtraAssets([]);
+                    setFees([]);
+                    setApplicationId(id);
+                  }} required />}
                 <div className="field">
                   <span>Matricule Core Banking (CBS)</span>
                   <div

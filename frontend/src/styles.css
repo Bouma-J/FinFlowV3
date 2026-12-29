@@ -2649,9 +2649,13 @@ table.card {
 }
 
 /* Recouvrement : portefeuille + panneau latéral (agenda / actions) */
+.page-shell--list.collections-page {
+  overflow-y: auto;
+}
 .collections-workspace {
   flex: 1 1 auto;
-  min-height: 0;
+  /* Laisser de la place aux lignes et à la pagination sous les filtres. */
+  min-height: 16rem;
   display: flex;
   gap: 12px;
   align-items: stretch;
@@ -2659,6 +2663,10 @@ table.card {
 .collections-workspace .list-table-region {
   flex: 1 1 auto;
   min-width: 0;
+}
+.collections-page .list-table-region > .table-scroll--fill {
+  min-height: 0;
+  scroll-padding-top: var(--list-thead-h);
 }
 .collections-aside {
   flex: 0 0 clamp(260px, 28vw, 340px);
@@ -2717,6 +2725,10 @@ table.card {
 @media (max-width: 1100px) {
   .collections-workspace.has-aside {
     flex-direction: column;
+    flex: 1 0 auto;
+  }
+  .collections-workspace.has-aside .table-scroll--fill {
+    max-height: max(16rem, 50dvh);
   }
   .collections-aside {
     flex: 0 0 auto;
