@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createServer } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
@@ -16,7 +16,6 @@ const venvPython = process.platform === "win32"
 const python = existsSync(venvPython) ? venvPython : (process.env.PYTHON || "python");
 const viteCli = join(frontendRoot, "node_modules", "vite", "bin", "vite.js");
 const playwrightCli = join(frontendRoot, "node_modules", "@playwright", "test", "cli.js");
-const serviceErrors = new WeakMap();
 
 function sqliteUrl(filePath) {
   const normalized = encodeURI(filePath.replaceAll("\\", "/"));
@@ -39,92 +38,6 @@ function runCommand(command, args, options, label) {
       else rejectPromise(new Error(`${label} a échoué (code=${code}, signal=${signal ?? "aucun"}).`));
     });
   });
-}
-
-function startService(command, args, options, label) {
-  const child = spawn(command, args, {
-    cwd: options.cwd,
-    env: options.env,
-    stdio: "inherit",
-    windowsHide: true,
-  });
-  child.on("error", (error) => {
-    serviceErrors.set(child, error);
-    console.error(`${label} : ${error.message}`);
-  });
-  return child;
-}
-
-async function freePort() {
-  const server = createServer();
-  await new Promise((resolvePromise, rejectPromise) => {
-    server.once("error", rejectPromise);
-    server.listen(0, "127.0.0.1", resolvePromise);
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Port local indisponible.");
-  const { port } = address;
-  await new Promise((resolvePromise, rejectPromise) => {
-    server.close((error) => error ? rejectPromise(error) : resolvePromise());
-  });
-  return port;
-}
-
-function delay(milliseconds) {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
-}
-
-async function waitForHttp(url, child, label, timeoutMs = 60_000) {
-  const deadline = Date.now() + timeoutMs;
-  let lastError = "pas encore de réponse";
-  while (Date.now() < deadline) {
-    if (serviceErrors.has(child)) {
-      throw new Error(`${label} : ${serviceErrors.get(child).message}`);
-    }
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`${label} s'est arrêté avant de répondre.`);
-    }
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(3_000) });
-      if (response.ok) return;
-      lastError = `HTTP ${response.status}`;
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-    }
-    await delay(300);
-  }
-  throw new Error(`${label} n'a pas répondu à temps (${lastError}).`);
-}
-
-function waitForExit(child, timeoutMs) {
-  return new Promise((resolvePromise) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolvePromise(true);
-      return;
-    }
-    const onExit = () => {
-      clearTimeout(timer);
-      resolvePromise(true);
-    };
-    const timer = setTimeout(() => {
-      child.off("exit", onExit);
-      resolvePromise(false);
-    }, timeoutMs);
-    child.once("exit", onExit);
-  });
-}
-
-async function stopService(child, label) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const gracefulExit = waitForExit(child, 5_000);
-  child.kill("SIGTERM");
-  const stopped = await gracefulExit;
-  if (!stopped) {
-    const forcedExit = waitForExit(child, 5_000);
-    child.kill();
-    await forcedExit;
-  }
-  console.log(`${label} arrêté.`);
 }
 
 async function removeIsolatedDirectory(path) {
@@ -156,8 +69,6 @@ async function removeIsolatedDirectory(path) {
 }
 
 let isolatedDirectory;
-let apiServer;
-let frontendServer;
 let failed = false;
 
 try {
@@ -202,36 +113,9 @@ try {
     "Le seed de démonstration",
   );
 
-  const apiPort = await freePort();
-  let frontendPort = await freePort();
-  while (frontendPort === apiPort) frontendPort = await freePort();
-  const apiBaseUrl = `http://127.0.0.1:${apiPort}`;
-  const frontendBaseUrl = `http://127.0.0.1:${frontendPort}`;
-
-  apiServer = startService(
-    python,
-    ["manage.py", "runserver", `127.0.0.1:${apiPort}`, "--noreload"],
-    { cwd: backendRoot, env: backendEnv },
-    "Django",
-  );
-  await waitForHttp(`${apiBaseUrl}/api/v1/tenants/branding/?code=FIL01`, apiServer, "L'API Django");
-
-  const frontendEnv = {
-    ...process.env,
-    VITE_API_TARGET: apiBaseUrl,
-  };
-  frontendServer = startService(
-    process.execPath,
-    [viteCli, "--host", "127.0.0.1", "--port", String(frontendPort), "--strictPort"],
-    { cwd: frontendRoot, env: frontendEnv },
-    "Vite",
-  );
-  await waitForHttp(`${frontendBaseUrl}/login`, frontendServer, "Le frontend Vite");
-
   const smokeEnv = {
-    ...frontendEnv,
-    FINFLOW_API_BASE_URL: frontendBaseUrl,
-    FINFLOW_SMOKE_DJANGO_BASE_URL: apiBaseUrl,
+    ...backendEnv,
+    FINFLOW_SMOKE_MANAGED_SERVERS: "1",
     FINFLOW_ISOLATED_API_TEST: "1",
     FINFLOW_SMOKE_PYTHON: python,
     FINFLOW_SMOKE_MAILBOX: mailbox,
@@ -251,14 +135,6 @@ try {
   failed = true;
   console.error(error instanceof Error ? error.message : error);
 } finally {
-  await stopService(frontendServer, "Vite").catch((error) => {
-    failed = true;
-    console.error(error instanceof Error ? error.message : error);
-  });
-  await stopService(apiServer, "Django").catch((error) => {
-    failed = true;
-    console.error(error instanceof Error ? error.message : error);
-  });
   if (isolatedDirectory) {
     await removeIsolatedDirectory(isolatedDirectory).catch((error) => {
       failed = true;

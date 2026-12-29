@@ -16,7 +16,6 @@ export default defineConfig({
   timeout: 180_000,
   expect: { timeout: 10_000 },
   use: {
-    baseURL: process.env.FINFLOW_API_BASE_URL || "http://127.0.0.1:5174",
     browserName: "chromium",
     headless: true,
     launchOptions: edgeExecutable ? { executablePath: edgeExecutable } : {},

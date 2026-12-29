@@ -1,4 +1,5 @@
-import { expect, test, type APIResponse, type Browser, type Page, type Response } from "@playwright/test";
+import type { APIResponse, Browser, Page, Response } from "@playwright/test";
+import { expect, test } from "./fixtures";
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -151,7 +152,7 @@ async function checkIndividualMfa(page: Page, browser: Browser, method: "TOTP" |
   expect((await updated).status()).toBe(200);
   await expect(account).toContainText("Obligatoire, à configurer");
 
-  const holder = await browser.newContext({ baseURL: process.env.FINFLOW_API_BASE_URL });
+  const holder = await browser.newContext({ baseURL: new URL(page.url()).origin });
   try {
     const signIn = await holder.newPage();
     await openPage(signIn, "/login");

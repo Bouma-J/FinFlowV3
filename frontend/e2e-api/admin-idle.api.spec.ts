@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 import { randomUUID } from "node:crypto";
 
 async function signIn(page: Page) {
@@ -7,10 +8,10 @@ async function signIn(page: Page) {
   await page.locator("#login-form [type=submit]").click();
 }
 
-test("l’administration technique conserve un formulaire ouvert après inactivité", async ({ page, context }) => {
+test("l’administration technique conserve un formulaire ouvert après inactivité", async ({ page, context, recipeServers }) => {
   test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Nécessite la base de recette isolée.");
   test.setTimeout(240_000);
-  const base = process.env.FINFLOW_SMOKE_DJANGO_BASE_URL!;
+  const base = recipeServers.djangoBaseURL!;
   await page.goto(base + "/django-admin/login/");
   await signIn(page);
   await expect(page).toHaveURL(base + "/django-admin/");
