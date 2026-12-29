@@ -64,3 +64,6 @@ _qa_*
 # Artefacts temporaires produits par les tests d'audit locaux.
 **/.audit-*/
 
+/.finflow-storage/
+/.finflow-backup/
+/.finflow-storage.override.json

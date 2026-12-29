@@ -73,6 +73,10 @@ POSTGRES_IMAGE=${POSTGRES_IMAGE}
 MINIO_IMAGE=${MINIO_IMAGE}
 MINIO_CLIENT_IMAGE=${MINIO_CLIENT_IMAGE}
 AWS_STORAGE_BUCKET_NAME=finflow-documents
+FINFLOW_NAS_S3_ENDPOINT_URL=http://minio:9000
+FINFLOW_NAS_S3_BUCKET_NAME=finflow-documents-nas
+FINFLOW_NAS_S3_ACCESS_KEY_ID=minioadmin
+FINFLOW_NAS_S3_SECRET_ACCESS_KEY=minioadmin
 FIELD_ENCRYPTION_KEY=selftest-fernet-key-not-for-prod
 DJANGO_SECRET_KEY=selftest-django-secret
 ENV
@@ -95,7 +99,7 @@ NETWORK="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}
   "$(docker compose --project-directory "$WORKDIR_HOST" ps -q minio)")"
 docker run --rm --network "$NETWORK" \
   -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
-  --entrypoint mcli "$MINIO_CLIENT_IMAGE" mb -p src/finflow-documents
+  --entrypoint mcli "$MINIO_CLIENT_IMAGE" mb -p src/finflow-documents src/finflow-documents-nas
 printf 'ged-selftest' > "${WORKDIR}/selftest.txt"
 printf 'contrat-selftest' > "${WORKDIR}/contract.txt"
 docker compose --project-directory "$WORKDIR_HOST" exec -T db psql -U finflow -d finflow -v ON_ERROR_STOP=1 <<'SQL'
@@ -106,11 +110,14 @@ CREATE TABLE contracts_generatedcontract (application_id int, tenant_id int, fil
 INSERT INTO django_content_type VALUES (1,'credits','creditapplication');
 INSERT INTO credits_creditapplication VALUES (22,1);
 INSERT INTO documents_document VALUES (1,22,1,'selftest.txt',encode(sha256('ged-selftest'::bytea),'hex'),false);
-INSERT INTO contracts_generatedcontract VALUES (22,1,'contract.txt','');
+INSERT INTO contracts_generatedcontract VALUES (22,1,'contract.txt','~nas/selftest.txt');
 SQL
 docker run --rm --network "$NETWORK" -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
   -v "$(host_path "${WORKDIR}/contract.txt"):/data/contract.txt:ro" --entrypoint mcli "$MINIO_CLIENT_IMAGE" \
   cp /data/contract.txt src/finflow-documents/contract.txt
+docker run --rm --network "$NETWORK" -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
+  -v "$(host_path "${WORKDIR}/contract.txt"):/data/contract.txt:ro" --entrypoint mcli "$MINIO_CLIENT_IMAGE" \
+  cp /data/contract.txt src/finflow-documents-nas/selftest.txt
 docker run --rm --network "$NETWORK" \
   -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
   --user 0:0 \
@@ -124,6 +131,15 @@ export BACKUP_PASSPHRASE="selftest-passphrase"
 export SKIP_APP_PAUSE=1
 export FINFLOW_DRILL_MIN_TABLES=1
 
+cp "$WORKDIR/.env" "$WORKDIR/.env.full"
+sed -i '/^FINFLOW_NAS_S3_ENDPOINT_URL=/d' "$WORKDIR/.env"
+if bash "${SCRIPT_DIR}/backup.sh" > "$TEST_ROOT/missing-nas.log" 2>&1; then
+  die "Une sauvegarde complète a réussi malgré une référence NAS inaccessible."
+fi
+grep -q 'configuration NAS' "$TEST_ROOT/missing-nas.log" || die "Motif inattendu du refus de sauvegarde."
+mv "$WORKDIR/.env.full" "$WORKDIR/.env"
+ok "Sauvegarde complète refusée pour une ancienne pièce NAS sans destination configurée"
+
 SNAP="$(bash "${SCRIPT_DIR}/backup.sh" | tail -n 1)"
 [[ -f "$SNAP" ]] || die "backup.sh n'a pas renvoyé une archive chiffrée"
 bash "${SCRIPT_DIR}/verify.sh" "$SNAP"
@@ -132,7 +148,7 @@ bash "${SCRIPT_DIR}/restore.sh" --target drill --snapshot "$SNAP" --keep
 # restore.sh --keep laisse finflow-drill-db : on y lit le marqueur
 MARKER="$(docker exec -e PGPASSWORD=drill finflow-drill-db \
   psql -U finflow -d finflow -tAc "SELECT label FROM restore_marker WHERE id=7")"
-docker rm -f finflow-drill-db finflow-drill-minio >/dev/null 2>&1 || true
+docker rm -fv finflow-drill-db finflow-drill-minio >/dev/null 2>&1 || true
 docker network rm finflow-backup-drill >/dev/null 2>&1 || true
 
 [[ "${MARKER// /}" == "finflow-backup-selftest" ]] || die "Marqueur restauré incorrect : [${MARKER}]"

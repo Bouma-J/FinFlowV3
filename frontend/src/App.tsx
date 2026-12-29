@@ -7,6 +7,8 @@ import {
   PERM_ADMIN_AGENCIES,
   PERM_ADMIN_ALERTS,
   PERM_ADMIN_AUDIT,
+  canManageBackups,
+  isGroupAdministrator,
   PERM_ADMIN_CBS_REF,
   PERM_ADMIN_CIRCUITS,
   PERM_ADMIN_CONNECTORS,
@@ -100,6 +102,8 @@ const AdminCollectionEscalationRulesPage = lazy(() => import("@/pages/admin/Coll
 const AdminCollectionTranchesPage = lazy(() => import("@/pages/admin/CollectionTranchesPage").then((module) => ({ default: module.AdminCollectionTranchesPage })));
 const AdminCreditPolicyPage = lazy(() => import("@/pages/admin/CreditPolicyPage").then((module) => ({ default: module.AdminCreditPolicyPage })));
 const AdminConfigurationPage = lazy(() => import("@/pages/admin/ConfigurationPage").then((module) => ({ default: module.AdminConfigurationPage })));
+const AttachmentStoragePage = lazy(() => import("@/pages/admin/AttachmentStoragePage").then((module) => ({ default: module.AttachmentStoragePage })));
+const BackupSettingsPage = lazy(() => import("@/pages/admin/BackupSettingsPage").then((module) => ({ default: module.BackupSettingsPage })));
 const AdminDelegationsPage = lazy(() => import("@/pages/admin/DelegationsPage").then((module) => ({ default: module.AdminDelegationsPage })));
 const AdminProductsPage = lazy(() => import("@/pages/admin/ProductsAdminPage").then((module) => ({ default: module.AdminProductsPage })));
 const AdminCbsReferentialsPage = lazy(() => import("@/pages/admin/CbsReferentialsPage").then((module) => ({ default: module.AdminCbsReferentialsPage })));
@@ -625,6 +629,8 @@ export default function App({ location }: { location: Location }) {
         <Route path="/admin/configuration" element={
           <AdminRoute><PermissionRoute anyOf={PERM_ADMIN_CONFIGURATION}><AdminConfigurationPage /></PermissionRoute></AdminRoute>
         } />
+        <Route path="/admin/stockage" element={<AdminRoute groupAccess={isGroupAdministrator}><AttachmentStoragePage /></AdminRoute>} />
+        <Route path="/admin/sauvegardes" element={<AdminRoute groupAccess={canManageBackups}><BackupSettingsPage /></AdminRoute>} />
         <Route
           path="/admin/tranches-recouvrement"
           element={

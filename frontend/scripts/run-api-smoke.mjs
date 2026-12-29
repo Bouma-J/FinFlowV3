@@ -93,6 +93,8 @@ try {
     DJANGO_SECRET_KEY: randomBytes(48).toString("base64url"),
     DJANGO_ALLOWED_HOSTS: "127.0.0.1,localhost",
     MEDIA_ROOT: join(isolatedDirectory, "media"),
+    FINFLOW_STORAGE_AGENT_DIR: join(isolatedDirectory, "agent"),
+    FINFLOW_BACKUP_AGENT_DIR: join(isolatedDirectory, "backup-agent"),
     EMAIL_BACKEND: "django.core.mail.backends.filebased.EmailBackend",
     EMAIL_FILE_PATH: mailbox,
     PYTHONUTF8: "1",

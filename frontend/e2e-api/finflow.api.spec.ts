@@ -3,6 +3,8 @@ import { expect, test } from "./fixtures";
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 const apiBasePath = "/api/v1";
 
@@ -863,6 +865,8 @@ test("écrans de modules accessibles à l'administrateur de groupe", async ({ pa
     "/admin/alertes",
     "/admin/politique-credit",
     "/admin/configuration",
+    "/admin/stockage",
+    "/admin/sauvegardes",
     "/admin/tranches-recouvrement",
     "/admin/regles-escalade",
     "/admin/audit",
@@ -1166,6 +1170,195 @@ test("suivi de recouvrement : action de relance et promesse enregistrées", asyn
   expect(persistedBody.next_action_date).toBe(followUpDate);
   expect(apiErrors, "réponses API en erreur").toEqual([]);
   expect(pageErrors, "erreurs JavaScript du navigateur").toEqual([]);
+});
+
+test("le navigateur transmet la planification des sauvegardes à l’API et relit la configuration confirmée", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1" || !process.env.FINFLOW_BACKUP_AGENT_DIR,
+    "Requiert le dossier d’échange isolé de la recette.");
+  const root = process.env.FINFLOW_BACKUP_AGENT_DIR!;
+  await mkdir(join(root, "requests"), { recursive: true });
+  await mkdir(join(root, "results"), { recursive: true });
+  const now = new Date().toISOString();
+  const report = { updated_at: now, config: null, history: [], last_success_at: null, next_run_at: null };
+  await writeFile(join(root, "inventory.json"), JSON.stringify({ updated_at: now, destinations: [
+    { id: "partage", kind: "network", path: "/mnt/partage", label: "Archives", available: true, free_bytes: 6e9 },
+  ] }));
+  await writeFile(join(root, "state.json"), JSON.stringify(report));
+  await loginDemoAdmin(page);
+  await openPage(page, "/admin/sauvegardes");
+  await expect(page.getByText("Accès réservé aux administrateurs Groupe.")).toBeVisible();
+  await switchSessionUser(page, process.env.FINFLOW_GROUP_SMOKE_USERNAME!, process.env.FINFLOW_GROUP_SMOKE_PASSWORD!);
+  await openPage(page, "/admin/configuration");
+  await page.locator("main").getByRole("link", { name: "Sauvegardes" }).click();
+  await page.getByLabel("Destination de sauvegarde").selectOption("partage");
+  await page.getByLabel("Sous-dossier").fill("FinFlow/Crédits");
+  await page.getByLabel("Conservation (jours)").fill("42");
+  await page.getByLabel("Fuseau horaire").fill("UTC");
+  const submit = page.waitForResponse(response => isApiResponse(response, "/backup-settings/", "PUT"));
+  await page.getByRole("button", { name: "Enregistrer la configuration" }).click();
+  const response = await submit;
+  expect(response.status(), await response.text()).toBe(202);
+  const { job } = await response.json();
+  const published = JSON.parse(await readFile(join(root, "requests", job.id + ".json"), "utf8"));
+  expect(published).toMatchObject({ id: job.id, action: "configure", config: {
+    destination_id: "partage", folder: "FinFlow/Crédits", frequency: "daily", retention_days: 42, timezone: "UTC", enabled: true,
+  } });
+  // La recette de l'interface simule uniquement la confirmation du service Ubuntu.
+  await writeFile(join(root, "state.json"), JSON.stringify({ ...report, config: published.config, next_run_at: now }));
+  await writeFile(join(root, "results", job.id + ".json"), JSON.stringify({
+    id: job.id, status: "succeeded", message: "Paramètres de sauvegarde enregistrés.", updated_at: now,
+  }));
+  await expect(page.getByRole("status").filter({ hasText: "Paramètres de sauvegarde enregistrés." })).toBeVisible();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.getByLabel("Sous-dossier")).toHaveValue("FinFlow/Crédits");
+  await expect(page.getByLabel("Conservation (jours)")).toHaveValue("42");
+  await expect(page.getByRole("button", { name: "Sauvegarder maintenant" })).toBeEnabled();
+});
+
+test("le changement de disque serveur transmet la demande et restitue le résultat après reconnexion", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1" || process.env.FINFLOW_SMOKE_DISK_MOVE !== "1"
+    || process.env.STORAGE_BACKEND !== "s3", "Requiert la file isolée de recette et un MinIO serveur.");
+  const root = process.env.FINFLOW_STORAGE_AGENT_DIR!;
+  await mkdir(join(root, "requests"), { recursive: true });
+  await mkdir(join(root, "results"), { recursive: true });
+  const inventory = (current_path: string) => writeFile(join(root, "inventory.json"), JSON.stringify({
+    current_path, updated_at: new Date().toISOString(),
+    disks: [{ id: "pieces", label: "Disque des pièces", path: "/mnt/data", available: true, free_bytes: 40e9 }],
+  }));
+  await inventory("/srv/finflow/minio");
+  await loginDemoAdmin(page);
+  await switchSessionUser(page, process.env.FINFLOW_GROUP_SMOKE_USERNAME!, process.env.FINFLOW_GROUP_SMOKE_PASSWORD!);
+  await openPage(page, "/admin/stockage");
+  await page.getByLabel("Disque du serveur").selectOption("pieces");
+  await page.getByLabel("Dossier sur le disque").fill("Pièces de crédit/Archives 2026");
+  await page.getByRole("checkbox", { name: /Je confirme le transfert/ }).check();
+  const created = page.waitForResponse(response => isApiResponse(response, "/attachment-storage/server-location/", "POST"));
+  await page.getByRole("button", { name: "Transférer les pièces du serveur" }).click();
+  const response = await created;
+  expect(response.status(), await response.text()).toBe(202);
+  const { job } = await response.json();
+  const published = JSON.parse(await readFile(join(root, "requests", job.id + ".json"), "utf8"));
+  expect(published).toMatchObject({ id: job.id, disk_id: "pieces", folder: "Pièces de crédit/Archives 2026" });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.getByText("Transfert en attente", { exact: true })).toBeVisible();
+  await inventory("/mnt/data/Pièces de crédit/Archives 2026");
+  // Le simulateur produit les mêmes résultats que l'agent de déplacement du serveur.
+  await writeFile(join(root, "results", job.id + ".json"), JSON.stringify({
+    id: job.id, status: "succeeded", message: "Copie vérifiée.", updated_at: new Date().toISOString(),
+  }));
+  await expect(page.getByText("Transfert terminé", { exact: true })).toBeVisible();
+  await expect(page.getByText("/mnt/data/Pièces de crédit/Archives 2026", { exact: true })).toBeVisible();
+  await switchSessionUser(page, process.env.FINFLOW_GROUP_SMOKE_USERNAME!, process.env.FINFLOW_GROUP_SMOKE_PASSWORD!);
+  await openPage(page, "/admin/stockage");
+  await expect(page.getByText("/mnt/data/Pièces de crédit/Archives 2026", { exact: true })).toBeVisible();
+});
+
+test("stockage MinIO sur serveur et NAS : activer, déposer et relire depuis le dossier et la GED", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1" || !process.env.FINFLOW_NAS_S3_ENDPOINT_URL,
+    "Nécessite une base isolée et deux destinations MinIO de recette.");
+  await loginDemoAdmin(page);
+  const token = await page.evaluate(() => localStorage.getItem("finflow_access"));
+  const headers = { Authorization: "Bearer " + token };
+  const { results } = await browserApiGet<{ results: { id: string; reference: string }[] }>(
+    page, "/credit-applications/?status=DRAFT");
+  const dossier = results[0];
+  expect(dossier, "dossier de crédit de recette").toBeTruthy();
+  await switchSessionUser(page, process.env.FINFLOW_GROUP_SMOKE_USERNAME!, process.env.FINFLOW_GROUP_SMOKE_PASSWORD!);
+  await openPage(page, "/admin/configuration");
+  await page.locator("main").getByRole("link", { name: "Stockage des pièces jointes" }).click();
+  const destination = page.getByRole("combobox", { name: "Destination des pièces jointes" });
+  const activate = page.getByRole("button", { name: "Activer cette destination" });
+  await expect(destination).toHaveValue("server");
+  const pieces: { id: string; label: string; key: string; content: Buffer; publicHost?: string }[] = [];
+  for (const target of ["server", "nas", "server"]) {
+    await destination.selectOption(target);
+    const probe = page.waitForResponse(r => isApiResponse(r, "/attachment-storage/test/", "POST"));
+    await page.getByRole("button", { name: "Tester le dépôt et la relecture" }).click();
+    expect((await probe).status()).toBe(200);
+    await expect(page.getByRole("status").filter({ hasText: "Dépôt et relecture vérifiés" })).toBeVisible({ timeout: 25_000 });
+    if (pieces.length) {
+      const saved = page.waitForResponse(r => isApiResponse(r, "/attachment-storage/", "PUT"));
+      await activate.click();
+      expect((await saved).status()).toBe(200);
+    }
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(destination).toHaveValue(target);
+    if (pieces.length < 2) {
+      const label = "Recette stockage " + target + " " + randomUUID();
+      const file = { name: target + ".pdf", mimeType: "application/pdf",
+        buffer: Buffer.from("%PDF-1.4\n% " + label + "\n%%EOF\n") };
+      const upload = await page.request.post("/api/v1/credit-documents/", {
+        headers, multipart: { application: dossier.id, label, file },
+      });
+      expect(upload.status(), await upload.text()).toBe(201);
+      const { id } = await upload.json();
+      const publicHost = target === "nas" ? new URL(process.env.FINFLOW_NAS_S3_PUBLIC_ENDPOINT_URL!).host
+        : process.env.AWS_S3_CUSTOM_DOMAIN;
+      pieces.push({ id, label, content: file.buffer, publicHost,
+        key: "/credits/FIL01/" + dossier.reference + "/pieces-jointes/" + id + "/" + file.name });
+    }
+    for (const piece of pieces) {
+      const document = await page.request.get("/api/v1/credit-documents/" + piece.id + "/", { headers });
+      const ged = await page.request.get("/api/v1/documents/", { headers, params: { search: piece.label } });
+      expect(document.status()).toBe(200);
+      expect(ged.status()).toBe(200);
+      const row = (await ged.json()).results.find((item: { name: string }) => item.name === piece.label);
+      expect(row, "pièce visible dans la GED").toBeTruthy();
+      for (const link of [(await document.json()).file, row.file_url]) {
+        const url = new URL(link);
+        if (piece.publicHost) expect(url.host).toBe(piece.publicHost);
+        expect(decodeURIComponent(url.pathname)).toContain(piece.key);
+        const readback = await page.request.get(link);
+        expect(readback.status()).toBe(200);
+        expect(await readback.body()).toEqual(piece.content);
+      }
+    }
+  }
+});
+
+test("classement documentaire : relire la même pièce depuis le brouillon et la GED", async ({ page, context }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Nécessite un dossier de la base isolée.");
+  await loginDemoAdmin(page);
+  const drafts = await browserApiGet<{ results: { id: string; reference: string; status: string }[] }>(
+    page, "/credit-applications/?status=DRAFT",
+  );
+  const dossier = drafts.results.find(item => item.status === "DRAFT");
+  if (!dossier) throw new Error("Le jeu de recette doit contenir un dossier de crédit en brouillon.");
+
+  const label = `Justificatif de classement ${randomUUID()}`;
+  const file = {
+    name: "justificatif.png", mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP6kAAAAASUVORK5CYII=", "base64"),
+  };
+  const bearer = await page.evaluate(() => localStorage.getItem("finflow_access"));
+  const upload = await page.request.post("/api/v1/credit-documents/", {
+    headers: { Authorization: `Bearer ${bearer}` }, multipart: { application: dossier.id, label, file },
+  });
+  expect(upload.status(), await upload.text()).toBe(201);
+  const piece = await upload.json();
+  const key = `/credits/FIL01/${dossier.reference}/pieces-jointes/${piece.id}/${file.name}`;
+
+  async function checkVisibleDocument(click: () => Promise<void>) {
+    const opened = context.waitForEvent("page");
+    await click();
+    const tab = await opened;
+    await tab.waitForURL(url => decodeURIComponent(url.pathname).endsWith(key));
+    const response = await tab.request.get(tab.url());
+    expect(response.status()).toBe(200);
+    expect(await response.body()).toEqual(file.buffer);
+    await tab.close();
+  }
+
+  await openPage(page, `/dossiers/${dossier.id}#sec-documents`);
+  const section = page.locator("#sec-documents");
+  const heading = section.getByRole("button", { name: "Fichiers déjà joints" });
+  if (await heading.getAttribute("aria-expanded") === "false") await heading.click();
+  await checkVisibleDocument(() => section.getByRole("link", { name: label }).click());
+  await openPage(page, "/documents");
+  await page.getByPlaceholder("Nom de fichier, catégorie, déposant…").fill(label);
+  const row = page.getByRole("row").filter({ has: page.getByRole("cell", { name: label }) });
+  await expect(row.getByRole("link", { name: dossier.reference })).toHaveAttribute("href", `/dossiers/${dossier.id}`);
+  await checkVisibleDocument(() => row.getByText(label, { exact: true }).click());
 });
 
 test("GED : renouveler une pièce échue sur la base de recette", async ({ page }) => {

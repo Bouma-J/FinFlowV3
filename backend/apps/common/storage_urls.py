@@ -1,10 +1,11 @@
 """URLs présignées / accès fichiers (S3 ou local)."""
 from __future__ import annotations
 
-from urllib.parse import urlparse, urlunparse
-
 from django.conf import settings
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
+
+from .attachment_storage import active_destination, destination_storage, file_reference, split_reference
+
 
 CLIENT_FILE_TOKEN_SALT = "finflow.client-file"
 CLIENT_FILE_TOKEN_MAX_AGE = 3600  # 1 h — aligné Cache-Control historique
@@ -38,96 +39,12 @@ def client_file_token_user(
     return user_id if user_id and subject == f"{client_id}:{field}" else None
 
 
-def _public_s3_endpoint() -> str | None:
-    """
-    Endpoint MinIO/S3 joignable depuis le navigateur.
-
-    Distinct de AWS_S3_ENDPOINT_URL (souvent http://minio:9000, réseau Docker).
-    """
-    custom = (getattr(settings, "AWS_S3_CUSTOM_DOMAIN", None) or "").strip()
-    if custom:
-        if "://" in custom:
-            return custom.rstrip("/")
-        protocol = getattr(settings, "AWS_S3_URL_PROTOCOL", "http:")
-        if not protocol.endswith(":"):
-            protocol = f"{protocol}:"
-        return f"{protocol}//{custom}".rstrip("/")
-    return None
-
-
-def _s3_client(*, endpoint_url: str | None = None):
-    import boto3
-    from botocore.client import Config
-
-    return boto3.client(
-        "s3",
-        endpoint_url=endpoint_url
-        or getattr(settings, "AWS_S3_ENDPOINT_URL", None)
-        or None,
-        aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-        aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
-        region_name=getattr(settings, "AWS_S3_REGION_NAME", "us-east-1"),
-        config=Config(
-            signature_version="s3v4",
-            s3={
-                "addressing_style": getattr(
-                    settings, "AWS_S3_ADDRESSING_STYLE", "path"
-                )
-            },
-        ),
-    )
-
-
-def _rewrite_presigned_host(url: str, public_endpoint: str) -> str:
-    """Remplace l'hôte Docker (minio:9000) par l'hôte public (localhost:9000)."""
-    src = urlparse(url)
-    dst = urlparse(
-        public_endpoint
-        if "://" in public_endpoint
-        else f"http://{public_endpoint}"
-    )
-    return urlunparse(
-        (
-            dst.scheme or src.scheme or "http",
-            dst.netloc or src.netloc,
-            src.path,
-            src.params,
-            src.query,
-            src.fragment,
-        )
-    )
-
-
 def presigned_get_url(key: str, *, expires: int = 3600) -> str | None:
-    """
-    URL GET présignée utilisable par le navigateur.
-
-    django-storages + AWS_S3_CUSTOM_DOMAIN produit souvent une URL *sans*
-    bucket et *sans* signature → AccessDenied MinIO. On signe donc via boto3
-    (path-style) puis on réécrit l'hôte vers le domaine public.
-    """
+    """Signe le lien public du magasin où cette pièce a été déposée."""
     if not is_s3_storage() or not key:
         return None
-
-    bucket = settings.AWS_STORAGE_BUCKET_NAME
-    internal = getattr(settings, "AWS_S3_ENDPOINT_URL", None) or None
-    public = _public_s3_endpoint()
-
-    # Signer avec l'endpoint que le navigateur utilisera, sinon la signature
-    # inclut Host=minio:9000 et échoue après rewrite.
-    sign_endpoint = public or internal
-    client = _s3_client(endpoint_url=sign_endpoint)
-    url = client.generate_presigned_url(
-        "get_object",
-        Params={"Bucket": bucket, "Key": key},
-        ExpiresIn=expires,
-        HttpMethod="GET",
-    )
-
-    # Si on a signé en interne (pas de domaine public), tenter un rewrite.
-    if public and internal and urlparse(url).netloc == urlparse(internal).netloc:
-        url = _rewrite_presigned_host(url, public)
-    return url
+    destination, object_key = split_reference(key)
+    return destination_storage(destination).presign("get_object", object_key, expires=expires)
 
 
 def file_download_url(file_field, *, expires: int = 3600, request=None) -> str | None:
@@ -143,6 +60,11 @@ def file_download_url(file_field, *, expires: int = 3600, request=None) -> str |
         from apps.contracts.downloads import local_contract_file_url
         path = local_contract_file_url(file_field, expires)
         return request.build_absolute_uri(path) if request is not None else path
+    if model and model.label_lower == "documents.document" and not is_s3_storage():
+        from apps.contracts.downloads import local_ged_contract_url
+        path = local_ged_contract_url(file_field.instance, file_field.name, expires)
+        if path:
+            return request.build_absolute_uri(path) if request is not None else path
     storage = file_field.storage
     name = file_field.name
     try:
@@ -241,27 +163,13 @@ def generate_presigned_upload(
     if not is_s3_storage():
         return None
 
-    bucket = settings.AWS_STORAGE_BUCKET_NAME
-    public = _public_s3_endpoint()
-    internal = getattr(settings, "AWS_S3_ENDPOINT_URL", None) or None
-    sign_endpoint = public or internal
-    client = _s3_client(endpoint_url=sign_endpoint)
-    url = client.generate_presigned_url(
-        "put_object",
-        Params={
-            "Bucket": bucket,
-            "Key": key,
-            "ContentLength": size_bytes,
-            "ContentType": content_type,
-        },
-        ExpiresIn=expires,
-        HttpMethod="PUT",
+    destination = active_destination()
+    url = destination_storage(destination).presign(
+        "put_object", key, expires=expires, ContentLength=size_bytes, ContentType=content_type,
     )
-    if public and internal and urlparse(url).netloc == urlparse(internal).netloc:
-        url = _rewrite_presigned_host(url, public)
     return {
         "upload_url": url,
-        "key": key,
+        "key": file_reference(destination, key),
         "size_bytes": size_bytes,
         "headers": {"Content-Type": content_type},
         "expires_in": expires,

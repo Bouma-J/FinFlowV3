@@ -53,6 +53,8 @@ if [[ "${FINFLOW_UPDATE_RUNNER:-}" != "1" ]]; then
   _origin="$(cd "${SCRIPT_DIR}/.." && pwd)"
   _runner="$(mktemp -d /tmp/finflow-update.XXXXXX)"
   cp "${SCRIPT_DIR}/ubuntu-update.sh" "${SCRIPT_DIR}/lib-ubuntu.sh" "$_runner/"
+  mkdir "$_runner/backup"
+  cp "${SCRIPT_DIR}/backup/passfile.py" "$_runner/backup/"
   export FINFLOW_UPDATE_RUNNER=1
   export FINFLOW_UPDATE_ORIGIN="$_origin"
   exec bash "$_runner/ubuntu-update.sh" "$@"
@@ -176,7 +178,7 @@ backup_db() {
     || die "Le script de sauvegarde installé est ancien et ne chiffre pas le snapshot complet. Mettez les scripts à jour avant l'update."
   log "Snapshot chiffré pré-update (Postgres + MinIO + configuration .env)"
   local output
-  output="$(FINFLOW_DIR="$dir" BACKUP_PASSPHRASE_FILE="${BACKUP_PASSPHRASE_FILE:-/root/.finflow-backup-pass}" \
+  output="$(FINFLOW_DIR="$dir" \
     SKIP_APP_PAUSE="${SKIP_APP_PAUSE:-0}" \
     bash "$script")" || die "Le snapshot pré-update a échoué. Aucune mise à jour applicative n'a été appliquée."
   echo "$output"
@@ -216,19 +218,6 @@ bootstrap_backup_tools() {
     || die "Cette copie ne peut pas créer un snapshot chiffré avec les outils déjà installés. Téléchargez une copie récente du dépôt hors de $dir et lancez son ubuntu-update.sh."
   BACKUP_TOOL_DIR="$source"
   warn "Utilisation temporaire des outils de sauvegarde récents depuis $source ; le dépôt installé ne sera pas modifié avant le snapshot."
-}
-
-ensure_backup_passphrase() {
-  local file="${BACKUP_PASSPHRASE_FILE:-/root/.finflow-backup-pass}"
-  [[ ! -L "$file" ]] || die "Le fichier de phrase de passe est un lien symbolique : $file"
-  if [[ ! -s "$file" ]]; then
-    install -d -m 0700 "$(dirname "$file")"
-    umask 077
-    openssl rand -base64 32 > "$file"
-    chmod 600 "$file"
-    warn "Phrase de chiffrement créée dans $file. Copiez-la dans un coffre sécurisé hors de ce serveur."
-  fi
-  chmod 600 "$file"
 }
 
 ensure_runtime_image_env() {
@@ -365,8 +354,13 @@ apply_stage() {
   [[ -f "$stage/docker-compose.yml" ]] || die "Code source incomplet : ${stage}"
   command -v rsync >/dev/null 2>&1 || die "rsync est requis : sudo apt-get install -y rsync"
   log "Copie ${stage} → ${dest} (.env et état local conservés)"
-  rsync -a --delete \
+  # Le service hôte exécute le code livré même si le clone de préparation
+  # appartient à un opérateur différent.
+  rsync -a --chown=root:root --chmod=go-w --delete \
     --exclude '.env' \
+    --exclude '/.finflow-storage/' \
+    --exclude '/.finflow-backup/' \
+    --exclude '/.finflow-storage.override.json' \
     --exclude '.git/' \
     --exclude '.finflow-deploy-mode' \
     --exclude '.finflow-tls-mode' \
@@ -484,8 +478,7 @@ ensure_backup_cron() {
   local dir="$1"
   [[ -f "$dir/deploy/backup/wire-install.sh" ]] \
     || die "deploy/backup/wire-install.sh manquant — sauvegarde automatique obligatoire."
-  BACKUP_PASSPHRASE_FILE="${BACKUP_PASSPHRASE_FILE:-/root/.finflow-backup-pass}" \
-    bash "$dir/deploy/backup/wire-install.sh" "$dir" \
+  bash "$dir/deploy/backup/wire-install.sh" "$dir" \
     || die "Cron de sauvegarde non posé (/var/backups/finflow)."
 }
 
@@ -525,7 +518,8 @@ ${C_OK}════════════════════════�
   Commandes  : finflow ps | finflow logs -f backend
   Prochaine  : sudo finflow-update   (ou sudo bash ${dir}/deploy/ubuntu-update.sh)
 
-  Sauvegardes : cron 02:30 → /var/backups/finflow/snapshots (hors projet)
+  Sauvegardes : calendrier Groupe dans Administration → Supervision → Sauvegardes.
+  Avant le premier réglage, sauvegarde à 02:30 dans /var/backups/finflow/snapshots.
     sudo FINFLOW_DIR=${dir} ${dir}/deploy/backup/backup.sh
 
   HTTPS IP interne (auto-signé, sans HSTS) :
@@ -642,6 +636,10 @@ main() {
   [[ -f "$dir/.env" ]] || die "Fichier .env manquant dans $dir — ne pas écraser les secrets."
 
   require_compose_version
+  if [[ -f "$dir/deploy/storage_agent/maintenance.sh" ]]; then
+    source "$dir/deploy/storage_agent/maintenance.sh"
+    finflow_lock_storage "$dir"
+  fi
   COMPOSE_FILES="$(detect_compose_files "$dir")"
   PREVIOUS_SHA="$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)"
   UPDATE_IN_PROGRESS=1
@@ -665,9 +663,10 @@ main() {
     die "SKIP_GIT=1 interdit ici : les outils de sauvegarde installés sont anciens. Lancez l'update normal pour les actualiser après le snapshot."
   fi
 
+  BACKUP_PASSPHRASE_FILE="$(python3 -I "$SCRIPT_DIR/backup/passfile.py" "$dir" --ensure)"
+  export BACKUP_PASSPHRASE_FILE
   if [[ "$skip_backup" != "1" ]]; then
     UPDATE_PHASE="préparation du snapshot"
-    ensure_backup_passphrase
     UPDATE_PHASE="snapshot pré-update"
     backup_db "$dir"
   else
@@ -684,6 +683,14 @@ main() {
   fi
 
   chmod_deploy_scripts "$dir"
+  if [[ -f "$dir/deploy/storage_agent/install.sh" ]]; then
+    bash "$dir/deploy/storage_agent/install.sh" "$dir"
+    source "$dir/deploy/storage_agent/maintenance.sh"
+    finflow_lock_storage "$dir"
+  fi
+  if [[ -f "$dir/deploy/backup_agent/install.sh" ]]; then
+    bash "$dir/deploy/backup_agent/install.sh" "$dir"
+  fi
   COMPOSE_FILES="$(detect_compose_files "$dir")"
   log "Compose (après pull) : docker compose $COMPOSE_FILES"
   UPDATE_PHASE="application des règles d'accès LAN"

@@ -12,7 +12,7 @@ set -euo pipefail
 
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGE=""
-PASS_FILE="${BACKUP_PASSPHRASE_FILE:-/root/.finflow-backup-pass}"
+PASS_FILE=""
 SNAPSHOT_ARCHIVE=""
 
 log()  { echo "[INFO] $*"; }
@@ -115,18 +115,6 @@ PY
     || die "La copie temporaire du code local est incomplète."
 }
 
-ensure_passphrase() {
-  [[ ! -L "$PASS_FILE" ]] || die "Le fichier de phrase de passe est un lien symbolique : $PASS_FILE"
-  if [[ ! -s "$PASS_FILE" ]]; then
-    install -d -m 0700 "$(dirname "$PASS_FILE")"
-    umask 077
-    openssl rand -base64 32 > "$PASS_FILE"
-    chmod 600 "$PASS_FILE"
-    warn "Phrase de chiffrement créée dans $PASS_FILE. Copiez-la dans un coffre sûr hors du serveur."
-  fi
-  chmod 600 "$PASS_FILE"
-}
-
 install_local_update_wrapper() {
   local dir="$1" quoted_dir
   mkdir -p "$dir/scripts"
@@ -190,8 +178,12 @@ update_from_local_source() {
   command -v docker >/dev/null 2>&1 || die "Docker Engine est introuvable."
   command -v rsync >/dev/null 2>&1 || die "rsync est requis pour synchroniser la source sans supprimer les données locales. Installez-le avant de poursuivre."
   docker compose version --short >/dev/null 2>&1 || die "Docker Compose v2 est requis."
+  if [[ -f "$dir/deploy/storage_agent/maintenance.sh" ]]; then
+    source "$dir/deploy/storage_agent/maintenance.sh"
+    finflow_lock_storage "$dir"
+  fi
 
-  ensure_passphrase
+  PASS_FILE="$(python3 -I "$STAGE/deploy/backup/passfile.py" "$dir" --ensure)"
   validate_cidr_marker "$dir"
 
   log "Création du snapshot chiffré avant la copie des fichiers."
@@ -211,7 +203,7 @@ update_from_local_source() {
   ok "Snapshot vérifié : $archive"
 
   log "Synchronisation du code local vers $dir (configuration et données conservées)."
-  rsync -a --delete-delay \
+  rsync -a --chown=root:root --chmod=go-w --delete-delay \
     --exclude='/.env*' --exclude='**/.env*' \
     --exclude='/.git/' --exclude='**/.git/' \
     --exclude='/.finflow-*' --exclude='**/.finflow-*' \

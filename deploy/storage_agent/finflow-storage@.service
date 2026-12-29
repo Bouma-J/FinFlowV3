@@ -1,0 +1,15 @@
+[Unit]
+Description=Choix du stockage des pièces jointes FinFlow (%f)
+After=docker.service local-fs.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%f
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/python3 -I %f/deploy/storage_agent/discover.py %f/.finflow-storage
+ExecStart=/usr/bin/python3 -I %f/deploy/storage_agent/worker.py --instance %f --state %f/.finflow-storage --spool %f/.finflow-storage/exchange --once

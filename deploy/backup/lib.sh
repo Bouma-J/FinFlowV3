@@ -106,6 +106,13 @@ resolve_passphrase() {
     return 0
   fi
   local file="${BACKUP_PASSPHRASE_FILE:-}"
+  if [[ -z "$file" && -f "$BACKUP_LIB_DIR/passfile.py" ]]; then
+    local instance
+    instance="$(finflow_dir)"
+    if [[ -f "$instance/.finflow-backup/agent.env" || -f /etc/cron.d/finflow-backup ]]; then
+      file="$(run_python "$(host_path "$BACKUP_LIB_DIR/passfile.py")" "$(host_path "$instance")")" || return 1
+    fi
+  fi
   if [[ -z "$file" && -f /root/.finflow-backup-pass ]]; then
     file="/root/.finflow-backup-pass"
   fi
@@ -115,6 +122,34 @@ resolve_passphrase() {
     return 0
   fi
   return 1
+}
+
+# Le client MinIO reçoit une URL avec identifiants encodés, y compris lorsque
+# le mot de passe contient @, / ou %. Ne pas imprimer cette valeur.
+load_nas_storage() {
+  local file="$1" endpoint user secret
+  NAS_MC_HOST=""
+  endpoint="$(load_dotenv_value "$file" FINFLOW_NAS_S3_ENDPOINT_URL)"
+  [[ -n "$endpoint" ]] || return 0
+  user="$(load_dotenv_value "$file" FINFLOW_NAS_S3_ACCESS_KEY_ID)"
+  secret="$(load_dotenv_value "$file" FINFLOW_NAS_S3_SECRET_ACCESS_KEY)"
+  NAS_BUCKET="$(load_dotenv_value "$file" FINFLOW_NAS_S3_BUCKET_NAME)"
+  NAS_BUCKET="${NAS_BUCKET:-finflow-documents-nas}"
+  [[ -n "$user" && -n "$secret" && "$NAS_BUCKET" =~ ^[a-z0-9][a-z0-9.-]+[a-z0-9]$ ]] \
+    || die "Paramètres du stockage NAS incomplets."
+  NAS_MC_HOST="$(FF_ENDPOINT="$endpoint" FF_USER="$user" FF_SECRET="$secret" run_python - <<'PY'
+import os
+from urllib.parse import quote, urlsplit
+
+url = urlsplit(os.environ["FF_ENDPOINT"])
+if (url.scheme not in ("https", "http") or not url.hostname or url.username is not None
+        or url.path not in ("", "/") or url.query or url.fragment):
+    raise SystemExit("Adresse du service NAS invalide.")
+user = quote(os.environ["FF_USER"], safe="")
+secret = quote(os.environ["FF_SECRET"], safe="")
+print(f"{url.scheme}://{user}:{secret}@{url.netloc}")
+PY
+)"
 }
 
 mktemp_host() {

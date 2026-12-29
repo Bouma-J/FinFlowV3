@@ -9,6 +9,7 @@ import {
   ChevronDown,
   CircleDollarSign,
   ClipboardCheck,
+  DatabaseBackup,
   ArrowLeftRight,
   Bell,
   BookMarked,
@@ -16,6 +17,7 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
+  HardDrive,
   HandCoins,
   KeyRound,
   Layers,
@@ -64,6 +66,8 @@ import {
   PERM_ADMIN_ROLES,
   PERM_ADMIN_USERS,
   isFinflowAdmin,
+  isGroupAdministrator,
+  canManageBackups,
   PERM_CLIENTS,
   PERM_COLLECTIONS,
   PERM_CREDITS,
@@ -89,6 +93,7 @@ interface NavItem {
   anyOf?: readonly string[];
   /** Réservé aux comptes niveau Groupe. */
   groupOnly?: boolean;
+  groupAccess?: typeof isGroupAdministrator;
   /** Administrateur filiale ou groupe. */
   finflowAdmin?: boolean;
   /** Cible alternative selon les droits (ex. catalogue vs paramétrage). */
@@ -313,6 +318,7 @@ const ADMIN_GROUPS: AdminGroup[] = [
     label: "Intégrations",
     icon: Cable,
     items: [
+      { to: "/admin/stockage", label: "Stockage des pièces jointes", icon: HardDrive, groupAccess: isGroupAdministrator },
       {
         to: "/admin/connecteurs",
         label: "Connecteurs CBS",
@@ -332,6 +338,7 @@ const ADMIN_GROUPS: AdminGroup[] = [
     label: "Supervision",
     icon: ScrollText,
     items: [
+      { to: "/admin/sauvegardes", label: "Sauvegardes", icon: DatabaseBackup, groupAccess: canManageBackups },
       {
         to: "/admin/audit",
         label: "Audit",
@@ -358,6 +365,7 @@ function canSeeNavItem(item: NavItem, user: CurrentUser | null) {
   if (item.to.startsWith("/admin/") && !isFinflowAdmin(user)) return false;
   if (item.to === "/admin/filiales" && !user?.is_group_level) return false;
   if (item.groupOnly && !user?.is_group_level) return false;
+  if (item.groupAccess && !item.groupAccess(user)) return false;
   if (item.finflowAdmin && !isFinflowAdmin(user)) return false;
   if (item.anyOf && !hasAnyPerm(user, item.anyOf)) return false;
   return true;

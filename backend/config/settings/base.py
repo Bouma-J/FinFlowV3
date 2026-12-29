@@ -6,8 +6,10 @@ Les réglages spécifiques à un environnement sont surchargés dans
 """
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import environ
+from corsheaders.defaults import default_headers
 
 # BASE_DIR = .../backend
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -243,7 +245,6 @@ SPECTACULAR_SETTINGS = {
 # CORS
 # ---------------------------------------------------------------------------
 CORS_ALLOWED_ORIGINS = env("DJANGO_CORS_ALLOWED_ORIGINS")
-from corsheaders.defaults import default_headers
 CORS_ALLOW_HEADERS = (*default_headers, "idempotency-key", "x-tenant-id")
 
 # ---------------------------------------------------------------------------
@@ -307,6 +308,8 @@ PUBLIC_API_BASE_URL = env("PUBLIC_API_BASE_URL", default="")
 # Réglages métier FIN_FLOW
 # ---------------------------------------------------------------------------
 STORAGE_BACKEND = env("STORAGE_BACKEND")
+FINFLOW_STORAGE_AGENT_DIR = env("FINFLOW_STORAGE_AGENT_DIR", default="/run/finflow/storage-agent")
+FINFLOW_BACKUP_AGENT_DIR = env("FINFLOW_BACKUP_AGENT_DIR", default="/run/finflow/backup-agent")
 GROUP_CONSOLIDATION_CURRENCY = env("GROUP_CONSOLIDATION_CURRENCY")
 AUDIT_RETENTION_DAYS = env("AUDIT_RETENTION_DAYS")
 GED_SOFT_DELETE_RETENTION_DAYS = env("GED_SOFT_DELETE_RETENTION_DAYS")
@@ -320,7 +323,8 @@ TENANT_ISOLATION_MODE = env("TENANT_ISOLATION_MODE")
 # Stockage documentaire compatible S3 (MinIO ou équivalent)
 if STORAGE_BACKEND == "s3":
     STORAGES = {
-        "default": {"BACKEND": "storages.backends.s3.S3Storage"},
+        "default": {"BACKEND": "apps.common.attachment_storage.AttachmentStorage"},
+        "attachments_server": {"BACKEND": "apps.common.attachment_storage.MinioStorage"},
         "staticfiles": {
             "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"
         },
@@ -341,6 +345,40 @@ if STORAGE_BACKEND == "s3":
     if _s3_public:
         AWS_S3_CUSTOM_DOMAIN = _s3_public
     AWS_S3_URL_PROTOCOL = env("AWS_S3_URL_PROTOCOL", default="http:")
+    _nas_endpoint = env("FINFLOW_NAS_S3_ENDPOINT_URL", default="").strip()
+    _nas_public = env("FINFLOW_NAS_S3_PUBLIC_ENDPOINT_URL", default="").strip()
+    _nas_key = env("FINFLOW_NAS_S3_ACCESS_KEY_ID", default="").strip()
+    _nas_secret = env("FINFLOW_NAS_S3_SECRET_ACCESS_KEY", default="")
+    _nas_bucket = env("FINFLOW_NAS_S3_BUCKET_NAME", default="finflow-documents-nas").strip()
+    def _storage_origin(url):
+        try:
+            parts = urlsplit(url or "")
+            if (parts.scheme in ("https", "http") and parts.hostname and not parts.username
+                    and not parts.password and parts.path in ("", "/") and not parts.query and not parts.fragment):
+                return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            pass
+        return None
+
+    _server_public = _s3_public if "://" in _s3_public else f"{AWS_S3_URL_PROTOCOL}//{_s3_public}"
+    _same_bucket = _nas_bucket == AWS_STORAGE_BUCKET_NAME and (
+        _storage_origin(_nas_endpoint) == _storage_origin(AWS_S3_ENDPOINT_URL)
+        or _storage_origin(_nas_public) == _storage_origin(_server_public)
+    )
+    if (all((_storage_origin(_nas_endpoint), _storage_origin(_nas_public), _nas_key, _nas_secret, _nas_bucket))
+            and not _same_bucket):
+        STORAGES["attachments_nas"] = {
+            "BACKEND": "apps.common.attachment_storage.MinioStorage",
+            "OPTIONS": {
+                "endpoint_url": _nas_endpoint,
+                "public_endpoint": _nas_public,
+                "bucket_name": _nas_bucket,
+                "access_key": _nas_key,
+                "secret_key": _nas_secret,
+                "security_token": None,
+                "custom_domain": None,
+            },
+        }
 
 # Formats et taille autorisés pour la GED (paramétrable)
 GED_MAX_UPLOAD_SIZE_MB = env.int("GED_MAX_UPLOAD_SIZE_MB", default=25)

@@ -77,3 +77,36 @@ def test_restored_documents_and_contracts_are_read_and_compared(tmp_path):
     links.write_text(json.dumps([{"kind":"GED", "file":"incorrect.pdf", "dossier":"DOS1"}]))
     with pytest.raises(ValueError, match="dossier absente"):
         objects.verify(tmp_path, restore, links)
+
+
+def test_restore_uses_source_bucket_even_with_identical_keys(tmp_path):
+    files = {}
+    for folder, content in (("minio", b"serveur"), ("nas", b"nas")):
+        bucket = tmp_path / folder
+        bucket.mkdir()
+        (bucket / "piece.pdf").write_bytes(content)
+        files[folder] = {"inventory": objects.inventory(bucket)}
+    (tmp_path / "manifest.json").write_text(json.dumps({"files": files}))
+    links = tmp_path / "references.json"
+    links.write_text(json.dumps([
+        {"kind": "GED", "file": "~nas/piece.pdf", "dossier": "CR-01",
+         "sha256": files["nas"]["inventory"]["piece.pdf"][1]},
+        {"kind": "contrat", "file": "piece.pdf", "dossier": "CR-02",
+         "sha256": files["minio"]["inventory"]["piece.pdf"][1]},
+    ]))
+    objects.verify(tmp_path, tmp_path / "minio", links, tmp_path / "nas")
+    with pytest.raises(ValueError, match="relecture NAS"):
+        objects.verify(tmp_path, tmp_path / "minio", links)
+    with pytest.raises(ValueError, match="objets NAS"):
+        objects.verify(tmp_path, tmp_path / "minio", links, tmp_path / "minio")
+
+
+def test_server_only_snapshot_detects_historical_files_and_active_nas():
+    settings = b"COPY public.configuration_attachmentstoragesettings (id, destination) FROM stdin;\n"
+    approved = b"COPY public.credits_approval (id, snapshot) FROM stdin;\n"
+    objects.check_server_only_dump([settings, b"1\tserver\n", b"\\.\n", approved,
+                                    b'4\t{"file":"credits/filiale/piece.pdf"}\n'])
+    with pytest.raises(ValueError, match="configuration NAS"):
+        objects.check_server_only_dump([settings, b"1\tnas\n"])
+    with pytest.raises(ValueError, match="configuration NAS"):
+        objects.check_server_only_dump([approved, b'4\t{"file":"~nas/credits/filiale/piece.pdf"}\n'])

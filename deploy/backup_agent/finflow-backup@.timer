@@ -1,0 +1,10 @@
+[Unit]
+Description=Vérification des demandes et du calendrier de sauvegarde FinFlow (%f)
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

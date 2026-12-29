@@ -7,12 +7,14 @@ from apps.common.tenancy import tenant_context
 from apps.credits.models import CreditApplication, CreditDocument
 from apps.documents.ged_bridge import mirror_credit_document_to_ged
 from apps.documents.models import Document
+from apps.tenants.models import Tenant
 
 
 class Command(BaseCommand):
     help = "Rapproche les anciennes pièces dossier et GED en conservant leur historique."
 
     def add_arguments(self, parser):
+        parser.add_argument("--tenant", metavar="CODE", help="Limiter le contrôle à une filiale.")
         parser.add_argument("--apply", action="store_true", help="Réindexer effectivement les pièces candidates.")
 
     def handle(self, *args, **options):
@@ -23,6 +25,12 @@ class Command(BaseCommand):
             file=OuterRef("file"), origin_key__startswith="credits.CreditDocument:",
         )
         documents = CreditDocument.all_tenants.exclude(file="").filter(~Exists(current))
+        if options.get("tenant"):
+            try:
+                tenant = Tenant.objects.get(code=options["tenant"])
+            except Tenant.DoesNotExist as exc:
+                raise CommandError(f"Filiale inconnue : {options['tenant']}.") from exc
+            documents = documents.filter(tenant=tenant)
         if not options["apply"]:
             self.stdout.write(f"Pièces à comparer avec le stockage : {documents.count()}. "
                               "Utilisez reconcile_credit_documents --apply pour effectuer le rapprochement.")

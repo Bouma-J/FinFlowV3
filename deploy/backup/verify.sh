@@ -4,7 +4,7 @@
 #   ./deploy/backup/verify.sh /var/backups/finflow/snapshots/20260907T023000Z.tar.gz.gpg
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
@@ -67,6 +67,13 @@ if sec:
         got = h.hexdigest()
         if got != sec["sha256"]:
             errors.append(f"secrets.env.enc sha256 attendu {sec['sha256']}, obtenu {got}")
+schedule = m["files"].get("backup-settings.json")
+if schedule:
+    import hashlib
+    with open(os.path.join(snap, "backup-settings.json"), "rb") as fh:
+        content = fh.read()
+    if hashlib.sha256(content).hexdigest() != schedule["sha256"] or not isinstance(json.loads(content), dict):
+        errors.append("backup-settings.json invalide")
 if errors:
     print("VERIFY FAIL")
     for e in errors:

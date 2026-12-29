@@ -1,3 +1,6 @@
+from pathlib import PurePosixPath
+
+from django.core.files import File
 from rest_framework import serializers
 
 from apps.common.storage_urls import file_download_url, presign_file_fields
@@ -203,6 +206,8 @@ class DocumentSerializer(serializers.ModelSerializer):
 
         upload = validated_data.get("file")
         if upload is None:
+            if instance.file and self._target_changed(instance, validated_data):
+                return self._reclassify_attachment(instance, validated_data)
             return super().update(instance, validated_data)
         previous_size = instance.size_bytes
         previous_file = instance.file
@@ -212,4 +217,31 @@ class DocumentSerializer(serializers.ModelSerializer):
         instance.mime_type = getattr(upload, "content_type", "") or ""
         saved = save_document_file(instance, previous_size=previous_size)
         delete_unused_file_after_commit(previous_file)
+        return saved
+
+    @staticmethod
+    def _target_changed(instance, data):
+        content_type = data.get("content_type", instance.content_type)
+        return (getattr(content_type, "pk", None), data.get("object_id", instance.object_id)) != (
+            instance.content_type_id, instance.object_id,
+        )
+
+    def _reclassify_attachment(self, instance, data):
+        from .credit_storage import CREDIT_DOCUMENT_TARGETS
+        from .quotas import delete_unused_file_after_commit
+
+        old_target = instance.content_type
+        new_target = data.get("content_type", old_target)
+        if not any(ct and ".".join(ct.natural_key()) in CREDIT_DOCUMENT_TARGETS for ct in (old_target, new_target)):
+            return super().update(instance, data)
+        previous = instance.file
+        filename = PurePosixPath(previous.name).name
+        # Le contenu, son empreinte et la version GED restent identiques.
+        try:
+            source = previous.storage.open(previous.name, "rb")
+        except FileNotFoundError as exc:
+            raise serializers.ValidationError({"file": "Le fichier source est introuvable dans le stockage."}) from exc
+        with source:
+            saved = super().update(instance, {**data, "file": File(source, name=filename)})
+        delete_unused_file_after_commit(previous)
         return saved

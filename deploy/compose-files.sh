@@ -4,7 +4,22 @@
 #   source deploy/compose-files.sh && finflow_compose_files /opt/finflow
 finflow_compose_files() {
   local dir="$1"
-  local mode="" tls="" files=""
+  local mode="" tls="" files="" storage=""
+
+  if [[ -f "$dir/.finflow-storage.override.json" ]]; then
+    storage=" -f .finflow-storage.override.json"
+  elif [[ -f "$dir/.env" ]] && grep -Eq '^FINFLOW_SERVER_DATA_DIR=["'"'"']?/' "$dir/.env"; then
+    storage=" -f docker-compose.server-storage.yml"
+  fi
+  if [[ -f "$dir/.env" ]] && grep -Eq '^FINFLOW_NAS_BLOCK_DEVICE=["'"'"']?/dev/' "$dir/.env"; then
+    storage+=" -f docker-compose.nas.yml"
+  fi
+  if [[ -d "$dir/.finflow-storage" ]]; then
+    storage+=" -f docker-compose.storage-agent.yml"
+  fi
+  if [[ -d "$dir/.finflow-backup" ]]; then
+    storage+=" -f docker-compose.backup-agent.yml"
+  fi
 
   if [[ -f "$dir/.finflow-deploy-mode" ]]; then
     mode="$(tr -d '[:space:]' < "$dir/.finflow-deploy-mode" || true)"
@@ -23,7 +38,7 @@ finflow_compose_files() {
   }
 
   if [[ "$mode" == "domain" || "$mode" == "prod" ]] && [[ -z "$tls" ]]; then
-    echo "-f docker-compose.yml -f docker-compose.prod.yml"
+    echo "-f docker-compose.yml -f docker-compose.prod.yml${storage}"
     return
   fi
 
@@ -34,11 +49,11 @@ finflow_compose_files() {
         files="${files} -f docker-compose.ip-tls.yml"
       fi
     fi
-    echo "$files"
+    echo "${files}${storage}"
     return
   fi
 
-  echo "-f docker-compose.yml -f docker-compose.prod.yml"
+  echo "-f docker-compose.yml -f docker-compose.prod.yml${storage}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

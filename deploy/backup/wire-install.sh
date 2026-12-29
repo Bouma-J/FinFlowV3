@@ -33,34 +33,18 @@ exec "${SCRIPT_SRC}/backup.sh" "\$@"
 EOF
 chmod +x "${DIR}/scripts/backup-db.sh"
 
-PASS_FILE="${BACKUP_PASSPHRASE_FILE:-/root/.finflow-backup-pass}"
-install -d -m 0700 "$(dirname "$PASS_FILE")"
-[[ ! -L "$PASS_FILE" ]] || {
-  echo "[ERR] Le fichier de phrase de passe est un lien symbolique : ${PASS_FILE}" >&2
-  exit 1
-}
-if [[ ! -f "$PASS_FILE" ]]; then
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -base64 32 > "$PASS_FILE"
-  else
-    head -c 32 /dev/urandom | base64 > "$PASS_FILE"
-  fi
-  chmod 600 "$PASS_FILE"
-  echo "[OK] Phrase de chiffrement créée : ${PASS_FILE}"
-  echo "[WARN] Copiez cette phrase dans un coffre sécurisé hors de ce serveur."
-fi
-chmod 600 "$PASS_FILE"
+cron_line="$(python3 -I "$SCRIPT_SRC/passfile.py" "$DIR" --ensure --cron-line)"
 
 if [[ -d /etc/cron.d ]]; then
   cat > /etc/cron.d/finflow-backup <<EOF
-# FinFlow — archive chiffrée quotidienne 02:30 (Postgres + MinIO + secrets)
+# FinFlow — archive chiffrée quotidienne à 02:30 jusqu'au premier réglage dans l'écran Sauvegardes
 # Destination : ${BACKUP_ROOT}/snapshots (hors du projet ${DIR})
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-30 2 * * * root FINFLOW_DIR=${DIR} BACKUP_ROOT=${BACKUP_ROOT} BACKUP_PASSPHRASE_FILE=${PASS_FILE} ${SCRIPT_SRC}/backup.sh >> /var/log/finflow-backup.log 2>&1
+${cron_line}
 EOF
   chmod 644 /etc/cron.d/finflow-backup
-  echo "[OK] Cron installé : /etc/cron.d/finflow-backup (02:30) → ${BACKUP_ROOT}/snapshots"
+  echo "[OK] Cron de 02:30 installé. Le calendrier Groupe prend le relais dès le premier réglage."
 else
   echo "[WARN] /etc/cron.d absent — cron de sauvegarde non posé." >&2
 fi

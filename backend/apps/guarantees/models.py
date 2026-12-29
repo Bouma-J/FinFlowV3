@@ -529,8 +529,19 @@ class GuaranteeMovement(TenantScopedModel):
 
 
 def release_acte_upload_path(instance, filename):
+    if instance.application_id:
+        return _credit_act_path(instance, "mainlevees", filename)
     return (
         f"releases/{instance.tenant_id}/{instance.id}/{safe_filename(filename)}"
+    )
+
+
+def _credit_act_path(instance, section, filename):
+    from apps.credits.storage_paths import credit_storage_path
+
+    return credit_storage_path(
+        instance.application, f"garanties-et-cautions/{section}/{instance.pk}", filename,
+        tenant_id=instance.tenant_id,
     )
 
 
@@ -1110,6 +1121,8 @@ class DationFee(TenantScopedModel):
 
 
 def formalization_acte_upload_path(instance, filename):
+    if instance.application_id:
+        return _credit_act_path(instance, "formalisations", filename)
     return (
         f"formalizations/{instance.tenant_id}/{instance.id}/"
         f"{safe_filename(filename)}"

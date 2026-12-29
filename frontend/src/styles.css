@@ -6392,6 +6392,55 @@ code {
   flex-wrap: wrap;
   gap: 10px;
 }
+.storage-settings {
+  max-width: 65ch;
+  display: grid;
+  gap: 16px;
+}
+.storage-settings p {
+  margin: 0;
+}
+.storage-settings .field {
+  max-width: 24rem;
+}
+.storage-path {
+  overflow-wrap: anywhere;
+}
+.backup-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 16px;
+  margin: 0;
+}
+.backup-summary dt {
+  color: var(--text-muted);
+  font-size: .85rem;
+}
+.backup-summary dd {
+  margin: 4px 0 0;
+  font-weight: 600;
+}
+.backup-fields {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.backup-fields p, .backup-fields .form-grid, .backup-run p {
+  margin: 0;
+}
+.backup-fields > button {
+  justify-self: start;
+}
+.backup-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
 .sales-periods {
   margin-bottom: 28px;
 }

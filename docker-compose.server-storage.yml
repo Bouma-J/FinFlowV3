@@ -1,0 +1,9 @@
+# Remplace le volume nommé par un dossier local existant sur l'hôte Ubuntu.
+services:
+  minio:
+    volumes:
+      - type: bind
+        source: ${FINFLOW_SERVER_DATA_DIR:?Dossier MinIO du serveur requis}
+        target: /data
+        bind:
+          create_host_path: false

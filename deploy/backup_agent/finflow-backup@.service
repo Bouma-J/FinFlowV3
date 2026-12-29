@@ -1,0 +1,15 @@
+[Unit]
+Description=Planification et contrôle des sauvegardes FinFlow (%f)
+After=docker.service remote-fs.target network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%f
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-%f/.finflow-backup/agent.env
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/python3 -I %f/deploy/backup_agent/discover.py %f/.finflow-backup
+ExecStart=/usr/bin/python3 -I %f/deploy/backup_agent/worker.py --instance %f --state %f/.finflow-backup --spool %f/.finflow-backup/exchange --staging /var/lib/finflow-backup-agent/%i

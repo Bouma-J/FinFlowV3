@@ -26,6 +26,7 @@ def snapshot(application):
     cycle = latest_credit_cycle(application)
     reference = FinancialAnalysis.reference_for(application)
     application_data = application.__class__.all_tenants.filter(pk=application.pk).values().get()
+    application_data.pop("storage_directory", None)
     application_data.pop("approval_snapshot", None)
     application_data.pop("setup_review", None)
     application_data.pop("setup_authorization", None)

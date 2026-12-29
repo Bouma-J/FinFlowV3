@@ -36,6 +36,9 @@ make_tree() {
 echo "== bash -n"
 for s in \
   "$ROOT/deploy/compose-files.sh" \
+  "$ROOT/deploy/storage_agent/maintenance.sh" \
+  "$ROOT/deploy/storage_agent/install.sh" \
+  "$ROOT/deploy/backup_agent/install.sh" \
   "$ROOT/deploy/ubuntu-update.sh" \
   "$ROOT/deploy/ubuntu-install.sh" \
   "$ROOT/deploy/ubuntu-install-ip.sh" \
@@ -78,6 +81,36 @@ printf 'DJANGO_SECURE_SSL_REDIRECT="True"\nFRONTEND_BASE_URL="https://192.168.10
 assert_eq "$(bash "$d/deploy/compose-files.sh" "$d")" \
   "-f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ip.yml -f docker-compose.ip-tls.yml" \
   "mode IP + TLS selfsigned"
+
+echo 'FINFLOW_NAS_BLOCK_DEVICE="/dev/disk/by-id/scsi-example"' >> "$d/.env"
+assert_eq "$(bash "$d/deploy/compose-files.sh" "$d")" \
+  "-f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ip.yml -f docker-compose.ip-tls.yml -f docker-compose.nas.yml" \
+  "mode IP + TLS avec disque NAS"
+cp "$ROOT/docker-compose.nas.yml" "$d/docker-compose.nas.yml"
+echo 'FINFLOW_SERVER_DATA_DIR=/srv/finflow/minio' >> "$d/.env"
+cp "$ROOT/docker-compose.server-storage.yml" "$d/docker-compose.server-storage.yml"
+assert_eq "$(bash "$d/deploy/compose-files.sh" "$d")" \
+  "-f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ip.yml -f docker-compose.ip-tls.yml -f docker-compose.server-storage.yml -f docker-compose.nas.yml" \
+  "dossier serveur et disque NAS disponibles ensemble"
+
+mkdir -p "$d/.finflow-storage"
+echo '{}' > "$d/.finflow-storage.override.json"
+assert_eq "$(bash "$d/deploy/compose-files.sh" "$d")" \
+  "-f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ip.yml -f docker-compose.ip-tls.yml -f .finflow-storage.override.json -f docker-compose.nas.yml -f docker-compose.storage-agent.yml" \
+  "le choix de disque enregistré dans FinFlow prime sur le vieux .env et conserve le NAS"
+mkdir -p "$d/.finflow-backup"
+assert_eq "$(bash "$d/deploy/compose-files.sh" "$d")" \
+  "-f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.ip.yml -f docker-compose.ip-tls.yml -f .finflow-storage.override.json -f docker-compose.nas.yml -f docker-compose.storage-agent.yml -f docker-compose.backup-agent.yml" \
+  "les deux agents disposent chacun de leur boîte de demandes"
+(
+  source "$ROOT/deploy/storage_agent/maintenance.sh"
+  finflow_lock_storage "$d"
+  bash -c 'source "$1"; finflow_lock_storage "$2"' bash "$ROOT/deploy/storage_agent/maintenance.sh" "$d"
+  if flock -xn "$d/.finflow-storage/operation.lock" true; then exit 1; fi
+  touch "$d/.finflow-storage/move.json"
+  if finflow_lock_storage "$d"; then exit 1; fi
+)
+PASS=$((PASS + 1))
 
 d="$tmp/legacy"
 make_tree "$d"

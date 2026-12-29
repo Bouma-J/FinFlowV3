@@ -70,7 +70,7 @@ _staticfiles = {
 
 if STORAGE_BACKEND == "s3":
     STORAGES = {
-        "default": STORAGES["default"],  # noqa: F405
+        **STORAGES,  # noqa: F405
         "staticfiles": _staticfiles,
     }
 else:

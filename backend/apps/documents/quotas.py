@@ -1,8 +1,9 @@
 """Gestion des quotas GED par filiale."""
 from __future__ import annotations
 
+from django.apps import apps
 from django.db import transaction
-from django.db.models import F, Sum
+from django.db.models import F, FileField, Q, Sum
 from django.db.models.functions import Greatest
 
 
@@ -71,15 +72,22 @@ def save_document_file(document, *, previous_size=0):
 
 def delete_unused_file_after_commit(file):
     """Libère un fichier GED uniquement après la dernière désindexation validée."""
-    from apps.documents.models import Document
-
     if not file:
         return
     storage, name = file.storage, file.name
 
     def remove_unused_file():
-        from apps.credits.models import CreditDocument
-        if not Document.including_deleted.filter(file=name).exists() and not CreditDocument.all_tenants.filter(file=name).exists():
+        # Une pièce GED et un acte métier peuvent pointer vers le même objet.
+        # Le manager de base inclut les autres filiales et les versions retirées.
+        searches = []
+        for model in apps.get_models():
+            fields = [field.name for field in model._meta.local_fields if isinstance(field, FileField)]
+            if fields:
+                matches = Q(**{fields[0]: name})
+                for field_name in fields[1:]:
+                    matches |= Q(**{field_name: name})
+                searches.append(model._base_manager.filter(matches).order_by().values_list("pk"))
+        if not searches[0].union(*searches[1:], all=True).exists():
             storage.delete(name)
 
     transaction.on_commit(remove_unused_file, robust=True)

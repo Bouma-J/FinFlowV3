@@ -10,6 +10,7 @@ from django.db import models
 
 from apps.common.files import safe_filename
 from apps.common.models import AuthoredModel, TenantScopedModel
+from apps.credits.storage_paths import credit_storage_path
 from .deletion import preserve_contract_history
 
 
@@ -37,18 +38,14 @@ def template_file_path(instance, filename):
 
 def generated_file_path(instance, filename):
     """Chemin de stockage d'un contrat généré (par filiale et dossier)."""
-    return (
-        f"contracts/{_tenant_segment(instance)}/generated/"
-        f"{instance.application_id}/{instance.pk}/{safe_filename(filename)}"
-    )
+    return credit_storage_path(instance.application, f"contrats/generes/{instance.pk}", filename,
+                               tenant_id=instance.tenant_id)
 
 
 def signed_file_path(instance, filename):
     """Chemin de stockage du scan signé d'un contrat."""
-    return (
-        f"contracts/{_tenant_segment(instance)}/signed/"
-        f"{instance.application_id}/{instance.pk}/{safe_filename(filename)}"
-    )
+    return credit_storage_path(instance.application, f"contrats/signes/{instance.pk}", filename,
+                               tenant_id=instance.tenant_id)
 
 
 class ContractCategory(models.TextChoices):

@@ -150,14 +150,11 @@ class GeneratedContractViewSet(TenantScopedViewSet):
         assert_unsigned(instance)
         if instance.replaces_id or instance.revisions.exists():
             raise ValidationError("Cette version appartient à l’historique d’une rectification.")
-        files = []
-        for field_name in ("file", "signed_file"):
-            f = getattr(instance, field_name, None)
-            if f and getattr(f, "name", None):
-                files.append((f.storage, f.name))
+        from apps.documents.quotas import delete_unused_file_after_commit
+        files = [instance.file, instance.signed_file]
         super().perform_destroy(instance)
-        for storage, name in files:
-            transaction.on_commit(lambda storage=storage, name=name: storage.delete(name), robust=True)
+        for file in files:
+            delete_unused_file_after_commit(file)
 
     @action(detail=False, methods=["get"])
     def signatories(self, request):

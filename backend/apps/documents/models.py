@@ -11,6 +11,11 @@ from apps.common.models import ReferenceModel, SoftDeleteModel, TenantScopedMode
 
 
 def document_upload_path(instance, filename):
+    from .credit_storage import credit_document_path
+
+    dossier_path = credit_document_path(instance, filename)
+    if dossier_path:
+        return dossier_path
     return (
         f"documents/{instance.tenant_id}/{instance.category_id}/"
         f"{safe_filename(filename)}"

@@ -11,7 +11,7 @@
 #   --keep              (drill) ne détruit pas les conteneurs à la fin
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
@@ -56,16 +56,31 @@ cleanup_snapshot_temp() {
   [[ -z "$READBACK" ]] || rm -rf "$READBACK"
   [[ -z "$SNAP_WORK" ]] || rm -rf "$SNAP_WORK"
 }
-verify_restored_bucket() {
-  local net="$1" endpoint="$2" image="$3" db_container="$4" db_user="$5" db_name="$6"
-  READBACK="$(mktemp -d "${TMPDIR:-/tmp}/finflow-readback.XXXXXX")"
-  mkdir -p "$READBACK/bucket"
+restore_and_read_bucket() {
+  local net="$1" endpoint="$2" image="$3" bucket="$4" folder="$5"
+  mkdir -p "$READBACK/$folder"
+  docker run --rm --network "$net" -e MC_HOST_dst="$endpoint" \
+    --entrypoint mcli "$image" mb --ignore-existing "dst/$bucket"
+  docker run --rm --network "$net" -e MC_HOST_dst="$endpoint" --user 0:0 \
+    -v "$(host_path "$SNAP/$folder"):/backup:ro" --entrypoint mcli "$image" \
+    mirror --overwrite --remove /backup "dst/$bucket"
   docker run --rm --network "$net" -e MC_HOST_dst="$endpoint" --user "$(id -u):$(id -g)" \
-    -v "$(host_path "$READBACK/bucket"):/copy" --entrypoint mcli "$image" mirror "dst/${BUCKET}" /copy
+    -v "$(host_path "$READBACK/$folder"):/copy" --entrypoint mcli "$image" mirror "dst/$bucket" /copy
+}
+restore_document_storage() {
+  local net="$1" endpoint="$2" image="$3" db_container="$4" db_user="$5" db_name="$6"
+  local nas_endpoint="$7" nas_bucket="$8"
+  local -a nas_args=()
+  READBACK="$(mktemp -d "${TMPDIR:-/tmp}/finflow-readback.XXXXXX")"
+  restore_and_read_bucket "$net" "$endpoint" "$image" "$BUCKET" minio
+  if [[ -d "$SNAP/nas" ]]; then
+    restore_and_read_bucket "$net" "$nas_endpoint" "$image" "$nas_bucket" nas
+    nas_args=(--restored-nas "$(host_path "$READBACK/nas")")
+  fi
   docker exec -i "$db_container" psql -X -v ON_ERROR_STOP=1 -U "$db_user" -d "$db_name" -At \
     < "$SCRIPT_DIR/dossier-files.sql" > "$READBACK/references.json"
   run_python "$(host_path "$SCRIPT_DIR/objects.py")" verify "$(host_path "$SNAP")" \
-    --restored "$(host_path "$READBACK/bucket")" --references "$(host_path "$READBACK/references.json")"
+    --restored "$(host_path "$READBACK/minio")" --references "$(host_path "$READBACK/references.json")" "${nas_args[@]}"
 }
 trap cleanup_snapshot_temp EXIT
 if [[ -f "$SNAP" ]]; then
@@ -117,16 +132,44 @@ restore_live_exit() {
   cleanup_snapshot_temp
 }
 
+check_restored_storage_config() (
+  # --restore-secrets peut réécrire tout le .env après le miroir. La cible du
+  # miroir doit encore désigner le même stockage au redémarrage des services.
+  local env_file="$1" saved key
+  local format
+  format="$(run_python -c "import json, sys; print(json.load(open(sys.argv[1])).get('secrets_format', ''))" "$(host_path "$SNAP/manifest.json")")"
+  [[ "$format" == "dotenv-full-v1" ]] || return 0
+  saved="$(mktemp_host)"
+  trap 'rm -f "$saved"' EXIT
+  decrypt_secrets_file "$SNAP/secrets.env.enc" "$saved"
+  for key in FINFLOW_SERVER_DATA_DIR FINFLOW_NAS_BLOCK_DEVICE FINFLOW_NAS_S3_ENDPOINT_URL FINFLOW_NAS_S3_BUCKET_NAME; do
+    if [[ "$(load_dotenv_value "$env_file" "$key")" != "$(load_dotenv_value "$saved" "$key")" ]]; then
+      die "Le stockage du .env archivé diffère de la cible ($key). Aligner les destinations ou restaurer sans --restore-secrets."
+    fi
+  done
+)
+
 restore_live() {
   [[ "$CONFIRM" == "RESTORE" ]] || die "Restauration live refusée : passez --confirm=RESTORE"
   local dir
   dir="$(finflow_dir)"
+  if [[ -f "$dir/deploy/storage_agent/maintenance.sh" ]]; then
+    source "$dir/deploy/storage_agent/maintenance.sh"
+    finflow_lock_storage "$dir"
+  fi
   RESTORE_LIVE_ACTIVE=1
   RESTORE_LIVE_DIR="$dir"
   trap restore_live_exit EXIT
   COMPOSE_FILES="$(detect_compose_files "$dir")"
   export COMPOSE_FILES
   local env_file="${dir}/.env"
+  load_nas_storage "$env_file"
+  if [[ -d "$SNAP/nas" && -z "$NAS_MC_HOST" ]]; then
+    die "Configurer le stockage NAS cible avant de restaurer cette sauvegarde."
+  fi
+  if [[ "$RESTORE_SECRETS" -eq 1 && -f "$SNAP/secrets.env.enc" ]]; then
+    check_restored_storage_config "$env_file"
+  fi
   local minio_user minio_pass
   minio_user="$(load_dotenv_value "$env_file" MINIO_ROOT_USER)"
   minio_user="${minio_user:-minioadmin}"
@@ -148,6 +191,9 @@ restore_live() {
   log "Arrêt backend / worker / beat / frontend"
   compose_in "$dir" stop backend worker beat frontend \
     || die "Impossible d'arrêter les services applicatifs ; la base n'a pas été remplacée."
+  if compgen -G "$dir/.finflow-storage/exchange/requests/*.json" >/dev/null; then
+    die "Un déplacement de pièces jointes attend son traitement. Relancer la restauration après son achèvement."
+  fi
 
   log "Coupure des sessions PostgreSQL puis recréation de ${PG_DB}"
   RESTORE_DESTRUCTIVE=1
@@ -168,16 +214,8 @@ SQL
     log "Réécriture du bucket ${BUCKET}"
     local network
     network="$(compose_network "$dir")"
-    docker run --rm --network "$network" \
-      -e MC_HOST_dst="http://${minio_user}:${minio_pass}@minio:9000" \
-      --entrypoint mcli "$minio_client_image" mb -p "dst/${BUCKET}" || true
-    docker run --rm --network "$network" \
-      -e MC_HOST_dst="http://${minio_user}:${minio_pass}@minio:9000" \
-      --user 0:0 \
-      -v "$(host_path "${SNAP}/minio"):/backup:ro" \
-      --entrypoint mcli "$minio_client_image" mirror --overwrite --remove /backup "dst/${BUCKET}"
-    verify_restored_bucket "$network" "http://${minio_user}:${minio_pass}@minio:9000" "$minio_client_image" \
-      "$(compose_in "$dir" ps -q db)" "$PG_USER" "$PG_DB"
+    restore_document_storage "$network" "http://${minio_user}:${minio_pass}@minio:9000" "$minio_client_image" \
+      "$(compose_in "$dir" ps -q db)" "$PG_USER" "$PG_DB" "$NAS_MC_HOST" "${NAS_BUCKET:-}"
   fi
 
   if [[ "$RESTORE_SECRETS" -eq 1 && -f "${SNAP}/secrets.env.enc" ]]; then
@@ -326,9 +364,11 @@ PY
 }
 
 restore_drill() {
-  local net="finflow-backup-drill"
-  local db="finflow-drill-db"
-  local minio="finflow-drill-minio"
+  local prefix="${FINFLOW_DRILL_PREFIX:-finflow}"
+  [[ "$prefix" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "Nom d’environnement de restauration invalide."
+  local net="${prefix}-backup-drill"
+  local db="${prefix}-drill-db"
+  local minio="${prefix}-drill-minio"
   local instance_dir postgres_image minio_image minio_client_image
   instance_dir="$(finflow_dir)"
   postgres_image="${POSTGRES_IMAGE:-$(load_dotenv_value "$instance_dir/.env" POSTGRES_IMAGE)}"
@@ -339,25 +379,30 @@ restore_drill() {
   minio_client_image="${minio_client_image:-pgsty/silo:RELEASE.2026-10-26T00-00-00Z}"
 
   cleanup_drill() {
-    docker rm -f finflow-drill-db finflow-drill-minio >/dev/null 2>&1 || true
-    docker network rm finflow-backup-drill >/dev/null 2>&1 || true
+    # Le trap s'exécute après la sortie de la fonction : conserver les IDs des
+    # ressources effectivement créées, sans supprimer de ressources homonymes.
+    if [[ -n "${DRILL_DB_ID:-}" ]]; then docker rm -fv "$DRILL_DB_ID" >/dev/null || true; fi
+    if [[ -n "${DRILL_MINIO_ID:-}" ]]; then docker rm -fv "$DRILL_MINIO_ID" >/dev/null || true; fi
+    if [[ -n "${DRILL_NET_ID:-}" ]]; then docker network rm "$DRILL_NET_ID" >/dev/null || true; fi
   }
+  DRILL_DB_ID="" DRILL_MINIO_ID="" DRILL_NET_ID=""
   if [[ "$KEEP" -ne 1 ]]; then
     trap 'cleanup_drill; cleanup_snapshot_temp' EXIT
   fi
 
-  docker rm -f "$db" "$minio" >/dev/null 2>&1 || true
-  docker network rm "$net" >/dev/null 2>&1 || true
-  docker network create "$net" >/dev/null
+  if docker network inspect "$net" >/dev/null 2>&1 || docker container inspect "$db" >/dev/null 2>&1 || docker container inspect "$minio" >/dev/null 2>&1; then
+    die "Un exercice utilise déjà ce nom. Choisissez un autre FINFLOW_DRILL_PREFIX."
+  fi
+  DRILL_NET_ID="$(docker network create "$net")"
 
   log "Drill : PostgreSQL 16 + MinIO jetables"
-  docker run -d --name "$db" --network "$net" \
+  DRILL_DB_ID="$(docker run -d --name "$db" --network "$DRILL_NET_ID" \
     -e POSTGRES_USER=finflow -e POSTGRES_PASSWORD=drill -e POSTGRES_DB=finflow \
-    "$postgres_image" >/dev/null
-  docker run -d --name "$minio" --network "$net" \
+    "$postgres_image")"
+  DRILL_MINIO_ID="$(docker run -d --name "$minio" --network "$DRILL_NET_ID" \
     -e MINIO_ROOT_USER=drill -e MINIO_ROOT_PASSWORD=drilldrill \
     --user 0:0 \
-    "$minio_image" server /data --console-address ":9001" >/dev/null
+    "$minio_image" server /data --console-address ":9001")"
 
   local i
   for i in $(seq 1 30); do
@@ -383,15 +428,9 @@ restore_drill() {
   ok "Base drill : ${tables// /} tables publiques"
 
   if [[ -d "${SNAP}/minio" ]]; then
-    docker run --rm --network "$net" \
-      -e MC_HOST_dst="http://drill:drilldrill@${minio}:9000" \
-      --entrypoint mcli "$minio_client_image" mb -p "dst/${BUCKET}" || true
-    docker run --rm --network "$net" \
-      -e MC_HOST_dst="http://drill:drilldrill@${minio}:9000" \
-      --user 0:0 \
-      -v "$(host_path "${SNAP}/minio"):/backup:ro" \
-      --entrypoint mcli "$minio_client_image" mirror --overwrite --remove /backup "dst/${BUCKET}"
-    verify_restored_bucket "$net" "http://drill:drilldrill@${minio}:9000" "$minio_client_image" "$db" finflow finflow
+    local drill_endpoint="http://drill:drilldrill@${minio}:9000" drill_nas="drill-documents-nas"
+    [[ "$BUCKET" != "$drill_nas" ]] || drill_nas="drill-documents-nas-2"
+    restore_document_storage "$net" "$drill_endpoint" "$minio_client_image" "$db" finflow finflow "$drill_endpoint" "$drill_nas"
   else
     warn "Ce snapshot exclut le stockage documentaire. Seule la restauration de la base peut être confirmée."
   fi

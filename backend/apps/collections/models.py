@@ -6,8 +6,12 @@ from apps.common.models import AuthoredModel, TenantScopedModel
 
 
 def _collection_action_upload(instance, filename):
-    tenant_id = instance.tenant_id or "unknown"
-    return f"collections/actions/{tenant_id}/{filename}"
+    from apps.credits.storage_paths import credit_storage_path
+
+    return credit_storage_path(
+        instance.case.loan.application, f"recouvrement/actions/{instance.pk}", filename,
+        tenant_id=instance.tenant_id,
+    )
 
 
 class CollectionActionType(models.TextChoices):
@@ -152,6 +156,7 @@ class CollectionAction(TenantScopedModel, AuthoredModel):
     attachment = models.FileField(
         "pièce jointe",
         upload_to=_collection_action_upload,
+        max_length=255,
         blank=True,
         null=True,
     )

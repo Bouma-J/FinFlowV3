@@ -111,6 +111,18 @@ export const CONTROLE_PERMANENT_ROLES = [
   "Assistant Contrôle Interne",
 ] as const;
 
+export function isGroupAdministrator(user: {
+  is_superuser?: boolean;
+  is_group_level?: boolean;
+  is_staff?: boolean;
+} | null | undefined): boolean {
+  return Boolean(user?.is_superuser || (user?.is_group_level && user?.is_staff));
+}
+
+export function canManageBackups(user: Parameters<typeof isGroupAdministrator>[0]): boolean {
+  return Boolean(user?.is_group_level && isGroupAdministrator(user));
+}
+
 export function isFinflowAdmin(user: {
   is_superuser?: boolean;
   is_group_level?: boolean;
@@ -119,7 +131,7 @@ export function isFinflowAdmin(user: {
   capabilities?: string[];
 } | null | undefined): boolean {
   if (!user) return false;
-  if (user.is_superuser || (user.is_group_level && user.is_staff)) return true;
+  if (isGroupAdministrator(user)) return true;
   return Boolean(user.capabilities?.includes("tenant_admin"));
 }
 

@@ -64,3 +64,79 @@ class ConfigurationProfile(TenantScopedModel, AuthoredModel):
 class ConfigurationPublicationLock(models.Model):
     """Sérialise les publications Groupe et filiales sur le même verrou."""
     id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+
+
+class AttachmentStorageSettings(models.Model):
+    """Destination des nouveaux dépôts pour l'ensemble de l'installation."""
+
+    class Destination(models.TextChoices):
+        SERVER = "server", "Serveur"
+        NAS = "nas", "NAS"
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    destination = models.CharField(max_length=6, choices=Destination.choices, default=Destination.SERVER)
+
+    class Meta:
+        default_permissions = ()
+        constraints = [
+            models.CheckConstraint(condition=models.Q(id=1), name="attachment_storage_singleton"),
+            models.CheckConstraint(condition=models.Q(destination__in=["server", "nas"]),
+                                   name="attachment_storage_valid_destination"),
+        ]
+
+    @classmethod
+    def current_destination(cls):
+        value = cls.objects.filter(pk=1).values_list("destination", flat=True).first()
+        return value or cls.Destination.SERVER
+
+
+class ServerStorageMove(models.Model):
+    """Ordre de déplacement du volume serveur et dernier état confirmé par l’hôte."""
+
+    class Status(models.TextChoices):
+        QUEUED = "queued", "En attente"
+        RUNNING = "running", "En cours"
+        SUCCEEDED = "succeeded", "Terminé"
+        FAILED = "failed", "Échec"
+
+    id = models.UUIDField(primary_key=True, editable=False)
+    disk_id = models.CharField(max_length=64)
+    folder = models.CharField(max_length=240)
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.QUEUED)
+    message = models.CharField(max_length=600, blank=True)
+
+    class Meta:
+        default_permissions = ()
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                models.Value(1), condition=models.Q(status__in=["queued", "running"]),
+                name="one_active_server_storage_move",
+            ),
+        ]
+
+
+class BackupRequest(models.Model):
+    """Demande d'un admin Groupe à l'agent chargé des sauvegardes de l'instance."""
+
+    id = models.UUIDField(primary_key=True, editable=False)
+    action = models.CharField(max_length=12, choices=[
+        ("configure", "Planifier"), ("test", "Tester la destination"), ("run", "Sauvegarder"),
+    ])
+    parameters = models.JSONField(default=dict)
+    requested_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    status = models.CharField(max_length=12, choices=ServerStorageMove.Status.choices, default="queued")
+    message = models.CharField(max_length=600, blank=True)
+
+    class Meta:
+        default_permissions = ()
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(models.Value(1), condition=models.Q(status__in=["queued", "running"]),
+                                    name="one_active_backup_request"),
+        ]

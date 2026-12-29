@@ -1,5 +1,6 @@
 """Dossiers de crédit et cycle de vie associé."""
 import math
+from functools import partial
 from .exposure_models import BorrowerGroup, CreditExposureObservation  # noqa: F401
 from .local_statement_models import LocalLoanStatement  # noqa: F401
 from dateutil.relativedelta import relativedelta
@@ -12,15 +13,30 @@ from django.core.validators import MinValueValidator
 from django.db import models, transaction
 from django.utils import timezone
 
-from apps.common.files import safe_filename
 from apps.common.models import AuthoredModel, TenantScopedModel
 from apps.common.tenancy import get_current_tenant_id
+from .storage_paths import credit_storage_path, distinct_directory, initial_storage_directory, tenant_segment
 
 
 def credit_file_path(instance, filename):
-    """Chemin de stockage des pièces jointes d'un dossier (lettre, photos)."""
-    app_id = getattr(instance, "application_id", None) or instance.id
-    return f"credits/{instance.tenant_id}/{app_id}/{safe_filename(filename)}"
+    if isinstance(instance, FinancialDocument):
+        application = instance.analysis.application
+        rubrique = f"analyse-financiere/{instance.analysis_id}/{instance.pk}"
+    elif isinstance(instance, CreditApplication):
+        application, rubrique = instance, "demande"
+    else:
+        application = instance.application
+        section = {
+            "stockphoto": "stock",
+            "externalbankaccount": "comptes-externes",
+            "creditdocument": "pieces-jointes",
+        }[instance._meta.model_name]
+        rubrique = f"{section}/{instance.pk}"
+    return credit_storage_path(application, rubrique, filename, tenant_id=instance.tenant_id)
+
+
+def activity_registration_file_path(registration, instance, filename):
+    return credit_storage_path(instance, f"activite/{registration}", filename)
 
 
 class CreditWriteReceipt(models.Model):
@@ -32,6 +48,13 @@ class CreditWriteReceipt(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["tenant", "actor", "key"], name="unique_credit_write_receipt")]
+
+
+class CreditStorageNamespace(models.Model):
+    """Nom stable du répertoire filiale, y compris après un changement de code."""
+    tenant = models.OneToOneField("tenants.Tenant", primary_key=True, on_delete=models.CASCADE)
+    segment = models.CharField(max_length=64, unique=True, editable=False)
+    pending_reference = models.CharField(max_length=30, blank=True, editable=False)
 
 
 class Periodicity(models.TextChoices):
@@ -269,6 +292,9 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
         CANCELLED = "CANCELLED", "Annulé"
 
     reference = models.CharField("référence dossier", max_length=30, blank=True, db_index=True)
+    storage_directory = models.CharField(
+        "répertoire documentaire", max_length=160, unique=True, null=True, editable=False,
+    )
     client = models.ForeignKey(
         "clients.Client",
         on_delete=models.PROTECT,
@@ -459,13 +485,13 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
     activity_rccm = models.CharField("RCCM de l'activité", max_length=50, blank=True)
     activity_ninea = models.CharField("NINEA de l'activité", max_length=50, blank=True)
     activity_ifu_scan = models.FileField(
-        "fichier IFU", upload_to=credit_file_path, max_length=255, blank=True,
+        "fichier IFU", upload_to=partial(activity_registration_file_path, "ifu"), max_length=255, blank=True,
     )
     activity_rccm_scan = models.FileField(
-        "fichier RCCM", upload_to=credit_file_path, max_length=255, blank=True,
+        "fichier RCCM", upload_to=partial(activity_registration_file_path, "rccm"), max_length=255, blank=True,
     )
     activity_ninea_scan = models.FileField(
-        "fichier NINEA", upload_to=credit_file_path, max_length=255, blank=True,
+        "fichier NINEA", upload_to=partial(activity_registration_file_path, "ninea"), max_length=255, blank=True,
     )
     activity_nature = models.CharField(
         "nature de l'activité", max_length=20,
@@ -650,6 +676,11 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
             tenant_id=self.tenant_id, reference__startswith=base
         ).count()
         seq = existing + 1
+        # Un dépôt FieldFile explicite peut précéder l'INSERT du dossier.
+        # Ne pas réattribuer le numéro déjà réservé à ce dépôt entre-temps.
+        pending = CreditStorageNamespace.objects.filter(tenant_id=self.tenant_id).values_list("pending_reference", flat=True).first()
+        if pending and pending.startswith(base):
+            seq = max(seq, int(pending[len(base):]) + 1)
         ref = f"{base}{seq:05d}"
         while CreditApplication.all_tenants.filter(
             tenant_id=self.tenant_id, reference=ref
@@ -658,13 +689,63 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
             ref = f"{base}{seq:05d}"
         return ref
 
+    def assign_storage_directory(self, *, early=False):
+        from apps.tenants.models import Tenant
+
+        if self.tenant_id is None:
+            self.tenant_id = get_current_tenant_id()
+        applications = CreditApplication.all_tenants
+        if not self._state.adding:
+            # Un dépôt et une modification de dossier peuvent avoir chargé
+            # simultanément un ancien import créé sans passer par save().
+            directory, reference = applications.select_for_update().filter(tenant_id=self.tenant_id).values_list(
+                "storage_directory", "reference",
+            ).get(pk=self.pk)
+            if not self.reference:
+                self.reference = reference
+            if directory:
+                self.storage_directory = directory
+                return
+        # Les appels sont transactionnels. Le verrou sérialise les références
+        # et la première réservation du répertoire de cette filiale.
+        code = Tenant.objects.select_for_update(no_key=True).values_list("code", flat=True).get(pk=self.tenant_id)
+        segment = tenant_segment(self.tenant_id, code, reserve=True)
+        if self._state.adding:
+            if not self.reference:
+                self.reference = self._generate_reference()
+                if early:
+                    CreditStorageNamespace.objects.filter(tenant_id=self.tenant_id).update(pending_reference=self.reference)
+            reference = self.reference
+        directory = initial_storage_directory(segment, reference, self.pk)
+        # Avant l'insertion (écriture explicite FieldFile) et pour les insertions
+        # en masse, l'identifiant distingue aussi deux réservations simultanées.
+        if early or not self._state.adding or applications.filter(storage_directory=directory).exists():
+            directory = distinct_directory(directory, self.pk)
+        self.storage_directory = directory
+        if not self._state.adding:
+            applications.filter(pk=self.pk).update(storage_directory=directory)
+
+    @transaction.atomic
     def save(self, *args, **kwargs):
         if self.tenant_id is None:
             current = get_current_tenant_id()
             if current is not None:
                 self.tenant_id = current
+        if not self.storage_directory:
+            self.assign_storage_directory()
         if not self.reference:
-            self.reference = self._generate_reference()
+            # L'import de masse peut avoir reçu ses pièces avant qu'un agent
+            # ne complète le dossier et ne lui fasse attribuer sa référence.
+            from apps.tenants.models import Tenant
+
+            self.reference = CreditApplication.all_tenants.select_for_update().filter(pk=self.pk).values_list(
+                "reference", flat=True,
+            ).first()
+            if not self.reference:
+                Tenant.objects.select_for_update(no_key=True).only("pk").get(pk=self.tenant_id)
+                self.reference = self._generate_reference()
+            if kwargs.get("update_fields") is not None:
+                kwargs["update_fields"] = set(kwargs["update_fields"]) | {"reference"}
         # La fréquence d'un échéancier configuré est conservée à la soumission.
         conventions = (self.configuration_snapshot or {}).get("simulation", {}).get("conventions", {})
         configured = conventions.get("engine") == "CONFIGURED"
@@ -694,13 +775,19 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
                 updates.add("last_due_date")
             kwargs["update_fields"] = updates
         if self.tax_regime == "INFORMAL":
-            self.activity_ifu = ""
-            self.activity_rccm = ""
-            self.activity_ninea = ""
-            for name in ("activity_ifu_scan", "activity_rccm_scan", "activity_ninea_scan"):
-                current = getattr(self, name)
-                if current:
-                    current.delete(save=False)
+            from apps.documents.quotas import delete_unused_file_after_commit
+            updates = kwargs.get("update_fields")
+            for name in ("activity_ifu", "activity_rccm", "activity_ninea"):
+                scan_name = f"{name}_scan"
+                if updates is not None and not {"tax_regime", name, scan_name}.intersection(updates):
+                    continue
+                scan = getattr(self, scan_name)
+                if scan and scan._committed:
+                    delete_unused_file_after_commit(scan)
+                setattr(self, name, "")
+                setattr(self, scan_name, None)
+                if updates is not None:
+                    updates.update({name, scan_name})
         super().save(*args, **kwargs)
 
 
@@ -2388,10 +2475,7 @@ class FinancialDocument(TenantScopedModel):
 
 
 def visit_file_path(instance, filename):
-    return (
-        f"credits/{instance.tenant_id}/{instance.application_id}/visites/"
-        f"{safe_filename(filename)}"
-    )
+    return credit_storage_path(instance.application, f"visites/{instance.pk}", filename, tenant_id=instance.tenant_id)
 
 
 class FieldVisit(TenantScopedModel):
@@ -2458,10 +2542,8 @@ class FieldVisit(TenantScopedModel):
 
 def visit_photo_path(instance, filename):
     visit = instance.visit
-    return (
-        f"credits/{instance.tenant_id}/{visit.application_id}/visites/"
-        f"{safe_filename(filename)}"
-    )
+    return credit_storage_path(visit.application, f"visites/{visit.pk}/photos/{instance.pk}", filename,
+                               tenant_id=instance.tenant_id)
 
 
 class FieldVisitPhoto(TenantScopedModel):

@@ -47,19 +47,11 @@ def _check_storage() -> dict:
     if backend != "s3":
         return {"ok": True, "backend": "local"}
     try:
-        import boto3
-        from botocore.client import Config
+        from .attachment_storage import active_destination, destination_storage
 
         t0 = time.perf_counter()
-        client = boto3.client(
-            "s3",
-            endpoint_url=getattr(settings, "AWS_S3_ENDPOINT_URL", None) or None,
-            aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
-            region_name=getattr(settings, "AWS_S3_REGION_NAME", "us-east-1"),
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
-        )
-        client.head_bucket(Bucket=settings.AWS_STORAGE_BUCKET_NAME)
+        storage = destination_storage(active_destination())
+        storage.connection.meta.client.head_bucket(Bucket=storage.bucket_name)
         return {
             "ok": True,
             "backend": "s3",

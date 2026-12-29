@@ -1,0 +1,15 @@
+# Le processus HTTP ne reçoit que les informations publiques et la boîte de demandes.
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./.finflow-storage/exchange
+        target: /run/finflow/storage-agent
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.finflow-storage/exchange/requests
+        target: /run/finflow/storage-agent/requests
+        bind:
+          create_host_path: false

@@ -372,6 +372,260 @@ async function openPage(page: Page, path: string) {
   await page.goto(path, { waitUntil: "domcontentloaded" });
 }
 
+test("les sauvegardes permettent de planifier un dossier local ou réseau et de suivre une exécution", async ({ page }) => {
+  await authenticateInBrowser(page, { ...makeUser(modulePermissions), is_group_level: true, is_staff: true });
+  const destinations = [
+    { id: "disk", label: "Disque des archives", path: "/archives", kind: "local", available: true, free_bytes: 9e9 },
+    { id: "share", label: "NAS comptabilité", path: "/mnt/nas", kind: "network", available: true, free_bytes: 20e9 },
+  ];
+  const timestamp = "2026-10-25T23:00:00Z";
+  const state = {
+    available: true, destinations, config: null as Record<string, unknown> | null,
+    last_success_at: null as string | null, next_run_at: null as string | null,
+    history: [] as Record<string, unknown>[],
+    job: null as null | { id: string; status: string; action: string; message: string },
+  };
+  let pending: Record<string, unknown> = {};
+  let failTest = true;
+  let saveCount = 0;
+  await page.route("**/backup-settings/**", async route => {
+    const request = route.request();
+    if (request.method() !== "GET") {
+      const { request_id, ...payload } = request.postDataJSON();
+      expect(request_id).toMatch(/^[0-9a-f-]{36}$/);
+      const action = request.method() === "PUT" ? "configure" : new URL(request.url()).pathname.split("/").at(-2)!;
+      expect(["configure", "test", "run"]).toContain(action);
+      pending = payload;
+      state.job = { id: request_id, status: "queued", action, message: "" };
+      return route.fulfill({ status: 202, json: state });
+    }
+    if (state.job?.status === "queued") {
+      state.job.status = "succeeded";
+      if (state.job.action === "test" && failTest) {
+        state.job.status = "failed";
+        state.job.message = "Écriture impossible sur le partage.";
+      } else if (state.job.action === "configure") {
+        saveCount++;
+        state.config = pending;
+        state.next_run_at = pending.enabled ? timestamp : null;
+      } else if (state.job.action === "run") {
+        state.last_success_at = timestamp;
+        state.history.push({ id: state.job.id, trigger: "manual", status: "succeeded", destination_id: state.config?.destination_id,
+          folder: state.config?.folder, started_at: timestamp, finished_at: timestamp, message: "", archive: "finflow-sauvegarde.tar.gz.gpg" });
+      }
+    }
+    await route.fulfill({ json: state });
+  });
+  await openPage(page, "/admin/sauvegardes");
+  const target = page.getByLabel("Destination de sauvegarde");
+  const folder = page.getByLabel("Sous-dossier");
+  const save = page.getByRole("button", { name: "Enregistrer la configuration" });
+  const probe = page.getByRole("button", { name: "Tester la destination" });
+  await expect(page.getByRole("heading", { name: "Sauvegardes", exact: true })).toBeVisible();
+  await expect(target.getByRole("option", { name: "Serveur · Disque des archives" })).toHaveCount(1);
+  await target.selectOption("share");
+  await folder.fill("../credit");
+  await expect(save).toBeDisabled();
+  await expect(probe).toBeDisabled();
+  await folder.fill("Credit/Archives");
+  await expect(page.getByText("/mnt/nas/Credit/Archives", { exact: true })).toBeVisible();
+  await probe.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Écriture impossible sur le partage." })).toBeVisible();
+  failTest = false;
+  await probe.click();
+  await expect(page.getByRole("status").filter({ hasText: "Test de la destination · Succès" })).toBeVisible();
+  await page.getByLabel("Fréquence").selectOption("weekly");
+  await page.getByLabel("Jour de la semaine").selectOption({ label: "Dimanche" });
+  await page.getByLabel("Heure de démarrage").fill("02:30");
+  await page.getByLabel("Fuseau horaire").fill("Africa/Dakar");
+  await page.getByLabel("Conservation (jours)").fill("0");
+  await expect(save).toBeDisabled();
+  await page.getByLabel("Conservation (jours)").fill("90");
+  await save.click();
+  await expect(page.getByRole("status").filter({ hasText: "Configuration · Succès" })).toBeVisible();
+  expect(state.config).toEqual({ destination_id: "share", folder: "Credit/Archives", enabled: true,
+    frequency: "weekly", time: "02:30", weekday: 6, timezone: "Africa/Dakar", retention_days: 90 });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(target).toHaveValue("share");
+  await expect(page.getByLabel("Jour de la semaine")).toHaveValue("6");
+  await page.getByRole("button", { name: "Sauvegarder maintenant" }).click();
+  await page.getByRole("button", { name: "Confirmer le lancement" }).click();
+  await expect(page.getByRole("row").filter({ hasText: "finflow-sauvegarde.tar.gz.gpg" })).toContainText("NAS comptabilité / Credit/Archives");
+  await expect(page.getByRole("row").filter({ hasText: "Manuel" })).toContainText("Succès");
+  destinations[1].available = false;
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("button", { name: "Sauvegarder maintenant" })).toBeDisabled();
+  await page.getByLabel("Activer les sauvegardes automatiques").uncheck();
+  await save.click();
+  await expect(page.getByText("Aucune programmée")).toBeVisible();
+  expect(state.config?.enabled).toBe(false);
+  await target.selectOption("disk");
+  await folder.fill("");
+  await page.getByLabel("Fréquence").selectOption("daily");
+  await expect(page.getByLabel("Jour de la semaine")).toHaveCount(0);
+  await page.getByLabel("Activer les sauvegardes automatiques").check();
+  await save.click();
+  await expect(page.getByRole("status").filter({ hasText: "Configuration · Succès" })).toBeVisible();
+  expect(state.config).toMatchObject({ destination_id: "disk", folder: "", frequency: "daily", enabled: true });
+  expect(saveCount).toBe(3);
+});
+
+for (const [role, group, staff, superuser] of [
+  ["administrateur de filiale", false, true, false], ["agent Groupe", true, false, false],
+  ["superutilisateur hors Groupe", false, true, true],
+] as const) {
+  test("les sauvegardes sont inaccessibles au rôle " + role, async ({ page }) => {
+    await authenticateInBrowser(page, { ...makeUser(modulePermissions), is_group_level: group, is_staff: staff, is_superuser: superuser });
+    const calls: string[] = [];
+    page.on("request", request => { if (request.url().includes("/backup-settings/")) calls.push(request.url()); });
+    await openPage(page, "/admin/sauvegardes");
+    await expect(page.getByText("Accès réservé aux administrateurs Groupe.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Sauvegardes" })).toHaveCount(0);
+    expect(calls).toEqual([]);
+  });
+}
+
+test("le stockage des pièces jointes accepte une destination testée et restitue le choix après rechargement", async ({ page }) => {
+  await authenticateInBrowser(page, { ...makeUser(modulePermissions), is_group_level: true, is_staff: true });
+  let active = "server";
+  let nasConfigured = false;
+  let failProbe = false;
+  let wrongFile = false;
+  const markers = { server: "a".repeat(64), nas: "b".repeat(64) };
+  const writes: string[] = [];
+  await page.route("**/attachment-storage/", async route => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON() as { destination: "server" | "nas"; read_proof: string };
+      expect(body.read_proof).toBe(markers[body.destination]);
+      active = body.destination;
+      writes.push(active);
+    }
+    await route.fulfill({ json: { active_destination: active, destinations: [
+      { key: "server", configured: true }, { key: "nas", configured: nasConfigured },
+    ] } });
+  });
+  await page.route("**/attachment-storage/test/", route => {
+    const destination = route.request().postDataJSON().destination as "server" | "nas";
+    return failProbe
+      ? route.fulfill({ status: 503, json: { errors: { detail: "La relecture a échoué." } } })
+      : route.fulfill({ json: { destination, success: true,
+        read_url: "/verification-minio/" + destination, read_prefix: markers[destination].slice(0, 16) } });
+  });
+  await page.route("**/verification-minio/*", route => {
+    const destination = new URL(route.request().url()).pathname.split("/").pop() as "server" | "nas";
+    return route.fulfill({ body: wrongFile ? "c".repeat(64) : markers[destination] });
+  });
+  await openPage(page, "/admin/stockage");
+  const destination = page.getByRole("combobox", { name: "Destination des pièces jointes" });
+  const testStorage = page.getByRole("button", { name: "Tester le dépôt et la relecture" });
+  const activate = page.getByRole("button", { name: "Activer cette destination" });
+  await expect(destination).toHaveValue("server");
+  await expect(destination.locator('option[value="nas"]')).toHaveJSProperty("disabled", true);
+  await expect(page.getByText("Pour activer le NAS", { exact: false })).toBeVisible();
+  await testStorage.click();
+  await expect(page.getByRole("status").filter({ hasText: "Dépôt et relecture vérifiés sur le serveur FinFlow" })).toBeVisible();
+  await expect(activate).toBeDisabled();
+  nasConfigured = true;
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await destination.selectOption("nas");
+  await expect(activate).toBeDisabled();
+  failProbe = true;
+  await testStorage.click();
+  await expect(page.getByRole("alert").filter({ hasText: "La relecture a échoué." })).toBeVisible();
+  await expect(activate).toBeDisabled();
+  failProbe = false;
+  wrongFile = true;
+  await testStorage.click();
+  await expect(page.getByRole("alert").filter({ hasText: "ce navigateur" })).toBeVisible();
+  await expect(activate).toBeDisabled();
+  wrongFile = false;
+  for (const key of ["nas", "server"]) {
+    await destination.selectOption(key);
+    await testStorage.click();
+    await expect(activate).toBeEnabled();
+    await activate.click();
+    await expect(page.getByRole("status").filter({ hasText: "Destination enregistrée" })).toBeVisible();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(destination).toHaveValue(key);
+  }
+  expect(writes).toEqual(["nas", "server"]);
+});
+
+test("le transfert vers un disque serveur exige un dossier valide et une confirmation, puis suit la tâche", async ({ page }) => {
+  await authenticateInBrowser(page, { ...makeUser(modulePermissions), is_group_level: true, is_staff: true });
+  await page.route("**/attachment-storage/", route => route.fulfill({ json: {
+    active_destination: "server", destinations: [{ key: "server", configured: true }, { key: "nas", configured: false }],
+  } }));
+  const state = {
+    available: true,
+    current_path: "/srv/finflow/minio",
+    disks: [
+      { id: "local", label: "Disque initial", path: "/srv", available: true, free_bytes: 9e9 },
+      { id: "data", label: "Disque pièces", path: "/mnt/data", available: true, free_bytes: 42e9 },
+      { id: "offline", label: "Disque démonté", path: "/mnt/offline", available: false, free_bytes: null },
+    ],
+    job: null as null | { id: string; disk_id: string; folder: string; status: string; message: string },
+  };
+  const attempts: string[] = [];
+  await page.route("**/attachment-storage/server-location/", async route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: state });
+    const { request_id, disk_id, folder } = route.request().postDataJSON();
+    expect(disk_id).toBe("data");
+    expect(folder).toBe("finflow/pieces");
+    expect(request_id).toMatch(/^[0-9a-f-]{36}$/);
+    attempts.push(request_id);
+    if (attempts.length === 1) return route.abort("failed");
+    state.job = { id: request_id, disk_id, folder, status: "queued", message: "" };
+    return route.fulfill({ status: 202, json: state });
+  });
+  await openPage(page, "/admin/stockage");
+  const disk = page.getByLabel("Disque du serveur");
+  const folder = page.getByLabel("Dossier sur le disque");
+  const confirm = page.getByRole("checkbox", { name: /Je confirme le transfert/ });
+  const submit = page.getByRole("button", { name: "Transférer les pièces du serveur" });
+  await expect(disk.locator('option[value="offline"]')).toHaveJSProperty("disabled", true);
+  await expect(folder).toBeDisabled();
+  await disk.selectOption("data");
+  for (const invalid of ["/mnt/data", "../pieces", "finflow//pieces", "pièces/fin ", "é".repeat(33)]) {
+    await folder.fill(invalid);
+    await expect(submit).toBeDisabled();
+  }
+  await folder.fill("finflow/pieces");
+  await expect(page.getByText("/mnt/data/finflow/pieces", { exact: true })).toBeVisible();
+  await confirm.check();
+  await folder.fill("finflow/autre");
+  await expect(confirm).not.toBeChecked();
+  await folder.fill("finflow/pieces");
+  await confirm.check();
+  await submit.click();
+  await expect(page.getByRole("alert").filter({ hasText: "Impossible de confirmer" })).toBeVisible();
+  await submit.click();
+  await expect(page.getByRole("status").filter({ hasText: "Transfert en attente" })).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]).toBe(attempts[1]);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(submit).toBeDisabled();
+  state.job!.status = "running";
+  state.job!.message = "Vérification de la copie";
+  await expect(page.getByRole("status").filter({ hasText: "Vérification de la copie" })).toBeVisible();
+  state.job!.status = "failed";
+  state.job!.message = "Le disque est plein.";
+  await expect(page.getByRole("alert").filter({ hasText: "Le disque est plein." })).toBeVisible();
+  await expect(page.getByText("/srv/finflow/minio", { exact: true })).toBeVisible();
+});
+
+test("le stockage des pièces jointes est réservé aux administrateurs Groupe", async ({ page }) => {
+  await authenticateInBrowser(page, { ...makeUser(modulePermissions), is_staff: true });
+  const settingsRequests: string[] = [];
+  page.on("request", request => {
+    if (request.url().includes("/attachment-storage/")) settingsRequests.push(request.url());
+  });
+  await openPage(page, "/admin/stockage");
+  await expect(page.getByText("Accès réservé aux administrateurs Groupe.")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Stockage des pièces jointes" })).toHaveCount(0);
+  expect(settingsRequests).toEqual([]);
+});
+
 test("une horloge de poste décalée respecte le temps restant indiqué par le serveur", async ({ page }) => {
   const user = { ...makeUser(["clients.view_client"]), idle_timeout_minutes: 2,
     idle_expires_at: "2026-10-25T08:02:00Z", idle_remaining_ms: 20_000 };

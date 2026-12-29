@@ -60,6 +60,7 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER requis}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD requis}
+      MINIO_API_CORS_ALLOW_ORIGIN: ${DJANGO_CORS_ALLOWED_ORIGINS:?Origine FinFlow requise}
     # !override : sinon Compose ajoute ces ports à ceux du fichier de base
     # (9000:9000 + 127.0.0.1:9000) → conflit au démarrage de MinIO.
     ports: !override

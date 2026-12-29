@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SlidersHorizontal } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
 
 import { api } from "@/api/client";
 import type { Agency, CreditProduct, CreditApplication, Paginated } from "@/api/types";
@@ -10,6 +11,7 @@ import {
 } from "@/api/configuration";
 import { useAuth } from "@/auth/AuthContext";
 import { hasPerm } from "@/auth/permissions";
+import { canManageBackups, isGroupAdministrator } from "@/auth/routePerms";
 import { Card, ErrorState, PageHeader, PaginationBar, Spinner, TenantScopeNotice } from "@/components/ui";
 import { apiErrorMessage } from "@/utils/apiError";
 import { ConfigurationRulesEditor, RULE_EFFECT_LABELS, RULE_OPERATOR_LABELS } from "@/components/ConfigurationRulesEditor";
@@ -186,9 +188,13 @@ export function AdminConfigurationPage() {
 
   return <div className="page-shell">
     <PageHeader icon={SlidersHorizontal} title="Centre de configuration" subtitle="Profils métier versionnés par produit et clientèle"
-      actions={canCreate ? <button className="btn btn-primary" type="button" disabled={busy} onClick={() => {
+      actions={<>
+        {isGroupAdministrator(user) && <Link className="btn btn-ghost" to="/admin/stockage">Stockage des pièces jointes</Link>}
+        {canManageBackups(user) && <Link className="btn btn-ghost" to="/admin/sauvegardes">Sauvegardes</Link>}
+        {canCreate && <button className="btn btn-primary" type="button" disabled={busy} onClick={() => {
         setSelected(null); setForm(empty()); setDirty(true); setPreview(null); setError(null); setNotice(null);
-      }}>Nouveau profil</button> : undefined} />
+      }}>Nouveau profil</button>}
+      </>} />
     <Card title="Règles d'application">
       {user?.is_group_level && activeTenant && <label className="checkbox-line"><input type="checkbox" checked={manageGroup} onChange={(event) => setManageGroup(event.target.checked)} />Administrer le socle Groupe</label>}
       <p><strong>Périmètre : {groupMode ? "Groupe — applicable à toutes les filiales" : "Filiale sélectionnée"}.</strong></p>

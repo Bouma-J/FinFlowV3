@@ -1,0 +1,46 @@
+# Option pour un NAS présentant un disque iSCSI dédié, déjà formaté en XFS.
+# Le montage échoue si le disque NAS est indisponible.
+services:
+  minio-nas:
+    image: ${MINIO_IMAGE:-pgsty/silo:RELEASE.2026-10-26T00-00-00Z}
+    user: "0:0"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${FINFLOW_NAS_S3_ACCESS_KEY_ID:?Compte MinIO NAS requis}
+      MINIO_ROOT_PASSWORD: ${FINFLOW_NAS_S3_SECRET_ACCESS_KEY:?Secret MinIO NAS requis}
+      MINIO_API_CORS_ALLOW_ORIGIN: ${DJANGO_CORS_ALLOWED_ORIGINS:-http://localhost:8080}
+    ports:
+      - "127.0.0.1:9010:9000"
+    volumes:
+      - nasdata:/data
+    restart: unless-stopped
+
+  minio-nas-init:
+    image: ${MINIO_CLIENT_IMAGE:-pgsty/silo:RELEASE.2026-10-26T00-00-00Z}
+    depends_on:
+      - minio-nas
+    environment:
+      NAS_USER: ${FINFLOW_NAS_S3_ACCESS_KEY_ID:?Compte MinIO NAS requis}
+      NAS_SECRET: ${FINFLOW_NAS_S3_SECRET_ACCESS_KEY:?Secret MinIO NAS requis}
+      NAS_BUCKET: ${FINFLOW_NAS_S3_BUCKET_NAME:-finflow-documents-nas}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in $$(seq 1 30); do
+          if mcli alias set nas http://minio-nas:9000 "$$NAS_USER" "$$NAS_SECRET" >/dev/null 2>&1; then
+            exec mcli mb --ignore-existing "nas/$$NAS_BUCKET"
+          fi
+          sleep 2
+        done
+        echo "Initialisation MinIO NAS impossible" >&2
+        exit 1
+    tmpfs:
+      - /tmp
+
+volumes:
+  nasdata:
+    driver: local
+    driver_opts:
+      type: xfs
+      o: rw
+      device: ${FINFLOW_NAS_BLOCK_DEVICE:?Chemin stable du disque NAS requis}

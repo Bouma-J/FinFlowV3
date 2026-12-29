@@ -10,16 +10,21 @@
 #   BACKUP_PASSPHRASE      Phrase de chiffrement du snapshot complet
 #   BACKUP_PASSPHRASE_FILE Fichier contenant la phrase (recommandé)
 #   BACKUP_OFFSITE_DIR     Copie rsync du snapshot (optionnel)
+#   BACKUP_SINGLE_SNAPSHOT=1  Répertoire de travail jetable de l'agent, sans rotation historique
 #   SKIP_APP_PAUSE=1       Ne pas mettre l'application et ses accès en pause (snapshot potentiellement incohérent)
 #   SKIP_MINIO=1           Dump SQL + secrets seulement
 #   SKIP_SECRETS=1         Ne pas empaqueter .env (déconseillé)
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
 DIR="$(finflow_dir)"
+if [[ -f "${DIR}/deploy/storage_agent/maintenance.sh" ]]; then
+  source "${DIR}/deploy/storage_agent/maintenance.sh"
+  finflow_lock_storage "$DIR"
+fi
 COMPOSE_FILES="$(detect_compose_files "$DIR")"
 export COMPOSE_FILES
 BACKUP_ROOT="${BACKUP_ROOT:-/var/backups/finflow}"
@@ -133,6 +138,13 @@ compose_in "$DIR" exec -T db \
 [[ -s "${SNAP}/postgres.dump" ]] || die "postgres.dump vide"
 
 if [[ "${SKIP_MINIO:-0}" != "1" ]]; then
+  load_nas_storage "$ENV_FILE"
+  if [[ -z "$NAS_MC_HOST" ]]; then
+    # Vérifier le dump figé : des fichiers historiques peuvent rester sur le
+    # NAS après un retour au serveur, y compris dans les dossiers approuvés.
+    compose_in "$DIR" exec -T db pg_restore --data-only --file=- < "${SNAP}/postgres.dump" \
+      | run_python "$(host_path "${SCRIPT_DIR}/objects.py")" check-server-only
+  fi
   log "Miroir MinIO bucket ${BUCKET}"
   mkdir -p "${SNAP}/minio"
   NETWORK="$(compose_network "$DIR")"
@@ -144,6 +156,13 @@ if [[ "${SKIP_MINIO:-0}" != "1" ]]; then
     --entrypoint mcli \
     "$MINIO_CLIENT_IMAGE" \
     mirror --overwrite "src/${BUCKET}" /backup
+  if [[ -n "$NAS_MC_HOST" ]]; then
+    log "Miroir du bucket NAS ${NAS_BUCKET}"
+    mkdir -p "${SNAP}/nas"
+    docker run --rm --network "$NETWORK" -e MC_HOST_src="$NAS_MC_HOST" --user 0:0 \
+      -v "$(host_path "${SNAP}/nas"):/backup" --entrypoint mcli "$MINIO_CLIENT_IMAGE" \
+      mirror --overwrite "src/${NAS_BUCKET}" /backup
+  fi
 else
   warn "MinIO ignoré (SKIP_MINIO=1)"
 fi
@@ -192,11 +211,17 @@ if [[ -f "${SNAP}/secrets.env.enc" ]]; then
   SEC_BYTES="$(wc -c < "${SNAP}/secrets.env.enc" | tr -d ' ')"
 fi
 
+# L'agent fournit le calendrier confirmé pour documenter une reprise sur un
+# nouvel hôte. Les points de montage y seront choisis de nouveau par le Groupe.
+if [[ -n "${FINFLOW_BACKUP_SETTINGS_FILE:-}" ]]; then
+  install -m 0600 -- "$FINFLOW_BACKUP_SETTINGS_FILE" "${SNAP}/backup-settings.json"
+fi
+
 run_python - "$(host_path "$SNAP")" "$STAMP" "$GIT_SHA" "$MIGRATIONS" "$PG_SHA" "$PG_BYTES" \
   "$MINIO_BYTES" "$MINIO_FILES" "$SEC_SHA" "$SEC_BYTES" "$SECRETS_INCLUDED" \
-  "$PG_USER" "$PG_DB" "$BUCKET" "$DIR" <<'PY'
+  "$PG_USER" "$PG_DB" "$BUCKET" "$DIR" "${NAS_BUCKET:-}" <<'PY'
 import json, os, socket, sys
-snap, stamp, git_sha, migrations, pg_sha, pg_bytes, minio_bytes, minio_files, sec_sha, sec_bytes, secrets_included, pg_user, pg_db, bucket, inst = sys.argv[1:]
+snap, stamp, git_sha, migrations, pg_sha, pg_bytes, minio_bytes, minio_files, sec_sha, sec_bytes, secrets_included, pg_user, pg_db, bucket, inst, nas_bucket = sys.argv[1:]
 manifest = {
     "created_at": stamp if "T" in stamp else stamp,
     "created_at_iso": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -215,6 +240,13 @@ manifest = {
                   "bytes": int(minio_bytes or 0), "objects": int(minio_files or 0)},
     },
 }
+settings_file = os.path.join(snap, "backup-settings.json")
+if os.path.isfile(settings_file):
+    import hashlib
+    with open(settings_file, "rb") as f:
+        manifest["files"]["backup-settings.json"] = {"sha256": hashlib.sha256(f.read()).hexdigest()}
+if os.path.isdir(os.path.join(snap, "nas")):
+    manifest["files"]["nas"] = {"bucket": nas_bucket}
 if sec_sha:
     manifest["files"]["secrets.env.enc"] = {"sha256": sec_sha, "bytes": int(sec_bytes)}
 path = os.path.join(snap, "manifest.json")
@@ -248,18 +280,19 @@ DOW="$(date +%u)"   # 7 = dimanche selon locale... use %w 0=Sunday
 DOW="$(date +%w)"
 DOM="$(date +%d)"
 
-if [[ "$DOW" == "0" ]]; then
-  mkdir -p "${BACKUP_ROOT}/weekly"
-  cp -a "$ARCHIVE" "${BACKUP_ROOT}/weekly/${STAMP}.tar.gz.gpg"
+if [[ "${BACKUP_SINGLE_SNAPSHOT:-0}" != "1" ]]; then
+  if [[ "$DOW" == "0" ]]; then
+    mkdir -p "${BACKUP_ROOT}/weekly"
+    cp -a "$ARCHIVE" "${BACKUP_ROOT}/weekly/${STAMP}.tar.gz.gpg"
+  fi
+  if [[ "$DOM" == "01" ]]; then
+    mkdir -p "${BACKUP_ROOT}/monthly"
+    cp -a "$ARCHIVE" "${BACKUP_ROOT}/monthly/${STAMP}.tar.gz.gpg"
+  fi
+  prune_entries "${BACKUP_ROOT}/snapshots" 14
+  prune_entries "${BACKUP_ROOT}/weekly" 56
+  prune_entries "${BACKUP_ROOT}/monthly" 366
 fi
-if [[ "$DOM" == "01" ]]; then
-  mkdir -p "${BACKUP_ROOT}/monthly"
-  cp -a "$ARCHIVE" "${BACKUP_ROOT}/monthly/${STAMP}.tar.gz.gpg"
-fi
-
-prune_entries "${BACKUP_ROOT}/snapshots" 14
-prune_entries "${BACKUP_ROOT}/weekly" 56
-prune_entries "${BACKUP_ROOT}/monthly" 366
 
 if [[ -n "${BACKUP_OFFSITE_DIR:-}" ]]; then
   mkdir -p "${BACKUP_OFFSITE_DIR}"

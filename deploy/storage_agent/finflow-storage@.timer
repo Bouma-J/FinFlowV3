@@ -1,0 +1,10 @@
+[Unit]
+Description=Inventaire des disques et demandes de déplacement FinFlow (%f)
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

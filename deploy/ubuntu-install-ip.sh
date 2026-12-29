@@ -455,6 +455,11 @@ EOF
 start_stack() {
   local dir="$1"
   cd "$dir"
+  bash "$dir/deploy/storage_agent/install.sh" "$dir"
+  bash "$dir/deploy/backup_agent/install.sh" "$dir"
+  source "$dir/deploy/storage_agent/maintenance.sh"
+  finflow_lock_storage "$dir"
+  COMPOSE_FILES="$(bash "$dir/deploy/compose-files.sh" "$dir")"
   log "Build & démarrage Docker Compose (prod + IP)…"
   # shellcheck disable=SC2086
   docker compose $COMPOSE_FILES pull
@@ -588,7 +593,8 @@ ${extra_tls}
          finflow exec backend python manage.py bootstrap_all_tenants
     3. E-mail : Administration → Alertes e-mail (SMTP filiale) + bouton Test
        (repli global déjà dans .env si configuré à l'install)
-    4. Sauvegardes auto : cron 02:30 → /var/backups/finflow/snapshots (hors projet).
+    4. Sauvegardes auto : calendrier Groupe dans Administration → Supervision → Sauvegardes.
+       Avant le premier réglage, sauvegarde à 02:30 dans /var/backups/finflow/snapshots.
        Épreuve : ${INSTALL_DIR}/scripts/restore.sh --target drill --snapshot <dir>
        Sinistre : … --target live --confirm=RESTORE
     5. Mises à jour ultérieures (copie propre, sans git pull dans /opt/finflow) :

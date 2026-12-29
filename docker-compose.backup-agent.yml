@@ -1,0 +1,15 @@
+# Seuls l'API et le service hôte échangent des demandes et des comptes rendus.
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./.finflow-backup/exchange
+        target: /run/finflow/backup-agent
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.finflow-backup/exchange/requests
+        target: /run/finflow/backup-agent/requests
+        bind:
+          create_host_path: false

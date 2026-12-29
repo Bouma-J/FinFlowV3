@@ -529,14 +529,214 @@ Pour déployer un nouveau commit, utilisez exclusivement la copie `/opt/finflow-
 un `git pull` dans `/opt/finflow` échoue dès que l'installation a modifié des fichiers,
 et un `up` manuel contourne le snapshot chiffré, les migrations contrôlées et les contrôles de santé.
 
+### 10.3 Classement des pièces de crédit dans MinIO
+
+Les nouveaux dépôts utilisent une racine par dossier, par exemple
+`credits/FIL01/CR-2026-00001/`. Cette racine est attribuée en base et reste
+stable lors d’un changement de libellé ou de référence. Une référence historique
+ambiguë reçoit un suffixe qui distingue le dossier. Les pièces sont réparties
+par rubrique, notamment `demande/`, `pieces-jointes/`, `analyse-financiere/`,
+`visites/`, `contrats/generes/` et `contrats/signes/`. Les identifiants dans
+les sous-rubriques distinguent les analyses, pièces et contrats homonymes.
+Les originaux KYC et les pièces de sûretés partagées restent dans leurs registres.
+
+La mise à jour prépare les répertoires en base. Pour reclasser les anciens fichiers,
+utiliser le stockage configuré dans l’instance après déploiement. Prévoir l’espace
+pour les copies et conserver une sauvegarde appariée de PostgreSQL et du bucket.
+Depuis le répertoire de l’instance, remplacer `FIL01` par le code de la filiale.
+
+```bash
+cd /opt/finflow
+read -r -a compose_files <<< "$(bash deploy/compose-files.sh "$PWD")"
+docker compose "${compose_files[@]}" exec -T backend python manage.py migrate_credit_files --tenant FIL01
+```
+
+Après une simulation réussie, effectuer la copie puis contrôler les liens.
+
+```bash
+docker compose "${compose_files[@]}" exec -T backend python manage.py migrate_credit_files --tenant FIL01 --apply
+docker compose "${compose_files[@]}" exec -T backend python manage.py migrate_credit_files --tenant FIL01
+docker compose "${compose_files[@]}" exec -T backend python manage.py reconcile_credit_documents --tenant FIL01
+```
+
+La commande avec `--apply` copie les fichiers, relit leur contenu, compare
+leurs empreintes et met à jour les liens dans une
+transaction par dossier. Les clés d’origine sont conservées, notamment pour les
+preuves figées lors de l’approbation. La deuxième simulation doit signaler zéro
+lien à reclasser et se terminer sans erreur. Le dernier contrôle inventorie les
+pièces crédit dont le lien GED manque. Pour les réindexer, relancer
+`reconcile_credit_documents --tenant FIL01 --apply`, puis vérifier que son
+inventaire est vide. Pour le reclassement des fichiers, ajouter
+`--verbosity 2` pour obtenir les chemins détaillés. En cas de fichier manquant
+ou de contenu divergent, traiter le dossier signalé puis relancer la commande.
+Les autres dossiers déjà traités restent consultables.
+
+Après la bascule, ouvrir dans FinFlow une pièce de crédit et son entrée GED,
+un justificatif d’analyse et un contrat signé sur un même dossier. Vérifier
+également un dossier ancien avec des versions conservées. Les politiques de
+stockage définies sur le préfixe `documents/` doivent être revues pour les
+pièces désormais sous `credits/` si la filiale utilise ces règles.
+
+### 10.4 Destination des pièces jointes après déploiement
+
+Dans **Administration → Intégrations → Stockage des pièces jointes**, l’administrateur Groupe
+choisit le serveur ou le NAS pour les nouveaux dépôts de toutes les filiales.
+La destination **Serveur** utilise le volume MinIO existant. Un changement de
+destination conserve les pièces déjà déposées dans leur bucket d’origine, y
+compris lorsque leur dossier de crédit reçoit ensuite d’autres pièces. Garder
+les deux services et leurs adresses accessibles tant qu’ils contiennent des pièces.
+Le **Centre de configuration** contient également un lien vers cet écran.
+
+**Pour changer le disque ou le dossier du serveur**, ouvrir **Disque et dossier du serveur**.
+L’écran indique le dossier actuel et l’espace libre sur les disques proposés.
+Choisir le disque, saisir un dossier vide ou à créer, puis vérifier le chemin complet affiché.
+Par exemple, sur un disque monté sur `/mnt/donnees`, la saisie de
+`Pièces de crédit/Archives 2026` donne
+`/mnt/donnees/finflow-documents/Pièces de crédit/Archives 2026`.
+Confirmer l’interruption puis cliquer sur **Transférer les pièces du serveur**.
+Le réglage s’applique à toutes les filiales. Le résultat reste consultable après reconnexion.
+
+Prévoir une fenêtre de maintenance proportionnelle au volume à copier. Les
+dépôts et les lectures du MinIO serveur sont suspendus pendant l’opération.
+Le service copie également les métadonnées MinIO et compare les chemins, les
+tailles et les empreintes SHA-256 avant d’activer la destination. Une erreur de
+copie entraîne la remise en service de l’origine. Après validation de la copie,
+la reprise s’effectue sur la destination pour préserver toute nouvelle écriture.
+L’ancienne copie reste sur son disque. Après la bascule, relire une pièce
+historique puis déposer et rouvrir une nouvelle pièce depuis le dossier et la GED.
+
+Les scripts Ubuntu d’installation et de mise à jour installent le service hôte
+et la découverte des disques. Pour un déploiement Compose géré manuellement sur
+Ubuntu, exécuter une fois `sudo bash deploy/storage_agent/install.sh /opt/finflow`
+puis recréer le backend avec la sélection Compose de l’instance (`sudo finflow up -d backend`
+si la commande est installée). Le compte du service doit disposer d’une installation
+protégée appartenant à root. Le backend reçoit la liste des disques et peut déposer
+des demandes dans un répertoire dédié.
+
+Les volumes locaux ext3, ext4, XFS et Btrfs montés en lecture-écriture sont pris
+en charge. Le disque système propose `/srv/finflow-documents` lorsque `/srv`
+est sur ce disque. Un disque de données monté sous `/mnt`, `/media`, `/srv`
+ou sur `/data`, `/data1`, etc. propose son propre répertoire `finflow-documents`.
+Les répertoires parents doivent appartenir à root et être protégés en écriture.
+L’exploitant monte le disque dans Ubuntu et rend ce montage persistant au démarrage.
+Les choix ultérieurs de disque et de dossier se font dans FinFlow, sans modifier
+`.env`. Une ancienne valeur de `FINFLOW_SERVER_DATA_DIR` reste prise en compte
+jusqu’au premier déplacement depuis l’écran.
+
+**Si le NAS fournit déjà une API S3**, créer un bucket privé dédié et un compte
+autorisant le dépôt, la lecture, le listage et la suppression dans ce bucket.
+Dans le `.env` de l’instance, renseigner les deux adresses du **même** service.
+L’adresse publique est celle que les navigateurs des agents peuvent joindre.
+Exemple pour un service accessible en HTTPS sur le réseau interne :
+
+```dotenv
+FINFLOW_NAS_S3_ENDPOINT_URL=https://documents-nas.exemple.lan
+FINFLOW_NAS_S3_PUBLIC_ENDPOINT_URL=https://documents-nas.exemple.lan
+FINFLOW_NAS_S3_BUCKET_NAME=finflow-documents-nas
+FINFLOW_NAS_S3_ACCESS_KEY_ID=<identifiant dédié>
+FINFLOW_NAS_S3_SECRET_ACCESS_KEY=<secret>
+```
+
+**Si le NAS expose un disque iSCSI**, l’administrateur système présente à Ubuntu
+un volume dédié, déjà formaté en XFS, avec connexion persistante au démarrage.
+Ce disque doit appartenir exclusivement au service MinIO NAS de cette instance.
+Renseigner en plus `FINFLOW_NAS_BLOCK_DEVICE=/dev/disk/by-id/…` dans le `.env`,
+et utiliser `FINFLOW_NAS_S3_ENDPOINT_URL=http://minio-nas:9000`. La commande
+`finflow` inclut alors `docker-compose.nas.yml`. Docker monte le disque NAS,
+lance le second MinIO et initialise son bucket. En cas d’indisponibilité du
+disque, le montage échoue. Pour ce mode, les identifiants du `.env` initialisent
+le compte MinIO de ce service dédié.
+
+Publier l’API du second MinIO via un nom HTTPS interne, par exemple
+`https://documents-nas.exemple.lan`, vers `127.0.0.1:9010`. Le proxy doit
+conserver l’en-tête `Host` avec le port éventuel (`proxy_set_header Host $http_host;`
+pour Nginx), le chemin et la chaîne de requête des URL présignées. Garder le
+service à la racine de son propre nom DNS. Le certificat doit être approuvé par
+les postes utilisateurs. Si un proxy définit une politique de sécurité du
+contenu, autoriser les deux origines documentaires dans `connect-src`.
+
+Sur les deux MinIO, autoriser l’origine exacte de FinFlow pour les requêtes
+CORS, y compris GET, HEAD et PUT. La configuration Docker fournie reprend
+`DJANGO_CORS_ALLOWED_ORIGINS`. Pour un NAS S3 autonome, régler cette règle sur
+le NAS. Conserver les buckets privés. Des règles CORS déjà définies sur un bucket
+doivent également autoriser l’origine utilisée par les agents.
+
+Après préparation de l’infrastructure, depuis le répertoire de l’instance :
+
+```bash
+# Uniquement pour le mode disque iSCSI
+finflow up -d minio-nas minio-nas-init
+finflow logs minio-nas-init
+
+# Charger les nouvelles variables dans les processus applicatifs
+finflow up -d backend worker beat
+```
+
+Dans l’écran de stockage, tester la destination puis enregistrer le choix.
+Déposer une pièce de dossier sur chaque destination, rouvrir les deux depuis
+FinFlow et depuis la GED, puis vérifier la destination active après rechargement.
+Les sauvegardes d’instance incluent les deux buckets lorsque le NAS est configuré,
+même après un retour des nouveaux dépôts vers le serveur. Le contrôle de
+restauration compare tailles et empreintes séparément pour chaque bucket.
+
 ---
 
 ## 11. Sauvegardes
 
-L’install pose un cron 02:30 (`/etc/cron.d/finflow-backup`) et une phrase de
+### Choisir le calendrier et la destination dans FinFlow
+
+Lors de la première mise à jour qui ajoute cet écran, actualiser la copie Git
+de déploiement avant de lancer son script. Cette version de l’outil installe
+le minuteur Ubuntu chargé d’exécuter le calendrier. Pour une préproduction
+installée dans `/opt/finflow` avec sa copie de déploiement sur `main` :
+
+```bash
+sudo git -C /opt/finflow-update pull --ff-only origin main
+sudo bash /opt/finflow-update/deploy/ubuntu-update.sh /opt/finflow
+```
+
+Un administrateur Groupe ouvre **Administration → Supervision → Sauvegardes**.
+Il choisit le disque ou le partage, indique éventuellement un sous-dossier,
+puis utilise **Tester la destination**. Le serveur y écrit un fichier temporaire,
+le relit et le supprime. Le NAS destiné aux archives peut être différent du
+stockage MinIO utilisé par la GED.
+
+Le disque système propose `/var/backups/finflow`. Pour proposer un autre
+disque, un NAS ou un partage, l’exploitant le monte durablement en lecture-écriture
+sous `/mnt`, `/media` ou `/srv` sur l’hôte Ubuntu. Les partages SMB/CIFS et
+NFS sont reconnus. Par exemple, pour un partage monté sur `/mnt/nas-pra`,
+l’écran propose `/mnt/nas-pra/finflow-sauvegardes`. Le compte utilisé pour le
+montage doit pouvoir y créer, relire, renommer et supprimer des fichiers.
+Les identifiants de montage restent dans la configuration du serveur. Une
+destination déconnectée fait échouer la sauvegarde vers cette destination.
+
+L’administrateur choisit un passage quotidien ou hebdomadaire, l’heure, le
+fuseau horaire et la conservation en jours (1 à 3 650). Après enregistrement,
+l’écran affiche la prochaine échéance et l’historique. **Sauvegarder maintenant**
+utilise les réglages enregistrés. Après chaque succès, le service retire
+les archives expirées produites par cette instance dans la destination et le
+sous-dossier actifs. Les archives de l’emplacement précédent y restent après
+un changement. Prévoir de l’espace sur le disque de travail local
+(`/var/lib/finflow-backup-agent`) pour la capture, le chiffrement et le contrôle.
+
+Le calendrier historique de 02 h 30 continue jusqu’au premier enregistrement
+effectif dans l’écran. Ensuite, même en cas de désactivation explicite, seul
+le calendrier enregistré pilote les sauvegardes automatiques. Le minuteur
+systemd fonctionne quand le site Web est arrêté. En cas de reconstruction
+du serveur, remonter la destination, récupérer la phrase de passe du coffre,
+restaurer l’archive, puis enregistrer à nouveau le calendrier. Les archives
+créées depuis l’écran contiennent une copie consultable des réglages dans
+`backup-settings.json`.
+
+Le [rapport de recette des restaurations sur disque local et partage SMB](../output/audits/Recette-restauration-sauvegardes.md)
+présente les contrôles réalisés sur PostgreSQL, la GED et les contrats signés.
+
+### Sauvegardes en ligne de commande et restauration
+
+L’install pose un cron à 02 h 30 (`/etc/cron.d/finflow-backup`) et une phrase de
 chiffrement dans `/root/.finflow-backup-pass` (mode 600). Chaque sauvegarde est
 une archive GPG AES-256 (`.tar.gz.gpg`) contenant PostgreSQL, le miroir exact
-du bucket MinIO, le manifest et le `.env` complet chiffré. Pendant la capture,
+des buckets documentaires MinIO configurés, le manifeste et le `.env` complet chiffré. Pendant la capture,
 Nginx, le frontend, le backend, worker et beat sont mis en pause ; en mode IP
 HTTP, le port MinIO est temporairement filtré. La fenêtre de maintenance dure
 le temps du dump PostgreSQL, du miroir MinIO et de la copie du `.env`, puis les
@@ -567,8 +767,9 @@ sudo /opt/finflow/scripts/restore.sh --target live \
 
 L’exercice de restauration relit les objets du bucket restauré et compare le nom, la taille et l’empreinte de chaque fichier. Il vérifie également les fichiers GED courants et les contrats générés ou signés référencés par les dossiers restaurés. Prévoir de l’espace temporaire pour cette copie de relecture. Pour une archive ancienne, l’exercice compare le bucket restauré avec les objets disponibles dans l’archive.
 
-Rétention : 14 jours (quotidien), 8 semaines (copie du dimanche), 12 mois
-(copie du 1er). Copie hors site : `BACKUP_OFFSITE_DIR=/mnt/backup-nas`. La
+Le script historique conserve 14 jours de sauvegardes quotidiennes, 8 copies
+hebdomadaires et 12 copies mensuelles. Il accepte une copie hors site via
+`BACKUP_OFFSITE_DIR=/mnt/backup-nas`. La
 phrase de passe doit rester stockée séparément du répertoire de sauvegarde.
 
 Ne jamais réinjecter un dump avec `psql` dans la base en service : le script
