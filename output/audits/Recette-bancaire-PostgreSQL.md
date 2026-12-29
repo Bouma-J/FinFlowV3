@@ -6,7 +6,7 @@
 
 Les corrections sont destinées à la recette de préproduction. Les données des essais sont fictives. Les contrôles du CBS s’appuient sur des réponses de recette et les rapprochements comptables sur des pièces et références d’essai. La certification de l’interface de la filiale, des écritures réelles et des règles applicables à son agrément reste du ressort des équipes habilitées.
 
-**Les 1 269 tests ont réussi sur GitHub Actions.** La recette a porté sur le commit `d0931d6` de la branche `main`, le 29 décembre 2026 de 09 h 32 à 09 h 55 UTC. [Commit testé](https://github.com/Bouma-J/FinFlowV3/commit/d0931d6f63e9fa5c83cd1ae26146b82cadda7dc0) · [Exécution GitHub Actions](https://github.com/Bouma-J/FinFlowV3/actions/runs/52491935965)
+**Les 1 269 tests ont réussi après la correction des erreurs HTTP 429.** La recette a porté sur le commit `231ff22` de la branche `main`. GitHub Actions l’a exécutée le 29 décembre 2026 de 10 h 55 min 49 s à 11 h 13 min 56 s UTC, en une seule tentative. [Commit testé](https://github.com/Bouma-J/FinFlowV3/commit/231ff22d33e75398bf4ed20e96f24dde64b40fdf) · [Exécution GitHub Actions](https://github.com/Bouma-J/FinFlowV3/actions/runs/52505531581)
 
 | Périmètre | Réussis | Échecs | Erreurs | Ignorés |
 |---|---:|---:|---:|---:|
@@ -14,7 +14,20 @@ Les corrections sont destinées à la recette de préproduction. Les données de
 | Navigateur avec l’API et PostgreSQL | 15 | 0 | 0 | 0 |
 | **Total** | **1 269** | **0** | **0** | **0** |
 
-Le relevé reprend un enregistrement par test des deux rapports JUnit publiés par GitHub. Les 1 269 identifiants ont été rapprochés un à un avec le relevé précédent. Chaque ligne indique le scénario, son résultat, sa durée mesurée sur GitHub en secondes et le lien vers l’exécution. Les essais locaux complémentaires d’écrans à API simulée et de restauration sont comptés à part. [Relevé détaillé ouvrable dans Excel](Resultats-recette-PostgreSQL.csv) · [Archive des deux rapports JUnit](https://github.com/Bouma-J/FinFlowV3/actions/runs/52491935965/artifacts/18131979630)
+Le relevé contient une ligne par test, avec son identifiant, son résultat, sa durée mesurée en secondes et le lien vers l’exécution. Les 1 269 lignes ont été vérifiées une à une dans les deux rapports JUnit. Les essais locaux complémentaires d’écrans à API simulée et de restauration sont comptés à part. [Relevé détaillé ouvrable dans Excel](Resultats-recette-PostgreSQL.csv) · [Archive des deux rapports JUnit](https://github.com/Bouma-J/FinFlowV3/actions/runs/52505531581/artifacts/18139945364)
+
+## Vérification des quatre parcours touchés par les erreurs HTTP 429
+
+Lors de la recette précédente, plusieurs scénarios exécutés à la suite cumulaient leurs appels API et leurs connexions dans les mêmes compteurs de limitation de débit. Chaque scénario navigateur démarre désormais son propre serveur de recette. Les seuils habituels s’appliquent à tous les appels et à toutes les connexions du scénario. [Exécution ayant révélé les erreurs](https://github.com/Bouma-J/FinFlowV3/actions/runs/52501774929) · [Correction appliquée](https://github.com/Bouma-J/FinFlowV3/commit/231ff22d33e75398bf4ed20e96f24dde64b40fdf)
+
+| Parcours | Vérification effectuée dans le navigateur | Résultat | Durée |
+|---|---|---|---:|
+| Publication d’une configuration | Publier la configuration et vérifier son application au dossier suivant. | Réussi | 12,435 s |
+| Recouvrement | Ouvrir le dossier et vérifier l’enregistrement d’une relance et d’une promesse de paiement. | Réussi | 6,538 s |
+| Dation en paiement | Vérifier le solde du prêt sélectionné, créer le bien et soumettre la demande. | Réussi | 7,761 s |
+| Contentieux | Créer le contentieux depuis le recouvrement et vérifier que l’événement juridique est conservé. | Réussi | 6,743 s |
+
+Sur l’ensemble des 15 parcours navigateur, le journal d’exécution contient **935 réponses HTTP, dont aucune réponse 429**. La vérification des migrations et la compilation de l’interface ont également réussi. [Journal GitHub Actions](https://github.com/Bouma-J/FinFlowV3/actions/runs/52505531581/job/162438055182)
 
 ## Résultats par parcours
 
@@ -37,7 +50,7 @@ Les scénarios de détail couvrent également la [preuve du versement local](../
 
 La [matrice de bout en bout](../../backend/tests/test_credit_audit_journeys.py) croise cinq clientèles avec sept objets de financement, soit 35 dossiers du KYC à la mise en place avec les acteurs d’agence. Les deux méthodes d’analyse d’une entreprise, sur états financiers et sur comptes reconstitués, sont exercées séparément dans les six profils de capacité. Les parcours navigateur utilisent l’interface, les habilitations et l’API de FinFlow sur une base PostgreSQL dédiée. Le scénario de dation reçoit deux prêts distincts du même client par une interface HTTP de recette.
 
-Les parcours navigateur couvrent notamment la création client manuelle ou par code CBS, les deux modes MFA, la reprise d’une saisie avec pièce jointe, les habilitations, le renouvellement documentaire, la mainlevée et le contentieux. Les deux parcours corrigés ont réussi sur GitHub. En recouvrement, le scénario a ouvert le dossier et vérifié l’enregistrement d’une relance et d’une promesse de paiement (5,631 s). En dation, il a vérifié le solde du prêt sélectionné, la création du brouillon et sa soumission (8,179 s). La compilation de l’interface et la vérification des migrations ont également réussi. [Configuration de la recette](../../.github/workflows/postgres-recipe.yml)
+Les parcours navigateur couvrent également la création client manuelle ou par code CBS, les deux modes MFA, la reprise d’une saisie avec pièce jointe, les habilitations, le renouvellement documentaire et la mainlevée. [Configuration de la recette](../../.github/workflows/postgres-recipe.yml)
 
 ## Reprise des dossiers existants
 
