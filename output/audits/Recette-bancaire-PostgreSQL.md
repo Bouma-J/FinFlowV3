@@ -1,12 +1,20 @@
 # FinFlow — Recette bancaire et microfinance sur PostgreSQL
 
-28 décembre 2026 · Copie de travail FinFlow · PostgreSQL 16.16
+29 décembre 2026 · GitHub Actions · Branche `main` · PostgreSQL 16
 
 ## Décision proposée
 
 Les corrections sont destinées à la recette de préproduction. Les données des essais sont fictives. Les contrôles du CBS s’appuient sur des réponses de recette et les rapprochements comptables sur des pièces et références d’essai. La certification de l’interface de la filiale, des écritures réelles et des règles applicables à son agrément reste du ressort des équipes habilitées.
 
-**Bilan vérifié le 28 décembre 2026.** Les **1 254 tests de l’application** et les **15 scénarios navigateur avec l’API et PostgreSQL** ont réussi, sans cas ignoré. Les résultats applicatifs ont été rapprochés de la liste exhaustive des tests de la copie examinée, par identifiant, après la dernière correction. Le [relevé détaillé ouvrable dans Excel](Resultats-recette-PostgreSQL.csv) contient les 1 269 résultats, avec le nom du scénario, son niveau et sa durée. Les essais complémentaires d’écrans à API simulée et de restauration sont comptés à part.
+**Les 1 269 tests ont réussi sur GitHub Actions.** La recette a porté sur le commit `d0931d6` de la branche `main`, le 29 décembre 2026 de 09 h 32 à 09 h 55 UTC. [Commit testé](https://github.com/Bouma-J/FinFlowV3/commit/d0931d6f63e9fa5c83cd1ae26146b82cadda7dc0) · [Exécution GitHub Actions](https://github.com/Bouma-J/FinFlowV3/actions/runs/52491935965)
+
+| Périmètre | Réussis | Échecs | Erreurs | Ignorés |
+|---|---:|---:|---:|---:|
+| Application sur PostgreSQL | 1 254 | 0 | 0 | 0 |
+| Navigateur avec l’API et PostgreSQL | 15 | 0 | 0 | 0 |
+| **Total** | **1 269** | **0** | **0** | **0** |
+
+Le relevé reprend un enregistrement par test des deux rapports JUnit publiés par GitHub. Les 1 269 identifiants ont été rapprochés un à un avec le relevé précédent. Chaque ligne indique le scénario, son résultat, sa durée mesurée sur GitHub en secondes et le lien vers l’exécution. Les essais locaux complémentaires d’écrans à API simulée et de restauration sont comptés à part. [Relevé détaillé ouvrable dans Excel](Resultats-recette-PostgreSQL.csv) · [Archive des deux rapports JUnit](https://github.com/Bouma-J/FinFlowV3/actions/runs/52491935965/artifacts/18131979630)
 
 ## Résultats par parcours
 
@@ -29,7 +37,7 @@ Les scénarios de détail couvrent également la [preuve du versement local](../
 
 La [matrice de bout en bout](../../backend/tests/test_credit_audit_journeys.py) croise cinq clientèles avec sept objets de financement, soit 35 dossiers du KYC à la mise en place avec les acteurs d’agence. Les deux méthodes d’analyse d’une entreprise, sur états financiers et sur comptes reconstitués, sont exercées séparément dans les six profils de capacité. Les parcours navigateur utilisent l’interface, les habilitations et l’API de FinFlow sur une base PostgreSQL dédiée. Le scénario de dation reçoit deux prêts distincts du même client par une interface HTTP de recette.
 
-Les **15 parcours navigateur** ont réussi en une campagne sur base neuve. Ils couvrent notamment la création client manuelle ou par code CBS, les deux modes MFA, la reprise d’une saisie avec pièce jointe, les habilitations, le renouvellement documentaire, la mainlevée, la dation et le contentieux. La compilation de l’interface et les contrôles Django ont réussi. La vérification des migrations n’a trouvé aucun changement de modèle à générer. La [configuration de recette](../../.github/workflows/postgres-recipe.yml) permet de rejouer les tests de l’application et du navigateur sur PostgreSQL 16.
+Les parcours navigateur couvrent notamment la création client manuelle ou par code CBS, les deux modes MFA, la reprise d’une saisie avec pièce jointe, les habilitations, le renouvellement documentaire, la mainlevée et le contentieux. Les deux parcours corrigés ont réussi sur GitHub. En recouvrement, le scénario a ouvert le dossier et vérifié l’enregistrement d’une relance et d’une promesse de paiement (5,631 s). En dation, il a vérifié le solde du prêt sélectionné, la création du brouillon et sa soumission (8,179 s). La compilation de l’interface et la vérification des migrations ont également réussi. [Configuration de la recette](../../.github/workflows/postgres-recipe.yml)
 
 ## Reprise des dossiers existants
 
