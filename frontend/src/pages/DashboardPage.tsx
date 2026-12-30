@@ -418,13 +418,15 @@ function PortfolioCohorts({ data }: { data: NonNullable<DashboardData["portfolio
         <p>Le premier impayé compte les premières échéances payées en retard ou constatées impayées après leur date. Une échéance soldée sans date de règlement reste indéterminée. Les filtres de dates du tableau de bord portent sur la création du dossier.</p>
         {data.totals?.map(total => <p key={total.currency}>
           <strong>Total {total.currency}</strong> · PAR observé {rate(total.par30_observed_pct)} ·
-          {" "}{formatMoney(total.principal_at_risk, total.currency)} à risque sur {formatMoney(total.principal, total.currency)} observés
+          {" "}{total.par_observed
+            ? `${formatMoney(total.principal_at_risk, total.currency)} de capital exposé à plus de 30 jours sur ${formatMoney(total.principal, total.currency)} de capital observé`
+            : "Capital exposé indisponible en l’absence d’observation"}
           {" "}({total.par_observed} / {total.active} prêts actifs) · Premiers impayés : {total.first_late} / {total.first_observed} documentés ({rate(total.first_late_observed_pct)}).
         </p>)}
         {data.rows.length ? <div style={{ overflowX: "auto" }}><table className="table">
           <thead><tr>
             <th>Mois d’accord</th><th>Produit</th><th>Profil</th><th>Prêts</th>
-            <th>Prêts observés / actifs</th><th>Capital à risque / capital observé</th>
+            <th>Prêts observés / actifs</th><th>Capital exposé à plus de 30 jours / capital observé</th>
             <th>PAR &gt; 30 jours observé</th><th>Premiers impayés / documentés</th>
             <th>Documentés / premières échéances passées</th><th>Premières échéances inconnues</th>
           </tr></thead>
@@ -869,7 +871,7 @@ export function DashboardPage() {
               />
               <StatCard
                 icon={AlertTriangle}
-                label="Encours à risque"
+                label="Montant des échéances impayées"
                 value={formatAmountsByCurrency(data.risk.overdue_by_currency, row => row.amount, data.risk.total_overdue)}
                 tone={data.risk.overdue_by_currency?.some(row => num(row.amount) > 0) || num(data.risk.total_overdue) > 0 ? "danger" : "default"}
                 action={kpiConsult({ user, anyOf: PERM_COLLECTIONS, to: "/recouvrement" })}
@@ -1029,10 +1031,11 @@ export function DashboardPage() {
                 icon={Shield}
                 label="Garanties actives"
                 value={data.guarantees.active_count ?? data.guarantees.count}
-                hint={compactMoney(
-                  data.guarantees.active_value ??
-                    data.guarantees.total_current_value,
-                )}
+                hint={data.guarantees.by_currency?.filter(row => row.active_count > 0).map(row =>
+                  row.currency && row.active_value != null
+                    ? formatMoney(row.active_value, row.currency)
+                    : `${row.active_count} garantie(s) de devise inconnue`
+                ).join(" · ") || "Aucune valeur active renseignée"}
                 action={kpiConsult({ user, anyOf: PERM_GUARANTEES, to: "/garanties" })}
               />
             )}
@@ -1220,11 +1223,12 @@ export function DashboardPage() {
               <section className="card">
                 <div className="card-title">
                   <AlertTriangle size={18} />
-                  Portefeuille à risque
+                  Dossiers de recouvrement par tranche de retard
                 </div>
                 <div className="card-body">
+                  <p className="muted small">Nombre de dossiers et montant de leurs échéances impayées.</p>
                   <DistBars
-                    emptyMessage="Aucun encours à risque."
+                    emptyMessage="Aucun dossier en recouvrement."
                     rows={data.risk.by_par_class.map((r) => ({
                       label: PAR_LABELS[r.par_class] ?? r.par_class,
                       count: r.count,

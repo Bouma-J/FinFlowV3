@@ -67,6 +67,44 @@ async function browserApiGet<T>(page: Page, path: string): Promise<T> {
   return result.data as T;
 }
 
+test("un lecteur Groupe consulte la consolidation sans droits de stockage ni de sauvegarde", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Nécessite des comptes de recette isolés.");
+  const username = "lecteur_" + randomUUID().slice(0, 8);
+  const password = randomUUID();
+  execFileSync(process.env.FINFLOW_SMOKE_PYTHON!, ["manage.py", "shell", "-c", [
+    "import os",
+    "from django.contrib.auth.models import Permission",
+    "from apps.accounts.models import User",
+    "reader = User.objects.create_user(username=os.environ['RECIPE_READER'], password=os.environ['RECIPE_PASSWORD'], is_group_level=True)",
+    "reader.user_permissions.add(Permission.objects.get(content_type__app_label='reporting', codename='view_dashboard'))",
+  ].join("\n")], {
+    cwd: join(process.cwd(), "../backend"), windowsHide: true,
+    env: { ...process.env, RECIPE_READER: username, RECIPE_PASSWORD: password },
+  });
+  await openPage(page, "/login");
+  await page.getByPlaceholder("ex. FIL01").fill("");
+  await page.getByPlaceholder("votre identifiant").fill(username);
+  await page.getByPlaceholder("••••••••").fill(password);
+  await page.getByRole("button", { name: "Se connecter" }).click();
+  const link = page.getByRole("link", { name: "Consolidation Groupe" });
+  await expect(link).toBeVisible();
+  const loaded = page.waitForResponse(response => isApiResponse(response, "/reporting/group-consolidation/"));
+  await link.click();
+  expect((await loaded).status()).toBe(200);
+  await expect(page.getByText("Vue multi-filiales (crédits, portefeuille, risque)")).toBeVisible();
+  await openPage(page, "/admin/consolidation");
+  await expect(page.getByText("Vue multi-filiales (crédits, portefeuille, risque)")).toBeVisible();
+  await expect.poll(() => new URL(page.url()).pathname).toBe("/consolidation");
+  for (const path of ["/admin/stockage", "/admin/sauvegardes"]) {
+    await openPage(page, path);
+    await expect(page.getByText("Accès réservé aux administrateurs Groupe.")).toBeVisible();
+  }
+  await switchSessionUser(page, "fil01_admin", process.env.FINFLOW_SMOKE_PASSWORD!);
+  await expect(link).toHaveCount(0);
+  await openPage(page, "/consolidation");
+  await expect(page.getByText("Accès réservé aux utilisateurs Groupe.")).toBeVisible();
+});
+
 function connectorReviewer(page: Page) {
   let access = "";
   return async (response: Response | APIResponse, id: string, mustRequireReview = false) => {
@@ -92,6 +130,36 @@ function connectorReviewer(page: Page) {
     return browserApiGet(page, `/cbs-connectors/${id}/`);
   };
 }
+
+test("un impayé en euros conserve sa devise dans le portefeuille, la relance et la fiche", async ({ page }) => {
+  test.skip(process.env.FINFLOW_ISOLATED_API_TEST !== "1", "Nécessite un prêt synthétique dans la base de recette.");
+  const reference = "EU-" + randomUUID().slice(0, 8);
+  execFileSync(process.env.FINFLOW_SMOKE_PYTHON!, ["manage.py", "shell", "-c", [
+    "import os",
+    "from datetime import date",
+    "from apps.accounts.models import User",
+    "from apps.catalog.models import CreditProduct",
+    "from apps.clients.models import Client",
+    "from apps.common.tenancy import tenant_context",
+    "from tests.test_collections_api_smoke import _loan_case",
+    "agent = User.objects.get(username='fil01_admin')",
+    "with tenant_context(agent.tenant_id):",
+    "    _, case = _loan_case(agent.tenant, CreditProduct.objects.first(), Client.objects.first(), ref=os.environ['RECIPE_REFERENCE'], principal='125.75', currency='EUR')",
+    "    case.assigned_to, case.next_action_date = agent, date(2001, 1, 1)",
+    "    case.save(update_fields=['assigned_to', 'next_action_date'])",
+  ].join("\n")], {
+    cwd: join(process.cwd(), "../backend"), windowsHide: true,
+    env: { ...process.env, RECIPE_REFERENCE: reference },
+  });
+  await loginDemoAdmin(page);
+  await openPage(page, "/recouvrement");
+  await page.getByPlaceholder("Référence, client, CBS…").fill(reference);
+  const row = page.locator(".list-table-region tbody tr").filter({ hasText: reference });
+  await expect(row).toContainText("125,75 EUR");
+  await expect(page.locator(".collections-aside-card").filter({ hasText: "Prochaines actions" })).toContainText("125,75 EUR");
+  await row.click();
+  await expect(page.locator("dd").filter({ hasText: /^125,75\s+EUR$/ }).first()).toBeVisible();
+});
 
 async function patchConnector(page: Page, id: string, data: Record<string, unknown>) {
   const token = await page.evaluate(() => localStorage.getItem("finflow_access"));
@@ -851,7 +919,7 @@ test("écrans de modules accessibles à l'administrateur de groupe", async ({ pa
     "/documents",
     "/recouvrement",
     "/admin/filiales",
-    "/admin/consolidation",
+    "/consolidation",
     "/admin/agences",
     "/admin/utilisateurs",
     "/admin/roles",
@@ -899,7 +967,7 @@ test("écrans de modules accessibles à l'administrateur de groupe", async ({ pa
         await link.click();
       }
     }
-    await expect(page).toHaveURL((url) => url.pathname === route);
+    await expect.poll(() => new URL(page.url()).pathname, { message: "Ouverture de " + route }).toBe(route);
     const main = page.locator("main");
     try {
       await expect(main).toBeVisible({ timeout: 5_000 });

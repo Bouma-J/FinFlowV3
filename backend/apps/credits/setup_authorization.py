@@ -61,6 +61,11 @@ def review_is_current(application):
     )
 
 
+def review_evidence_changed(application):
+    review = application.setup_review or {}
+    return review.get("status") == "VALIDATED" and review.get("evidence_fingerprint") != evidence_fingerprint(application)
+
+
 def authorization_failures(application):
     from apps.catalog.cbs_mapping import resolve_application_cbs
 
@@ -340,12 +345,14 @@ def setup_state(application, user):
         can_transmit = False
         if not failures:
             failures = ["Le calendrier a changé. Autorisez le nouvel échéancier avant la mise en place."]
+    current_review = review_is_current(application)
     return {
         "schedule": current,
         "authorization": application.setup_authorization,
         "authorization_valid": not failures,
         "authorization_failures": failures,
-        "review_current": review_is_current(application),
+        "review_current": current_review,
+        "review_evidence_changed": not current_review and review_evidence_changed(application),
         "execution_role": policy.setup_execution_role,
         "execution_role_display": policy.get_setup_execution_role_display(),
         "disbursement_mode": _display_execution_mode(application),

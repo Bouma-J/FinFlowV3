@@ -191,6 +191,7 @@ def _collect(application, user) -> dict:
             "Photos du stock",
             str(application.stock_photos.count()),
         ))
+    schedule = _schedule(application, currency)
     terms = _kept_rows([
         ("Montant demandé", _money(application.amount_requested, currency) if _filled(application.amount_requested) else ""),
         ("Montant proposé", _money(application.amount_proposed, currency) if _filled(application.amount_proposed) else ""),
@@ -200,8 +201,8 @@ def _collect(application, user) -> dict:
         ("Épargne obligatoire", f"{_rate(application.mandatory_savings_rate)} du capital à chaque échéance" if _filled(application.mandatory_savings_rate) else ""),
         ("Périodicité", _referential_label(application, application.periodicity, LoanPeriodicity, Periodicity.choices)),
         ("Durée", f"{application.duration_months} mois" if application.duration_months else ""),
-        ("Première échéance", _date(application.first_due_date) if application.first_due_date else ""),
-        ("Dernière échéance", _date(application.last_due_date) if application.last_due_date else ""),
+        ("Première échéance", schedule["rows"][0][1] if schedule["rows"] else ""),
+        ("Dernière échéance", schedule["rows"][-1][1] if schedule["rows"] else ""),
         ("Mécanisme", _referential_label(application, application.repayment_mechanism, RepaymentMethod, RepaymentMechanism.choices)),
         ("Objet du financement", application.get_purpose_type_display() if application.purpose_type else ""),
         ("Objet de financement CBS", getattr(financing, "label", "") or ""),
@@ -254,7 +255,6 @@ def _collect(application, user) -> dict:
         )
         for item in contract_rows
     ]
-    schedule = _schedule(application, currency)
     exposure = _exposure(application, user, currency)
 
     loan = getattr(application, "loan", None) if user.has_perm("credits.view_loan") else None

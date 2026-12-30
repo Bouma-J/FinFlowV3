@@ -242,8 +242,16 @@ def settle(application, body, *, manual=False):
 
     if not manual and not any((refs["num_contrat"], refs["num_demande"], refs["ref_demande"])):
         return mark(application, "CBS_REVIEW", "La confirmation du versement doit être rapprochée avec sa référence bancaire.")
-    plan = restore_schedule(application)
-    booked = date.fromisoformat(state["start_date"])
+    from apps.credits.simulation import reserved_setup_schedule
+    try:
+        booked, plan = reserved_setup_schedule(application)
+    except ValueError as exc:
+        return mark(application, "CBS_REVIEW", f"Échéancier réservé à rapprocher avant comptabilisation : {exc}")
+    from apps.contracts.services import schedule_review_failures
+    contract_issues = schedule_review_failures(application, funding_on=booked)
+    if contract_issues:
+        return mark(application, "CBS_REVIEW", "Échéancier contractuel à rapprocher avant comptabilisation. "
+                    + " ".join(contract_issues))
     if not body.get("dateOperation") and timezone.localdate() != booked:
         return mark(application, "CBS_REVIEW", "La confirmation différée doit préciser la date de valeur.")
     if body.get("dateOperation"):

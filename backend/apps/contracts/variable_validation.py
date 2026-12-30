@@ -15,7 +15,8 @@ def automatic_variables(tenant_id=None):
 
     names = {key for group in VARIABLE_CATALOG for key, _ in group["items"]}
     # Ces clés existent aussi dans des modèles créés avant leur documentation.
-    names.update({"tarification", "surety_terms", "caution_type_engagement_code", "garantie_proprietaires"})
+    names.update({"tarification", "surety_terms", "caution_type_engagement_code", "garantie_proprietaires",
+                  "setup_schedule", "rendered_variables"})
     for prefix in ("caution", "garantie", "responsable"):
         fields = {
             key.removeprefix(prefix + "_") for key in names - SURETY_SIGNATURE_VARIABLES

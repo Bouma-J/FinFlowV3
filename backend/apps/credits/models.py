@@ -758,6 +758,12 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
         if self.last_due_date and configured and conventions.get("due_adjustment", "NONE") != "NONE":
             from .simulation import adjust_due_date
             self.last_due_date = adjust_due_date(self.last_due_date, conventions)
+        elif (self.last_due_date and not configured and self.periodicity == Periodicity.DAILY
+              and self.repayment_mechanism != RepaymentMechanism.BULLET
+              and (self.last_due_date - self.first_due_date).days >= 2):
+            from .services import _next_business_day
+            prior_due = _next_business_day(self.last_due_date - timedelta(days=1))
+            self.last_due_date = max(self.last_due_date, prior_due)
         # Quotité financée = montant de référence / coût total du projet.
         from .amounts import reference_amount
 
@@ -771,7 +777,7 @@ class CreditApplication(TenantScopedModel, AuthoredModel):
             updates = set(kwargs["update_fields"])
             if updates.intersection({"amount_requested", "amount_proposed", "amount_approved", "status", "project_total_cost"}):
                 updates.add("financed_quota")
-            if updates.intersection({"first_due_date", "periodicity", "duration_months", "configuration_snapshot"}):
+            if updates.intersection({"first_due_date", "periodicity", "duration_months", "repayment_mechanism", "configuration_snapshot"}):
                 updates.add("last_due_date")
             kwargs["update_fields"] = updates
         if self.tax_regime == "INFORMAL":

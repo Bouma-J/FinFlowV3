@@ -156,6 +156,7 @@ const TIMELINE_LABELS: Record<string, string> = {
   RESUBMITTED: "Re-soumis après correction",
   REROUTED: "Montant révisé soumis au circuit compétent",
   SETUP_REVIEWED: "Contrôle final validé",
+  RECLASSEMENT_PIECES: "Pièces reclassées à contenu identique",
   SETUP_COMPLEMENTS_REQUESTED: "Compléments demandés par l'administration crédit",
   SETUP_AUTHORIZED: "Mise en place autorisée par l'administration crédit",
   SETUP_AUTHORIZATION_REVOKED: "Autorisation de mise en place retirée",
@@ -637,12 +638,16 @@ interface DossierSchedule {
   rows: { number: number; due_date: string; principal: string; interest: string; savings: string; total: string; balance: string }[];
 }
 
-function DossierScheduleTable({ applicationId, cur, revision }: { applicationId: string; cur: string; revision: string }) {
-  const [showSchedule, setShowSchedule] = useState(false);
-  const query = useQuery({
-    queryKey: ["credit-schedule", applicationId, revision],
-    queryFn: async () => (await api.get<DossierSchedule>(`/credit-applications/${applicationId}/schedule/`)).data,
+function useDossierSchedule(application?: CreditApplication) {
+  return useQuery({
+    queryKey: ["credit-schedule", application?.id, application?.updated_at ?? application?.status],
+    queryFn: async () => (await api.get<DossierSchedule>(`/credit-applications/${application!.id}/schedule/`)).data,
+    enabled: !!application,
   });
+}
+
+function DossierScheduleTable({ query, cur }: { query: ReturnType<typeof useDossierSchedule>; cur: string }) {
+  const [showSchedule, setShowSchedule] = useState(false);
   if (query.isLoading) return <p className="muted small">Chargement de l’échéancier…</p>;
   const schedule = query.data;
   if (query.isError || !schedule) return <p role="alert">Échéancier indisponible. <button type="button" className="btn btn-ghost" onClick={() => query.refetch()}>Réessayer</button></p>;
@@ -1936,6 +1941,8 @@ export function CreditApplicationDetailPage() {
     enabled: !!app?.client,
   });
 
+  const scheduleQuery = useDossierSchedule(app);
+  const installmentRows = scheduleQuery.data?.rows;
   const { data: loan } = useQuery({
     queryKey: ["loan", app?.loan_id],
     queryFn: async () =>
@@ -3014,8 +3021,8 @@ export function CreditApplicationDetailPage() {
               }
             />
             <Row term="Durée" value={`${app.duration_months} mois`} />
-            <Row term="Première échéance" value={app.first_due_date && formatDate(app.first_due_date)} />
-            <Row term="Dernière échéance" value={app.last_due_date && formatDate(app.last_due_date)} />
+            <Row term="Première échéance" value={installmentRows?.length ? formatDate(installmentRows[0].due_date) : undefined} />
+            <Row term="Dernière échéance" value={installmentRows?.length ? formatDate(installmentRows[installmentRows.length - 1].due_date) : undefined} />
             <Row
               term="Mécanisme"
               value={
@@ -3691,7 +3698,7 @@ export function CreditApplicationDetailPage() {
           )}
 
           <ViewSection id="sec-schedule" icon={CalendarClock} title={app.loan_id ? "Échéancier du prêt" : "Échéancier prévisionnel"}>
-            <DossierScheduleTable applicationId={app.id} cur={cur} revision={app.updated_at ?? app.status} />
+            <DossierScheduleTable query={scheduleQuery} cur={cur} />
           </ViewSection>
 
           <FieldVisitsCard appId={app.id} canAdd={canContributeVisit} />

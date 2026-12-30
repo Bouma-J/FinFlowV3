@@ -83,6 +83,7 @@ export function CreditGovernancePanel({ applicationId, status }: { applicationId
     </details>}
     {data?.failures.map((failure) => <p className="form-error" key={failure}>{failure}</p>)}
     {data?.review.reviewed_at && <p>Contrôle par {data.review.reviewed_by_display || "l'administration crédit"} le {new Date(data.review.reviewed_at).toLocaleString("fr-FR")} — {data.review_current ? "à jour" : "à renouveler"}. {data.review.comment}</p>}
+    {data?.review_evidence_changed && <p className="form-error">Les preuves du dossier ont changé depuis le dernier contrôle. Vérifiez les pièces et renouvelez le contrôle final avant le décaissement.</p>}
     {data?.review.status === "TO_COMPLETE" && <p className="form-error">Compléments demandés par {data.review.complement_request?.requested_by_display} : {data.review.complement_request?.comment}</p>}
     {data?.authorization_valid ? <p><strong>Mise en place autorisée</strong> par {data.authorization.authorized_by_display} le {data.authorization.authorized_at && new Date(data.authorization.authorized_at).toLocaleString("fr-FR")}. {data.authorization.comment}</p> : data?.authorization_failures.map((failure) => <p className="muted" key={failure}>{failure}</p>)}
     {data?.authorization.status === "REVOKED" && <p className="muted">Autorisation retirée : {data.authorization.revocation_reason}</p>}

@@ -39,7 +39,7 @@ class SettlementReading(serializers.ModelSerializer):
                   "submitted_by", "reviewed_by", "reviewed_at", "review_note")
 
     def get_net(self, row):
-        return str(row.amount - row.costs) if row.kind == "SALE" else None
+        return format(row.amount - row.costs, ".2f") if row.kind == "SALE" else None
 
 
 def asset_balances(dation, rows):
@@ -71,7 +71,7 @@ def asset_balances(dation, rows):
     for balance in balances.values():
         balance["available"] = (max(Decimal(0), balance["net"] - sum(balance[key] for key in
             ("applied", "refunded", "retained", "reserved"))) if balance["net"] is not None else None)
-    return [{key: str(value) if isinstance(value, Decimal) else value for key, value in balance.items()}
+    return [{key: format(value, ".2f") if isinstance(value, Decimal) else value for key, value in balance.items()}
             for balance in balances.values()]
 
 

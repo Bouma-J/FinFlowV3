@@ -147,12 +147,16 @@ def _check_names(names, known, required, context):
     if absent:
         raise ContractRenderError("Variables obligatoires absentes du modèle : " + ", ".join(sorted(absent)))
     if context is not None:
+        from .context import schedule_variables
+        schedule_keys = set(schedule_variables([])) | {"date_mise_a_disposition"}
+        if "echeancier" in context and not context["echeancier"] and names & schedule_keys:
+            raise ContractRenderError("L'échéancier doit être complété pour générer ce document.")
         missing = [key for key in required if is_missing(context.get(key))]
         if missing:
             raise ContractRenderError("Variables obligatoires à renseigner : " + ", ".join(missing))
 
 
-def process_template(file, engine, tenant_id, extra_fields, required, *, context=None, generate=False):
+def process_template(file, engine, tenant_id, extra_fields, required, *, context=None, generate=False, used_variables=None):
     """Même inspection au dépôt, avant la mise en file et lors de la production de l'acte."""
     # Au dépôt : dictionnaire de la filiale. À la génération : uniquement les
     # champs KYC autorisés par la configuration effectivement rattachée au dossier.
@@ -176,6 +180,8 @@ def process_template(file, engine, tenant_id, extra_fields, required, *, context
                     raise ContractRenderError(f"Balise Excel invalide dans {cell.parent.title}!{cell.coordinate}. Exemple accepté : {{{{ client_nom }}}}.")
                 names.update(_TOKEN_RE.findall(cell.value))
             _check_names(names, known, required, context)
+            if used_variables is not None:
+                used_variables.update(names)
             lists = names & (schemas.keys() | {"tarification", "surety_terms", "frais_detail"})
             if lists:
                 raise ContractRenderError("Excel attend une valeur simple pour chaque balise : " + ", ".join(sorted(lists)))
@@ -205,6 +211,8 @@ def process_template(file, engine, tenant_id, extra_fields, required, *, context
             env = SandboxedEnvironment(undefined=_ContractUndefined, autoescape=True)
             names = _word_names(doc, env, schemas)
             _check_names(names, known, required, context)
+            if used_variables is not None:
+                used_variables.update(names)
             unavailable = set()
             if context is not None:
                 if not context.get("signataires"):
@@ -257,10 +265,13 @@ def inspect_contract(template, context):
 def render_template(template, context):
     """Produit le document à partir de la même configuration que la validation."""
     engine = _stored_engine(template)
+    used_variables = set()
     data = process_template(
         template.file, engine, template.tenant_id, template.extra_fields,
-        template.required_variables, context=context, generate=True,
+        template.required_variables, context=context, generate=True, used_variables=used_variables,
     )
     ref = context.get("dossier_reference") or "dossier"
     slug = re.sub(r"[^A-Za-z0-9_-]+", "_", template.name).strip("_") or "contrat"
-    return ContentFile(data, name=f"{slug}_{ref}.{engine.lower()}")
+    rendered = ContentFile(data, name=f"{slug}_{ref}.{engine.lower()}")
+    rendered.used_variables = sorted(used_variables)
+    return rendered

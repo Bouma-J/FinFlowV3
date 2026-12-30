@@ -1,4 +1,5 @@
 """Smoke tests API — recouvrement P2/P3 + contentieux v2."""
+import csv
 from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
@@ -50,12 +51,13 @@ def api(api_user, tenant_a):
     return client
 
 
-def _loan_case(tenant, product, client_obj, *, days=40, principal="20000", ref="REF-API"):
+def _loan_case(tenant, product, client_obj, *, days=40, principal="20000", ref="REF-API", currency="XOF"):
     app = CreditApplication.objects.create(
         tenant=tenant,
         client=client_obj,
         product=product,
         amount_requested=Decimal(principal),
+        currency=currency,
         duration_months=6,
         risk_level=1,
         reference=ref,
@@ -84,7 +86,7 @@ def _loan_case(tenant, product, client_obj, *, days=40, principal="20000", ref="
     case = refresh_loan_overdue(
         loan,
         cbs_status={
-            "currency": "XOF",
+            "currency": currency,
             "settled": False,
             "days_overdue": days,
             "overdue_amount": Decimal(principal),
@@ -294,16 +296,30 @@ def test_api_legal_party_and_litigation_flow(api, tenant_a, product_a, client_a)
     assert len(r.data["litigations"]) >= 1
 
 
-def test_api_export_csv(api, tenant_a, product_a, client_a):
+def test_foreign_currency_from_arrears_to_followup_export_and_email(api, api_user, tenant_a, product_a, client_a, mailoutbox):
+    from apps.notifications.services import notify_collection_tranche_transfer
+
     with tenant_context(tenant_a.id):
-        _loan_case(tenant_a, product_a, client_a, ref="REF-API-CSV")
+        _, case = _loan_case(tenant_a, product_a, client_a, ref="REF-API-CSV", principal="125.75", currency="EUR")
+        case.assigned_to = api_user
+        case.next_action_date = timezone.localdate()
+        case.save(update_fields=["assigned_to", "next_action_date"])
+        log = notify_collection_tranche_transfer(case)
+        assert log.status == "SENT" and "125,75 EUR" in log.body_preview
+        assert "125,75 EUR" in mailoutbox[-1].body and api_user.email in mailoutbox[-1].to
+
+    listing = api.get("/api/v1/collection-cases/").data["results"][0]
+    detail = api.get(f"/api/v1/collection-cases/{case.pk}/").data
+    followup, = api.get("/api/v1/collection-cases/agent-dashboard/").data["due_followups"]
+    for row in (listing, detail, followup):
+        assert (Decimal(row["overdue_amount"]), row["currency"]) == (Decimal("125.75"), "EUR")
 
     r = api.get("/api/v1/collection-cases/export/", {"open": 1})
     assert r.status_code == 200
     assert "text/csv" in r["Content-Type"]
     body = r.content.decode("utf-8-sig")
-    assert "reference" in body
-    assert "REF-API-CSV" in body
+    record, = csv.DictReader(body.splitlines(), delimiter=";")
+    assert (record["reference"], record["montant_impaye"], record["devise"]) == ("REF-API-CSV", "125.75", "EUR")
 
 
 def test_service_restructure_then_second_litigation(tenant_a, product_a, client_a):

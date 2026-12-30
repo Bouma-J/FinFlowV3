@@ -765,7 +765,11 @@ sudo /opt/finflow/scripts/restore.sh --target live \
 # Ajouter --restore-secrets si la configuration complète du snapshot doit être restaurée.
 ```
 
-L’exercice de restauration relit les objets du bucket restauré et compare le nom, la taille et l’empreinte de chaque fichier. Il vérifie également les fichiers GED courants et les contrats générés ou signés référencés par les dossiers restaurés. Prévoir de l’espace temporaire pour cette copie de relecture. Pour une archive ancienne, l’exercice compare le bucket restauré avec les objets disponibles dans l’archive.
+La sauvegarde complète rapproche les références de la base des fichiers copiés sur le serveur et le NAS. Ce contrôle couvre la GED, y compris les versions sous rétention ou gelées, le KYC, les pièces de crédit et d’analyse, les visites, les garanties, les cautions, les contrats et le recouvrement. Il inclut les chemins conservés dans les avis et décisions de crédit. Une référence absente de sa destination ou une empreinte GED incorrecte interrompt la sauvegarde.
+
+L’exercice de restauration relit les objets des buckets restaurés et compare leurs noms, tailles et empreintes avec l’archive. Il refait le rapprochement à partir de PostgreSQL restauré. Prévoir de l’espace temporaire pour cette copie de relecture. La restauration sur une instance utilise la base, le rôle PostgreSQL et les buckets définis sur la cible, même si leurs noms diffèrent de ceux de l’archive. Pour conserver ce paramétrage, lancer la restauration sans `--restore-secrets` et rétablir les clés applicatives nécessaires dans la configuration cible.
+
+Après redémarrage, FinFlow relit une pièce référencée sur chaque destination qui en contient et vérifie son empreinte. Le contrôle de l’adresse `FRONTEND_BASE_URL` exige l’interface FinFlow et une réponse HTTP 200 de l’API avec `ready: true`. Avec une autorité de certification interne, indiquer le certificat de confiance dans `FINFLOW_PUBLIC_CA_FILE`.
 
 Le script historique conserve 14 jours de sauvegardes quotidiennes, 8 copies
 hebdomadaires et 12 copies mensuelles. Il accepte une copie hors site via

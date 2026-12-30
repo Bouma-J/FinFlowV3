@@ -77,7 +77,7 @@ def _dashboard(request, tenant_id):
 
     data = get_fresh_snapshot(scope=scope, tenant_id=tenant_id, kind="dashboard", params={})
     if data is None:
-        key = cache_key("dashboard:credit-decisions-v2", scope, tenant_id)
+        key = cache_key("dashboard:multicurrency-guarantees-v3", scope, tenant_id)
         data = cached_get(key, aggregate, timeout=getattr(settings, "DASHBOARD_CACHE_TTL", 45))
     # Les agrégats peuvent être partagés ; les files d'attente et habilitations sont propres au lecteur.
     applications = CreditApplication.all_tenants.all()

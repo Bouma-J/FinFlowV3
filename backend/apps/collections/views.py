@@ -793,6 +793,7 @@ class CollectionCaseViewSet(TenantScopedViewSet):
             "prochaine_action",
             "type_action",
             "agent",
+            "devise",
         ])
         for c in qs:
             app = getattr(c.loan, "application", None)
@@ -812,6 +813,7 @@ class CollectionCaseViewSet(TenantScopedViewSet):
                 c.next_action_date.isoformat() if c.next_action_date else "",
                 c.next_action_type or "",
                 (agent.get_full_name() or agent.username) if agent else "",
+                app.currency if app else "",
             ])
         response = HttpResponse(
             buffer.getvalue().encode("utf-8-sig"),

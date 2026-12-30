@@ -115,6 +115,13 @@ const NAV_ITEMS: NavItem[] = [
     anyOf: PERM_DASHBOARD,
   },
   {
+    to: "/consolidation",
+    label: "Consolidation Groupe",
+    icon: Layers,
+    groupOnly: true,
+    anyOf: PERM_DASHBOARD,
+  },
+  {
     to: "/dossiers",
     label: "Dossiers de crédit",
     icon: FileText,
@@ -198,13 +205,6 @@ const ADMIN_GROUPS: AdminGroup[] = [
     icon: Building2,
     items: [
       { to: "/admin/filiales", label: "Filiales", icon: Building2 },
-      {
-        to: "/admin/consolidation",
-        label: "Consolidation Groupe",
-        icon: Layers,
-        groupOnly: true,
-        anyOf: PERM_DASHBOARD,
-      },
       {
         to: "/admin/agences",
         label: "Agences",

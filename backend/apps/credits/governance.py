@@ -285,7 +285,7 @@ def assert_setup_review(application):
         raise WorkflowError("L'administrateur crédit doit valider le contrôle final à jour avant l'autorisation de mise en place.")
 
 
-def evidence_fingerprint(application):
+def setup_evidence(application):
     data = snapshot(application)
     evidence = {key: data[key] for key in ("documents", "analysis_documents", "credit_documents", "guarantees", "sureties", "contracts")}
     # Une liste relationnelle peut être lue dans un ordre différent sans
@@ -302,4 +302,12 @@ def evidence_fingerprint(application):
         evidence["exposure"] = data["exposure"]
     if "kyc_evidence" in data:
         evidence["kyc_evidence"] = data["kyc_evidence"]
+    return evidence
+
+
+def digest_evidence(evidence):
     return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+
+
+def evidence_fingerprint(application):
+    return digest_evidence(setup_evidence(application))

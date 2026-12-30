@@ -47,7 +47,40 @@ def inventory(root):
     return entries
 
 
-def verify(snapshot, restored=None, references=None, restored_nas=None):
+def reference_rows(path):
+    with path.open(encoding="utf-8") as stream:
+        first = stream.readline()
+        if first.lstrip().startswith("["):
+            # Accepter aussi les listes JSON produites par les anciens outils.
+            yield from json.loads(first + stream.read())
+        elif first:
+            yield json.loads(first)
+            for line in stream:
+                yield json.loads(line)
+
+
+def check_references(references, server, nas, samples_out=None):
+    counts = {}
+    samples = {"server": None, "nas": None}
+    for row in reference_rows(references):
+        name = row["file"].replace("\\", "/")
+        on_nas = name.startswith("~nas/")
+        key = name.removeprefix("~nas/")
+        store = nas if on_nas else server
+        if key not in store or (row.get("sha256") and store[key][1] != row["sha256"]):
+            raise ValueError(f"Pièce liée au dossier absente ou altérée ({row['kind']}, référence {row['dossier']}).")
+        counts[row["kind"]] = counts.get(row["kind"], 0) + 1
+        destination = "nas" if on_nas else "server"
+        size, digest = store[key]
+        sample = samples[destination]
+        if sample is None or size < sample["size"]:
+            samples[destination] = {"file": name, "size": size, "sha256": digest}
+    if samples_out:
+        samples_out.write_text(json.dumps(samples), encoding="utf-8")
+    print("Références documentaires contrôlées :", counts)
+
+
+def verify(snapshot, restored=None, references=None, restored_nas=None, samples_out=None):
     manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
     bucket = manifest["files"].get("minio") or {}
     expected = bucket.get("inventory")
@@ -82,17 +115,7 @@ def verify(snapshot, restored=None, references=None, restored_nas=None):
     elif nas_source.exists() or restored_nas is not None:
         raise ValueError("Le bucket NAS est absent du manifeste.")
     if references:
-        counts = {}
-        for row in json.loads(references.read_text(encoding="utf-8")):
-            key = row["file"]
-            store = actual
-            if key.startswith("~nas/"):
-                store = nas
-                key = key.removeprefix("~nas/")
-            if key not in store or (row.get("sha256") and store[key][1] != row["sha256"]):
-                raise ValueError(f"Pièce liée au dossier absente ou altérée ({row['kind']}, dossier {row['dossier']}).")
-            counts[row["kind"]] = counts.get(row["kind"], 0) + 1
-        print("Fichiers de dossiers relus dans le stockage restauré :", counts)
+        check_references(references, actual, nas, samples_out)
     print(f"{len(actual)} objets serveur et {len(nas)} objets NAS contrôlés par nom, taille et empreinte.")
 
 
@@ -103,6 +126,7 @@ if __name__ == "__main__":
     parser.add_argument("--restored", type=Path)
     parser.add_argument("--restored-nas", type=Path)
     parser.add_argument("--references", type=Path)
+    parser.add_argument("--samples-out", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "check-server-only":
@@ -115,8 +139,11 @@ if __name__ == "__main__":
             manifest["files"]["minio"]["inventory"] = inventory(args.snapshot / "minio")
             if "nas" in manifest["files"]:
                 manifest["files"]["nas"]["inventory"] = inventory(args.snapshot / "nas")
+            if args.references:
+                check_references(args.references, manifest["files"]["minio"]["inventory"],
+                                 manifest["files"].get("nas", {}).get("inventory", {}))
             path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         else:
-            verify(args.snapshot, args.restored, args.references, args.restored_nas)
+            verify(args.snapshot, args.restored, args.references, args.restored_nas, args.samples_out)
     except (OSError, KeyError, ValueError) as exc:
         parser.exit(1, f"Contrôle GED en échec : {exc}\n")

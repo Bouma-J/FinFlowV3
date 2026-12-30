@@ -67,6 +67,17 @@ restore_and_read_bucket() {
   docker run --rm --network "$net" -e MC_HOST_dst="$endpoint" --user "$(id -u):$(id -g)" \
     -v "$(host_path "$READBACK/$folder"):/copy" --entrypoint mcli "$image" mirror "dst/$bucket" /copy
 }
+check_distinct_buckets() (
+  local net="$1" image="$2" server="$3" nas="$4" bucket="$5"
+  local prefix listing
+  prefix=".finflow-restore-probe-$(run_python -c 'import uuid; print(uuid.uuid4().hex)')"
+  local -a mc=(docker run --rm --network "$net" -e MC_HOST_srv="$server" -e MC_HOST_ext="$nas" --entrypoint mcli "$image")
+  printf 'finflow' | docker run --rm -i --network "$net" -e MC_HOST_srv="$server" \
+    --entrypoint mcli "$image" pipe "srv/$bucket/$prefix/probe" >/dev/null
+  trap '"${mc[@]}" rm "srv/$bucket/$prefix/probe" >/dev/null' EXIT
+  listing="$("${mc[@]}" ls --json "ext/$bucket/$prefix/")"
+  [[ -z "$listing" ]] || die "Les destinations serveur et NAS désignent le même bucket."
+)
 restore_document_storage() {
   local net="$1" endpoint="$2" image="$3" db_container="$4" db_user="$5" db_name="$6"
   local nas_endpoint="$7" nas_bucket="$8"
@@ -77,10 +88,11 @@ restore_document_storage() {
     restore_and_read_bucket "$net" "$nas_endpoint" "$image" "$nas_bucket" nas
     nas_args=(--restored-nas "$(host_path "$READBACK/nas")")
   fi
-  docker exec -i "$db_container" psql -X -v ON_ERROR_STOP=1 -U "$db_user" -d "$db_name" -At \
-    < "$SCRIPT_DIR/dossier-files.sql" > "$READBACK/references.json"
+  docker exec -i "$db_container" psql -XqAt -v ON_ERROR_STOP=1 -U "$db_user" -d "$db_name" \
+    < "$SCRIPT_DIR/dossier-files.sql" > "$READBACK/references.jsonl"
   run_python "$(host_path "$SCRIPT_DIR/objects.py")" verify "$(host_path "$SNAP")" \
-    --restored "$(host_path "$READBACK/minio")" --references "$(host_path "$READBACK/references.json")" "${nas_args[@]}"
+    --restored "$(host_path "$READBACK/minio")" --references "$(host_path "$READBACK/references.jsonl")" \
+    --samples-out "$(host_path "$READBACK/samples.json")" "${nas_args[@]}"
 }
 trap cleanup_snapshot_temp EXIT
 if [[ -f "$SNAP" ]]; then
@@ -135,16 +147,23 @@ restore_live_exit() {
 check_restored_storage_config() (
   # --restore-secrets peut réécrire tout le .env après le miroir. La cible du
   # miroir doit encore désigner le même stockage au redémarrage des services.
-  local env_file="$1" saved key
+  local env_file="$1" saved key before after
   local format
   format="$(run_python -c "import json, sys; print(json.load(open(sys.argv[1])).get('secrets_format', ''))" "$(host_path "$SNAP/manifest.json")")"
   [[ "$format" == "dotenv-full-v1" ]] || return 0
   saved="$(mktemp_host)"
   trap 'rm -f "$saved"' EXIT
   decrypt_secrets_file "$SNAP/secrets.env.enc" "$saved"
-  for key in FINFLOW_SERVER_DATA_DIR FINFLOW_NAS_BLOCK_DEVICE FINFLOW_NAS_S3_ENDPOINT_URL FINFLOW_NAS_S3_BUCKET_NAME; do
-    if [[ "$(load_dotenv_value "$env_file" "$key")" != "$(load_dotenv_value "$saved" "$key")" ]]; then
-      die "Le stockage du .env archivé diffère de la cible ($key). Aligner les destinations ou restaurer sans --restore-secrets."
+  for key in AWS_STORAGE_BUCKET_NAME FINFLOW_SERVER_DATA_DIR FINFLOW_NAS_BLOCK_DEVICE FINFLOW_NAS_S3_ENDPOINT_URL FINFLOW_NAS_S3_BUCKET_NAME POSTGRES_DB POSTGRES_USER; do
+    before="$(load_dotenv_value "$env_file" "$key")"
+    after="$(load_dotenv_value "$saved" "$key")"
+    case "$key" in
+      AWS_STORAGE_BUCKET_NAME) before="${before:-finflow-documents}"; after="${after:-finflow-documents}" ;;
+      FINFLOW_NAS_S3_BUCKET_NAME) before="${before:-finflow-documents-nas}"; after="${after:-finflow-documents-nas}" ;;
+      POSTGRES_DB|POSTGRES_USER) before="${before:-finflow}"; after="${after:-finflow}" ;;
+    esac
+    if [[ "$before" != "$after" ]]; then
+      die "Le .env archivé désigne une autre cible ($key). Aligner les destinations ou restaurer sans --restore-secrets."
     fi
   done
 )
@@ -157,16 +176,40 @@ restore_live() {
     source "$dir/deploy/storage_agent/maintenance.sh"
     finflow_lock_storage "$dir"
   fi
-  RESTORE_LIVE_ACTIVE=1
   RESTORE_LIVE_DIR="$dir"
   trap restore_live_exit EXIT
   COMPOSE_FILES="$(detect_compose_files "$dir")"
   export COMPOSE_FILES
   local env_file="${dir}/.env"
+  # Les noms du manifeste identifient la source. Les références en base
+  # distinguent les destinations logiques « serveur » et « ~nas/ ».
+  BUCKET="${AWS_STORAGE_BUCKET_NAME:-$(load_dotenv_value "$env_file" AWS_STORAGE_BUCKET_NAME)}"
+  BUCKET="${BUCKET:-finflow-documents}"
+  [[ "$BUCKET" =~ ^[a-z0-9][a-z0-9.-]+[a-z0-9]$ ]] || die "Nom du bucket serveur cible invalide."
   load_nas_storage "$env_file"
   if [[ -d "$SNAP/nas" && -z "$NAS_MC_HOST" ]]; then
     die "Configurer le stockage NAS cible avant de restaurer cette sauvegarde."
   fi
+  local expected_nas="" expected_server="" target_database
+  [[ ! -d "$SNAP/nas" ]] || expected_nas="$NAS_BUCKET"
+  [[ ! -d "$SNAP/minio" ]] || expected_server="$BUCKET"
+  target_database="$(compose_in "$dir" config --format json | run_python -c '
+import json, sys
+services = json.load(sys.stdin)["services"]
+env = services["backend"]["environment"]
+for key, default, expected in (
+    ("AWS_STORAGE_BUCKET_NAME", "finflow-documents", sys.argv[1]),
+    ("FINFLOW_NAS_S3_BUCKET_NAME", "finflow-documents-nas", sys.argv[2]),
+):
+    if expected and (env.get(key) or default) != expected:
+        raise SystemExit(f"Le bucket de restauration diffère du paramètre effectif de FinFlow ({key}).")
+db = services["db"]["environment"]
+user = db.get("POSTGRES_USER") or "postgres"
+print(user, db.get("POSTGRES_DB") or user)
+' "$expected_server" "$expected_nas")"
+  read -r PG_USER PG_DB <<< "$target_database"
+  [[ "$PG_USER" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && "$PG_DB" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Base ou rôle cible invalide."
+  case "$PG_DB" in postgres|template0|template1) die "La base cible est réservée à PostgreSQL." ;; esac
   if [[ "$RESTORE_SECRETS" -eq 1 && -f "$SNAP/secrets.env.enc" ]]; then
     check_restored_storage_config "$env_file"
   fi
@@ -178,9 +221,18 @@ restore_live() {
   local minio_client_image safety_archive
   minio_client_image="${MINIO_CLIENT_IMAGE:-$(load_dotenv_value "$env_file" MINIO_CLIENT_IMAGE)}"
   minio_client_image="${minio_client_image:-pgsty/silo:RELEASE.2026-10-26T00-00-00Z}"
+  local endpoint network
+  endpoint="$(storage_mc_host http://minio:9000 "$minio_user" "$minio_pass")"
+  network="$(compose_network "$dir")"
+  if [[ -d "$SNAP/nas" && "$BUCKET" == "$NAS_BUCKET" ]]; then
+    # Deux serveurs distincts peuvent héberger des buckets homonymes. Une
+    # sonde jetable détecte aussi les alias DNS du même serveur physique.
+    check_distinct_buckets "$network" "$minio_client_image" "$endpoint" "$NAS_MC_HOST" "$BUCKET"
+  fi
 
   log "Snapshot de sécurité avant restauration live"
-  safety_archive="$(FINFLOW_DIR="$dir" bash "$dir/deploy/backup/backup.sh" | tail -n 1)" \
+  safety_archive="$(FINFLOW_DIR="$dir" POSTGRES_USER="$PG_USER" POSTGRES_DB="$PG_DB" \
+    bash "$dir/deploy/backup/backup.sh" | tail -n 1)" \
     || die "Snapshot de sécurité pré-restauration échoué ; aucune donnée n'a été remplacée."
   [[ -f "$safety_archive" ]] || die "Archive de sécurité introuvable : ${safety_archive:-inconnue}"
   RESTORE_SAFETY_ARCHIVE="$safety_archive"
@@ -189,6 +241,7 @@ restore_live() {
   ok "Snapshot de sécurité conservé : $safety_archive"
 
   log "Arrêt backend / worker / beat / frontend"
+  RESTORE_LIVE_ACTIVE=1
   compose_in "$dir" stop backend worker beat frontend \
     || die "Impossible d'arrêter les services applicatifs ; la base n'a pas été remplacée."
   if compgen -G "$dir/.finflow-storage/exchange/requests/*.json" >/dev/null; then
@@ -201,8 +254,8 @@ restore_live() {
 SELECT pg_terminate_backend(pid)
   FROM pg_stat_activity
  WHERE datname = '${PG_DB}' AND pid <> pg_backend_pid();
-DROP DATABASE IF EXISTS ${PG_DB};
-CREATE DATABASE ${PG_DB} OWNER ${PG_USER};
+DROP DATABASE IF EXISTS "${PG_DB}";
+CREATE DATABASE "${PG_DB}" OWNER "${PG_USER}";
 SQL
 
   log "pg_restore"
@@ -212,9 +265,7 @@ SQL
 
   if [[ -d "${SNAP}/minio" ]]; then
     log "Réécriture du bucket ${BUCKET}"
-    local network
-    network="$(compose_network "$dir")"
-    restore_document_storage "$network" "http://${minio_user}:${minio_pass}@minio:9000" "$minio_client_image" \
+    restore_document_storage "$network" "$endpoint" "$minio_client_image" \
       "$(compose_in "$dir" ps -q db)" "$PG_USER" "$PG_DB" "$NAS_MC_HOST" "${NAS_BUCKET:-}"
   fi
 
@@ -231,7 +282,7 @@ SQL
   [[ -n "$pg_password" ]] || die "POSTGRES_PASSWORD absent du .env après restauration."
   role_sql="$(mktemp_host "$SNAP")"
   chmod 600 "$role_sql"
-  FINFLOW_PG_ROLE="$PG_USER" FINFLOW_PG_PASSWORD="$pg_password" run_python - "$role_sql" <<'PY'
+  FINFLOW_PG_ROLE="$PG_USER" FINFLOW_PG_PASSWORD="$pg_password" run_python - "$(host_path "$role_sql")" <<'PY'
 import os, pathlib
 role = os.environ["FINFLOW_PG_ROLE"]
 password = os.environ["FINFLOW_PG_PASSWORD"]
@@ -244,22 +295,27 @@ PY
     || die "Impossible d'aligner le mot de passe PostgreSQL du rôle restauré."
   rm -f "$role_sql"
 
-  log "Redémarrage de la pile"
-  compose_in "$dir" up -d
+  log "Redémarrage de l’API et de l’interface pour les contrôles"
+  compose_in "$dir" up -d backend frontend
+  if [[ -n "$READBACK" && -f "$READBACK/samples.json" ]]; then
+    compose_in "$dir" exec -T -e "FINFLOW_EXPECTED_SERVER=$BUCKET" -e "FINFLOW_EXPECTED_NAS=$expected_nas" \
+      backend python manage.py shell -c "$(cat "$SCRIPT_DIR/read-restored-files.py")" < "$READBACK/samples.json" \
+      || die "La lecture des pièces depuis FinFlow a échoué."
+  fi
   local i
   for i in $(seq 1 36); do
-    if curl -fsS http://127.0.0.1:8080/api/v1/health/ >/dev/null 2>&1; then
+    if run_python "$(host_path "$SCRIPT_DIR/../check-public-entry.py")" "$(host_path "$env_file")"; then
       break
     fi
+    [[ "$i" != 36 ]] || die "L’interface et l’API ne répondent pas à l’adresse publique configurée."
     sleep 5
   done
-  curl -fsS http://127.0.0.1:8080/api/v1/health/ >/dev/null \
-    || die "La restauration a terminé, mais le contrôle de santé API échoue. Vérifiez les journaux."
   if compose_in "$dir" exec -T backend python manage.py migrate --check >/dev/null 2>&1; then
     ok "migrate --check : schéma aligné"
   else
     warn "migrate --check a échoué — lancez migrate manuellement si le dump est plus ancien que le code"
   fi
+  compose_in "$dir" up -d
   RESTORE_LIVE_DONE=1
   ok "Restauration live terminée ; API disponible sur /api/v1/health/"
 }
@@ -279,7 +335,7 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 PY
 )"
   fi
-  run_python - "$env_file" "$tmp" "$format" <<'PY'
+  run_python - "$(host_path "$env_file")" "$(host_path "$tmp")" "$format" <<'PY'
 import os, pathlib, re, sys, tempfile
 env_path, secrets_path = map(pathlib.Path, sys.argv[1:3])
 format_name = sys.argv[3]
@@ -331,7 +387,7 @@ compare_secrets_with_env() {
   tmp="$(mktemp_host "$SNAP")"
   decrypt_secrets_file "${SNAP}/secrets.env.enc" "$tmp" || { rm -f "$tmp"; return 0; }
   local rc
-  if run_python - "$env_file" "$tmp" <<'PY'
+  if run_python - "$(host_path "$env_file")" "$(host_path "$tmp")" <<'PY'
 import pathlib, sys
 env_path, secrets_path = map(pathlib.Path, sys.argv[1:])
 current = {}

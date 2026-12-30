@@ -349,3 +349,43 @@ def test_collection_case_exposes_sureties(
     row = next(r for r in rows if str(r["id"]) == str(eng.id))
     assert "Diallo" in row["surety_display"]
     assert row["status"] == SuretyEngagement.Status.ACTIVE
+
+
+@pytest.mark.parametrize("case_stage", ["none", "open", "regularized"])
+def test_dation_freezes_active_loan_regardless_of_arrears(tenant_a, product_a, client_a, agent, case_stage):
+    from apps.collections.dation_bridge import financial_ops_block_for_loan
+    from apps.collections.services import propose_restructure, propose_write_off
+    from apps.guarantees.process_services import cancel_dation_request
+    from rest_framework.exceptions import PermissionDenied
+    from tests.setup_helpers import local_write_off_statement
+    from tests.test_restructure_writeoff_decision import _loan
+
+    with tenant_context(tenant_a.id):
+        loan = _loan(tenant_a, product_a, client_a, ref="DAT-REGULARIZED")
+        local_write_off_statement(loan)
+        case = None
+        if case_stage != "none":
+            case = refresh_loan_overdue(loan, cbs_status={"currency": "XOF", "days_overdue": 35, "overdue_amount": "100"})
+        dation = initiate_dation_request(client=client_a, user=agent, application=loan.application,
+                                        asset_description="Parcelle", asset_value=Decimal("8000"))
+        if case_stage == "regularized":
+            case = refresh_loan_overdue(loan)
+            assert case.stage == "CLOSED" and loan.status == "ACTIVE"
+        assert financial_ops_block_for_loan(loan)[2] == dation
+        api = _api(agent, tenant_a)
+        detail = api.get(f"/api/v1/loans/{loan.pk}/")
+        assert detail.status_code == 200 and detail.data["financial_ops_frozen"]
+        for action in ("preview-restructure", "restructure"):
+            response = api.post(f"/api/v1/loans/{loan.pk}/{action}/", {"reason": "Réaménagement", "new_duration_months": 6}, format="json")
+            assert response.status_code == 403 and dation.reference in str(response.data)
+        with pytest.raises(PermissionDenied, match=dation.reference):
+            propose_restructure(loan, new_duration_months=6, reason="Réaménagement", user=agent)
+        if case:
+            for action in ("restructure", "write-off"):
+                response = api.post(f"/api/v1/collection-cases/{case.pk}/{action}/", {"reason": "Test"}, format="json")
+                assert response.status_code == 403 and dation.reference in str(response.data)
+            with pytest.raises(PermissionDenied, match=dation.reference):
+                propose_write_off(case, reason="Irrécouvrable", user=agent)
+        cancel_dation_request(dation, user=agent)
+        response = api.post(f"/api/v1/loans/{loan.pk}/restructure/", {"reason": "Réaménagement", "new_duration_months": 6}, format="json")
+        assert response.status_code == 200, response.content

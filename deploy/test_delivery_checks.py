@@ -22,9 +22,14 @@ objects = load(ROOT / "backup" / "objects.py")
 
 
 @contextmanager
-def served(page, health):
+def served(page, health, health_redirect=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/api/v1/health/" and health_redirect:
+                self.send_response(301)
+                self.send_header("Location", health_redirect)
+                self.end_headers()
+                return
             body = page if self.path == "/" else health
             self.send_response(200)
             self.end_headers()
@@ -52,6 +57,9 @@ def test_public_entry_requires_both_finflow_and_ready():
             entry.check(url)
     with served(frontend, b'{"ready":false}') as url:
         with pytest.raises(ValueError, match="disponibilit"):
+            entry.check(url)
+    with served(frontend, b'{"ready":true}', health_redirect="/autre-sante/") as url:
+        with pytest.raises(ValueError, match="redirections"):
             entry.check(url)
 
 
@@ -99,6 +107,12 @@ def test_restore_uses_source_bucket_even_with_identical_keys(tmp_path):
         objects.verify(tmp_path, tmp_path / "minio", links)
     with pytest.raises(ValueError, match="objets NAS"):
         objects.verify(tmp_path, tmp_path / "minio", links, tmp_path / "minio")
+    links.write_text(json.dumps([{
+        "kind": "GED", "file": "~nas/piece.pdf", "dossier": "CR-01",
+        "sha256": files["minio"]["inventory"]["piece.pdf"][1],
+    }]))
+    with pytest.raises(ValueError, match="absente ou altérée"):
+        objects.verify(tmp_path, tmp_path / "minio", links, tmp_path / "nas")
 
 
 def test_server_only_snapshot_detects_historical_files_and_active_nas():

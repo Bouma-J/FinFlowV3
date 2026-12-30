@@ -17,7 +17,7 @@ deploy = root / "deploy"
 paths = {root, *root.parents, deploy, root / ".env", *root.glob("docker-compose*.yml"),
          deploy / "compose-files.sh", deploy / "lan-firewall.sh", deploy / "storage_agent",
          deploy / "storage_agent/maintenance.sh", deploy / "backup", deploy / "backup_agent"}
-for subdir, names in (("backup", ("backup.sh", "lib.sh", "objects.py", "passfile.py", "verify.sh")),
+for subdir, names in (("backup", ("backup.sh", "dossier-files.sql", "lib.sh", "objects.py", "passfile.py", "verify.sh")),
                       ("backup_agent", ("discover.py", "worker.py", "finflow-backup@.service", "finflow-backup@.timer"))):
     paths.update(deploy / subdir / name for name in names)
 for p in (root / ".finflow-storage.override.json", root / ".finflow-backup", Path("/var/lib/finflow-backup-agent")):

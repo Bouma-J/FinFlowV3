@@ -10,8 +10,9 @@ from rest_framework.exceptions import PermissionDenied
 from apps.credits.models import Installment, Loan
 from apps.documents.access import visible_documents
 from apps.documents.models import Document
+from .dation_bridge import require_loan_financial_ops
 from .models import CollectionFinancialPosting as Posting, LoanRestructure, WriteOff
-from .services import _execute_write_off, financial_principal_evidence, schedule_evidence
+from .services import _execute_write_off, financial_principal_evidence, schedule_evidence, validate_proposed_restructure
 
 
 def available_evidence(record, user):
@@ -31,12 +32,14 @@ def _restructure_schedule(record, loan):
         raise ValueError("L’échéancier a changé ou sa version manque. Reprenez la proposition.")
     if loan.cbs_disbursement_status == "LOCAL" and Decimal(financial_principal_evidence(loan)["principal"]) != record.outstanding_principal:
         raise ValueError("Le capital local a changé. Une nouvelle proposition est nécessaire.")
+    validate_proposed_restructure(record)
     # La proposition garde la copie intégrale des échéances remplacées, y compris leurs paiements.
     loan.installments.all().delete()
     Installment.objects.bulk_create([
         Installment(tenant_id=loan.tenant_id, loan=loan, number=row["number"], due_date=date.fromisoformat(row["due_date"]),
                     principal_due=Decimal(row["principal"]), interest_due=Decimal(row["interest"]),
-                    savings_due=Decimal(row["savings"]), total_due=Decimal(row["total"]))
+                    savings_due=Decimal(row["savings"]), total_due=Decimal(row["total"]),
+                    status=Installment.Status.PAID if Decimal(row["total"]) == 0 else Installment.Status.PENDING)
         for row in preview["rows"]
     ])
     loan.interest_rate = record.new_rate
@@ -65,6 +68,7 @@ def reconcile_posting(record, kind, *, user, data):
                 and existing.evidence_id == data["evidence"]):
             return record
         raise ValueError("Cette référence comptable identifie déjà un autre mouvement.")
+    require_loan_financial_ops(loan)
     if currency != loan.application.currency or amount <= 0:
         raise ValueError("Le montant doit être positif dans la devise du prêt.")
     if not record.decided_at or not timezone.localtime(record.decided_at).date() <= day <= timezone.localdate():

@@ -11,6 +11,7 @@ import logging
 import smtplib
 import socket
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -51,8 +52,12 @@ def _format_money(amount, currency: str = "XOF") -> str:
     if amount is None:
         return "—"
     try:
-        value = f"{float(amount):,.0f}".replace(",", " ")
-    except (TypeError, ValueError):
+        integer, _, fraction = format(Decimal(str(amount)), ",f").partition(".")
+        value = integer.replace(",", " ")
+        fraction = fraction.rstrip("0")
+        if fraction:
+            value += "," + fraction
+    except (InvalidOperation, TypeError, ValueError):
         value = str(amount)
     return f"{value} {currency}".strip()
 
@@ -834,7 +839,7 @@ def _collection_case_meta(case) -> dict:
     if client is not None:
         client_display = getattr(client, "display_name", None) or str(client)
     reference = (getattr(app, "reference", None) if app else None) or str(case.id)
-    currency = getattr(getattr(case, "tenant", None), "currency", None) or "XOF"
+    currency = app.currency if app else ""
     details = [
         ("Retard", f"{case.days_overdue} j"),
         ("Impayé", _format_money(case.overdue_amount, currency)),

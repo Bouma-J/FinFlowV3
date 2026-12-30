@@ -66,7 +66,8 @@ def get_fresh_snapshot(*, scope: str, tenant_id, kind: str, params) -> dict | No
         return None
     if kind.startswith("breakdown:") and any("currency" not in row for row in data.get("rows", [])):
         return None
-    if kind == "dashboard" and "loss_register" not in data.get("portfolio", {}):
+    if kind == "dashboard" and ("loss_register" not in data.get("portfolio", {}) or
+                                "by_currency" not in data.get("guarantees", {})):
         return None
     data["_snapshot"] = {
         "computed_at": snap.computed_at.isoformat(),

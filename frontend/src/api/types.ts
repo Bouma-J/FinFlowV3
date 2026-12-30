@@ -392,6 +392,7 @@ export interface CreditSetupState {
   authorization_failures: string[];
   authorization_valid: boolean;
   review_current: boolean;
+  review_evidence_changed?: boolean;
   can_transmit: boolean;
   execution_role: "CREDIT_ADMIN" | "OPERATIONS";
   execution_role_display: string;
@@ -2354,6 +2355,7 @@ export interface DashboardData {
   guarantees: {
     count: number;
     active_count?: number;
+    by_currency?: { currency: string; count: number; active_count: number; total_value: string | number | null; active_value: string | number | null }[];
     total_current_value: string | null;
     active_value?: string | null;
   };
@@ -2656,6 +2658,9 @@ export interface AgentCollectionDashboard {
   repayments_this_month_count: number;
   repayments_this_month_amount: string;
   settled_this_month?: number;
+  locally_settled_this_month?: number;
+  closed_cases_this_month?: number;
+  booked_losses_this_month?: number;
   by_par_class: Record<string, number>;
   by_stage: Record<string, number>;
   due_followups: Array<{
@@ -2667,6 +2672,7 @@ export interface AgentCollectionDashboard {
     next_action_note: string;
     days_overdue: number;
     overdue_amount: string;
+    currency: string;
     par_class: ParClass;
     stage: CollectionStage;
     assigned_to_name?: string | null;
@@ -2986,7 +2992,7 @@ export interface CollectionCase {
   id: string;
   loan: string;
   loan_status: string;
-  currency?: string;
+  currency: string;
   loan_principal: string;
   application_id: string;
   application_reference: string;

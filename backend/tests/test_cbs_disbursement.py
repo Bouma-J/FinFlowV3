@@ -421,6 +421,55 @@ def bank_cash_flows(application):
                       for row in plan["schedule"]]}
 
 
+@pytest.mark.parametrize("historical_mismatch", [False, True], ids=["contrat-conforme", "ancien-acte-divergent"])
+def test_bullet_sends_the_term_and_books_one_payment(
+    approved_app, cbs_connector, connector_admin, monkeypatch, historical_mismatch,
+):
+    approved_app.repayment_mechanism = "BULLET"
+    approved_app.save(update_fields=["repayment_mechanism"])
+    cbs_connector.auth_config = {"access_token": "jeton-test"}
+    cbs_connector.save(update_fields=["auth_config"])
+    configure_verified_cbs(approved_app, cbs_connector, approved_app.created_by)
+    assert change_execution_mode(connector_admin, cbs_connector, "CBS").status_code == 200
+    cbs_connector.refresh_from_db()
+    cbs_connector.mapping_rules["disbursement"]["bullet_periods_confirmed"] = True
+    cbs_connector.save(update_fields=["mapping_rules"])
+
+    def bank_reply(*args, **kwargs):
+        assert kwargs["json"]["nombreEcheance"] == approved_app.duration_months
+        flows = bank_cash_flows(approved_app)
+        assert len(flows["datas"]) == 1
+        if historical_mismatch:
+            # Reconstitue une transmission réservée avant le contrôle des actes :
+            # le CBS confirme le plan conforme, mais l'ancien acte signé diffère.
+            from apps.contracts.models import GeneratedContract
+            GeneratedContract.all_tenants.create(
+                tenant_id=approved_app.tenant_id, application=approved_app, template_name="Contrat historique",
+                category="LOAN", status="SIGNED", file="historique.xlsx", signed_file="scan.pdf",
+                context_snapshot={"total_interets": "0"},
+            )
+        reply = Response()
+        reply.status_code = 200
+        reply._content = dumps(dict(flows, context="DEBLOQUE", numContrat="UNIQUE")).encode()
+        return reply
+
+    monkeypatch.setattr("requests.post", bank_reply)
+    executor = prepare_setup(approved_app)
+    result = authenticated(executor).post(f"/api/v1/credit-applications/{approved_app.pk}/disburse/",
+                                          {"expected_mode": "CBS"}, format="json")
+    if historical_mismatch:
+        approved_app.refresh_from_db()
+        assert result.status_code == 202 and approved_app.status == "CBS_REVIEW"
+        assert "Échéancier contractuel à rapprocher" in approved_app.cbs_settlement["reason"]
+        assert not Loan.all_tenants.filter(application=approved_app).exists()
+        return
+    assert result.status_code == 200, result.data
+    loan = Loan.all_tenants.get(application=approved_app)
+    installment = Installment.all_tenants.get(loan=loan)
+    assert loan.cbs_disbursement_status == "CONFIRMED"
+    assert loan.first_due_date == installment.due_date and loan.principal == installment.principal_due
+
+
 @pytest.mark.parametrize("cbs_reply", [
     {"responseCode": 200, "context": "DEBLOQUE", "numContrat": "CTR-RECETTE", "numDemande": "DEM-RECETTE"},
     {"status":"FUNDED", "numContrat":"CTR-INCOMPLET"},

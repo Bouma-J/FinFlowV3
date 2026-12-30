@@ -132,3 +132,63 @@ def test_currency_totals_weight_exposure_and_never_combine_currencies(tenant_a, 
         assert totals["XOF"]["par30_observed_pct"] == 10
         assert totals["EUR"]["par30_observed_pct"] == 100
         assert (totals["XOF"]["principal_at_risk"], totals["XOF"]["principal"]) == (100, 1000)
+
+
+def test_dashboard_separates_arrears_from_exposed_principal_and_confirmed_settlements(tenant_a, client_a, product_a):
+    from apps.collections.services import agent_dashboard
+    from apps.reporting.services import build_dashboard
+    from tests.setup_helpers import local_write_off_statement
+
+    with tenant_context(tenant_a.pk):
+        loan = make_loan(tenant_a, client_a, product_a, amount=1000)
+        refresh_loan_overdue(loan, cbs_status=observation(loan, 35, "900", overdue_amount="100"))
+        data = build_dashboard(tenant_a.pk)
+        assert data["risk"]["total_overdue"] == 100
+        cohort, = data["portfolio"]["cohorts"]["totals"]
+        assert cohort["principal_at_risk"] == 900
+
+        def dashboard():
+            return agent_dashboard(user=None, tenant_id=tenant_a.pk, scope="team")
+
+        case = refresh_loan_overdue(loan, cbs_status=observation(loan, 0, "900", settled=False))
+        assert case.stage == "CLOSED" and loan.status == "ACTIVE"
+        assert dashboard()["closed_cases_this_month"] == 1 and dashboard()["settled_this_month"] == 0
+        confirmed = observation(loan, 0, "0", settled=True, outstanding=Decimal(0))
+        for _ in range(2):
+            refresh_loan_overdue(loan, cbs_status=confirmed)
+        assert dashboard()["settled_this_month"] == 1
+        local = make_loan(tenant_a, client_a, product_a)
+        refresh_loan_overdue(local, cbs_status={"currency": "XOF", "days_overdue": 2, "overdue_amount": 10})
+        local_write_off_statement(local, Decimal(0))
+        refresh_loan_overdue(local)
+        totals = dashboard()
+        assert totals["settled_this_month"] == totals["locally_settled_this_month"] == 1
+        assert totals["closed_cases_this_month"] == 2
+
+
+def test_backfill_of_legacy_closures_requires_matching_evidence(tenant_a, client_a, product_a):
+    from importlib import import_module
+    from django.apps import apps
+    from django.db import connection
+    from apps.collections.models import CollectionCase, CollectionStageHistory
+    from tests.setup_helpers import local_write_off_statement
+
+    with tenant_context(tenant_a.pk):
+        cases = {}
+        for source in ("CBS", "LOCAL_STATEMENT", "undocumented"):
+            loan = make_loan(tenant_a, client_a, product_a, status=Loan.Status.CLOSED)
+            cases[source] = case = CollectionCase.objects.create(tenant=tenant_a, loan=loan, stage="CLOSED")
+            CollectionStageHistory.objects.create(tenant=tenant_a, case=case, automatic=True,
+                from_stage="AMICABLE", to_stage="CLOSED", reason="Relevé local rapproché" if source == "LOCAL_STATEMENT" else "Soldé au CBS")
+            if source == "LOCAL_STATEMENT":
+                local_write_off_statement(loan, Decimal(0))
+            if source == "CBS":
+                record_observation(loan, observation(loan, 0, "0", settled=True, outstanding=Decimal(0)))
+        migrate = import_module("apps.collections.migrations.0019_confirmed_loan_settlement")
+        migrate.restore_confirmed_settlements(apps, connection.schema_editor())
+        for source, case in cases.items():
+            case.refresh_from_db()
+            if source == "undocumented":
+                assert not case.settlement_source and case.settled_on is None
+            else:
+                assert case.settlement_source == source and case.settled_on == timezone.localdate()

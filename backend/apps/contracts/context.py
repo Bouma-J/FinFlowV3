@@ -33,6 +33,13 @@ def fmt_money(value) -> str:
     return text.replace(",", " ")
 
 
+def fmt_rate(value):
+    rate = Decimal(str(value))
+    if rate != rate.quantize(Decimal("0.01")):
+        return format(rate.normalize(), "f")
+    return fmt_money(rate)
+
+
 def surety_terms(engagement):
     return {
         "engagement": str(engagement.pk),
@@ -49,10 +56,14 @@ def fmt_amount_words(value, currency: str = "francs CFA") -> str:
     if value in (None, "") or num2words is None:
         return ""
     try:
-        number = int(Decimal(str(value)))
+        number = Decimal(str(value)).quantize(Decimal("0.01"))
     except (InvalidOperation, ValueError):
         return ""
-    words = num2words(number, lang="fr")
+    words = num2words(int(number), lang="fr")
+    cents = int(abs(number % 1) * 100)
+    if cents:
+        fraction = num2words(cents, lang="fr")
+        words += f" virgule {'zéro ' if cents < 10 else ''}{fraction}"
     return f"{words} {currency}".strip()
 
 
@@ -64,6 +75,24 @@ def fmt_date(value) -> str:
         return value.strftime("%d/%m/%Y")
     except AttributeError:
         return str(value)
+
+
+def schedule_variables(rows):
+    """Variables financières identiques pour le document et son contrôle ultérieur."""
+    installments = [{
+        "numero": row["number"], "date": fmt_date(row["due_date"]),
+        "capital": fmt_money(row["principal"]), "interet": fmt_money(row["interest"]),
+        "epargne": fmt_money(row["savings"]), "total": fmt_money(row["total"]),
+        "solde": fmt_money(row["balance"]),
+    } for row in rows]
+    return {
+        "echeancier": installments,
+        "premiere_echeance": installments[0]["date"] if rows else "",
+        "derniere_echeance": installments[-1]["date"] if rows else "",
+        "mensualite": installments[0]["total"] if rows else "",
+        "total_interets": fmt_money(sum(row["interest"] for row in rows)) if rows else "",
+        "total_a_rembourser": fmt_money(sum(row["total"] for row in rows)) if rows else "",
+    }
 
 
 def _display(choice_value, choices) -> str:
@@ -266,6 +295,7 @@ VARIABLE_CATALOG = [
         ("dossier_mecanisme", "Alias du mécanisme de remboursement"),
         ("mensualite", "Échéance périodique estimée"),
         ("premiere_echeance", "Date de première échéance"),
+        ("date_mise_a_disposition", "Date de mise à disposition retenue pour l’échéancier"),
         ("derniere_echeance", "Date de dernière échéance"),
         ("cout_total_projet", "Coût total du projet"),
         ("apport_personnel", "Apport personnel"),
@@ -467,7 +497,10 @@ def build_context(
         PurposeType,
         RepaymentMechanism,
     )
-    from apps.credits.services import compute_amortization_schedule
+    from apps.credits.simulation import (
+        dossier_schedule, prepare_setup_schedule, reserved_setup_schedule, setup_terms, validate_setup_rows,
+    )
+    from rest_framework.exceptions import ValidationError
 
     client = application.client
     tenant = application.tenant
@@ -492,10 +525,18 @@ def build_context(
                     return entry["label"]
         return ""
 
-    amount = reference_amount(application)
+    loan = getattr(application, "loan", None)
+    funding_date = loan.disbursed_at if loan else timezone.localdate()
+    reserved = None
+    if not loan and application.status in {"CBS_PENDING", "CBS_REVIEW", "CBS_DECLINED"}:
+        try:
+            funding_date, reserved = reserved_setup_schedule(application)
+        except ValueError as exc:
+            raise ValidationError({"echeancier": str(exc)}) from exc
+    amount = loan.principal if loan else reference_amount(application)
     from apps.credits.pricing import quote_pricing
-    pricing = quote_pricing(application, configuration=configuration)
-    rate = Decimal(pricing["rates"]["interest_rate"])
+    pricing = quote_pricing(application, configuration=configuration, as_of=funding_date)
+    rate = loan.interest_rate if loan else Decimal(pricing["rates"]["interest_rate"])
 
     ctx = custom_kyc_values(current, client)
 
@@ -722,8 +763,8 @@ def build_context(
     ctx["montant_demande"] = fmt_money(application.amount_requested)
     ctx["montant_accorde"] = fmt_money(amount)
     ctx["montant_accorde_lettres"] = fmt_amount_words(amount, currency_label)
-    ctx["taux"] = fmt_money(rate) if rate is not None else ""
-    ctx["frais_dossier"] = fmt_money(Decimal(pricing["rates"]["fees_rate"]))
+    ctx["taux"] = fmt_rate(rate)
+    ctx["frais_dossier"] = fmt_rate(pricing["rates"]["fees_rate"])
     ctx["tarification"] = pricing
     offer = pricing.get("regulated_offer") or {}
     ctx.update({
@@ -735,19 +776,15 @@ def build_context(
     ctx["frais_detail"] = pricing["fees"]["lines"]
     ctx["frais_total"] = fmt_money(Decimal(pricing["fees"]["total"] or "0"))
     ctx["taxes_frais_total"] = fmt_money(Decimal(pricing["fees"].get("total_taxes") or "0"))
-    ctx["taux_epargne"] = (
-        fmt_money(application.mandatory_savings_rate)
-        if application.mandatory_savings_rate else ""
-    )
-    ctx["duree_mois"] = application.duration_months or ""
+    savings_rate = loan.mandatory_savings_rate if loan else Decimal(pricing["rates"]["mandatory_savings_rate"])
+    ctx["taux_epargne"] = fmt_rate(savings_rate) if savings_rate else ""
+    ctx["duree_mois"] = (loan.duration_months if loan else application.duration_months) or ""
     ctx["periodicite"] = _display(application.periodicity, Periodicity.choices)
     mecanisme = _display(
         application.repayment_mechanism, RepaymentMechanism.choices
     )
     ctx["mecanisme_remboursement"] = mecanisme
     ctx["dossier_mecanisme"] = mecanisme
-    ctx["premiere_echeance"] = fmt_date(application.first_due_date)
-    ctx["derniere_echeance"] = fmt_date(application.last_due_date)
     ctx["cout_total_projet"] = fmt_money(application.project_total_cost)
     ctx["apport_personnel"] = fmt_money(application.personal_contribution)
     ctx["quotite"] = fmt_money(application.financed_quota) if application.financed_quota else ""
@@ -770,41 +807,32 @@ def build_context(
     ctx["assurance_prime"] = fmt_money(application.insurance_premium)
 
     # --- Échéancier ------------------------------------------------------ #
-    echeancier = []
-    total_interets = Decimal("0")
-    total_rembourse = Decimal("0")
-    mensualite = ""
-    if amount and rate is not None and application.duration_months:
+    rows = []
+    if loan:
+        rows = dossier_schedule(application)["rows"]
+        if getattr(template, "category", None) == "LOAN":
+            try:
+                validate_setup_rows(loan.principal, funding_date, rows)
+            except ValueError as exc:
+                raise ValidationError({"echeancier": f"Échéancier enregistré à rapprocher : {exc}"}) from exc
+    elif amount and application.duration_months:
+        from django.core.exceptions import ValidationError as DjangoValidationError
         try:
-            schedule = compute_amortization_schedule(
-                principal=amount,
-                annual_rate=rate,
-                duration_months=application.duration_months,
-                periodicity=application.periodicity,
-                first_due_date=application.first_due_date,
-                savings_rate=application.mandatory_savings_rate or 0,
-                mechanism=application.repayment_mechanism or "DEGRESSIVE",
+            plan = reserved or prepare_setup_schedule(
+                application, funding_date, quote=pricing, configuration=configuration,
             )
-            for row in schedule:
-                total_interets += Decimal(str(row["interest"]))
-                total_rembourse += Decimal(str(row["total"]))
-                echeancier.append({
-                    "numero": row["number"],
-                    "date": fmt_date(row["due_date"]),
-                    "capital": fmt_money(row["principal"]),
-                    "interet": fmt_money(row["interest"]),
-                    "epargne": fmt_money(row["savings"]),
-                    "total": fmt_money(row["total"]),
-                    "solde": fmt_money(row["balance"]),
-                })
-            if schedule:
-                mensualite = fmt_money(schedule[0]["total"])
-        except Exception:
-            echeancier = []
-    ctx["echeancier"] = echeancier
-    ctx["mensualite"] = mensualite
-    ctx["total_interets"] = fmt_money(total_interets) if echeancier else ""
-    ctx["total_a_rembourser"] = fmt_money(total_rembourse) if echeancier else ""
+        except (ArithmeticError, ValueError, DjangoValidationError) as exc:
+            if template is None or template.category == "LOAN":
+                raise ValidationError({"echeancier": f"Impossible d’établir l’échéancier contractuel : {exc}"}) from exc
+            # Un acte non financier peut rester utilisable. Le moteur de rendu
+            # exige l'échéancier dès que le texte du modèle en utilise un champ.
+        else:
+            rows = plan["schedule"]
+            ctx["setup_schedule"] = setup_terms(plan, funding_date)
+    if not rows and getattr(template, "category", None) == "LOAN":
+        raise ValidationError({"echeancier": "Le capital, la durée et un échéancier complet sont requis pour le contrat de prêt."})
+    ctx.update(schedule_variables(rows))
+    ctx["date_mise_a_disposition"] = fmt_date(funding_date) if rows else ""
 
     # --- Garanties ------------------------------------------------------- #
     from apps.guarantees.models import (

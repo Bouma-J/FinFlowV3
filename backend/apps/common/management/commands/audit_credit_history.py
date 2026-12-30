@@ -13,7 +13,7 @@ from apps.corebanking.models import PortfolioImportLine
 from apps.corebanking.settlement import confirmed_terms_match
 from apps.credits.analysis_details import debt_service_metrics
 from apps.credits.local_statement_models import LocalLoanStatement
-from apps.credits.models import CreditApplication, FinancialAnalysis, Loan
+from apps.credits.models import CreditApplication, FinancialAnalysis, Installment, Loan
 from apps.guarantees.models import DationAsset, DationFee, DationRequest, Guarantee
 from apps.tenants.models import Tenant
 
@@ -39,6 +39,10 @@ def issues(tenant):
 
     apps = CreditApplication.all_tenants.filter(tenant=tenant)
     loans = Loan.all_tenants.filter(tenant=tenant)
+    installments = Installment.all_tenants.filter(tenant=tenant)
+    later_due_at_earlier_rank = installments.filter(
+        loan_id=OuterRef("loan_id"), number__lt=OuterRef("number"), due_date__gt=OuterRef("due_date"),
+    )
     lines = PortfolioImportLine.all_tenants.filter(
         tenant=tenant, loan_id=OuterRef("pk"), state__in=["CREATED", "UPDATED"]
     )
@@ -84,6 +88,15 @@ def issues(tenant):
     op_fields = ("loan__application__currency", "loan__application_id", "pk")
     dation_line_fields = ("dation__cbs_currency", "dation__application_id", "pk")
     checks = (
+        (
+            "ECHEANCE_MONTANTS_INCOHERENTS",
+            installments.filter(
+                Q(principal_due__lt=0) | Q(interest_due__lt=0) | Q(savings_due__lt=0)
+                | ~Q(total_due=F("principal_due") + F("interest_due") + F("savings_due"))
+            ),
+            op_fields,
+        ),
+        ("ECHEANCE_DATE_INVERSEE", installments.filter(Exists(later_due_at_earlier_rank)), op_fields),
         (
             "PLAFOND_CBS_NON_QUALIFIE",
             apps.filter(client__cbs_credit_limit__isnull=False).filter(

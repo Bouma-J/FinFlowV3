@@ -446,7 +446,19 @@ export function CollectionsPage() {
             </button>
             <div className="mini-kpi">
               <span className="mk-value">{dash.settled_this_month ?? 0}</span>
-              <span className="mk-label">Soldés CBS ce mois</span>
+              <span className="mk-label">Prêts soldés confirmés par le CBS ce mois</span>
+            </div>
+            <div className="mini-kpi">
+              <span className="mk-value">{dash.locally_settled_this_month ?? 0}</span>
+              <span className="mk-label">Prêts soldés sur arrêté local ce mois</span>
+            </div>
+            <div className="mini-kpi">
+              <span className="mk-value">{dash.closed_cases_this_month ?? 0}</span>
+              <span className="mk-label">Dossiers de recouvrement clôturés ce mois</span>
+            </div>
+            <div className="mini-kpi">
+              <span className="mk-value">{dash.booked_losses_this_month ?? 0}</span>
+              <span className="mk-label">Radiations comptabilisées ce mois</span>
             </div>
           </div>
         )}
@@ -663,7 +675,7 @@ export function CollectionsPage() {
                         </td>
                         <td className="num">{c.days_overdue}</td>
                         <td className="num">
-                          {formatMoney(c.overdue_amount)}
+                          {formatMoney(c.overdue_amount, c.currency)}
                         </td>
                         <td className="small">
                           {c.next_action_date
@@ -779,7 +791,7 @@ export function CollectionsPage() {
                               </div>
                             </td>
                             <td className="num small">
-                              {formatMoney(f.overdue_amount)}
+                              {formatMoney(f.overdue_amount, f.currency)}
                             </td>
                           </tr>
                         ))}

@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, timedelta
 from io import StringIO
 
 import pytest
@@ -9,7 +9,7 @@ from django.test.utils import CaptureQueriesContext
 
 from apps.collections.models import CollectionCase, LoanRestructure, WriteOff
 from apps.common.tenancy import tenant_context
-from apps.credits.models import FinancialAnalysis
+from apps.credits.models import FinancialAnalysis, Installment
 from apps.guarantees.models import DationAsset, DationRequest, Guarantee
 from tests.test_restructure_writeoff_decision import _loan
 
@@ -18,6 +18,24 @@ def inventory(*options):
     output = StringIO()
     call_command("audit_credit_history", *options, stdout=output)
     return [json.loads(line) for line in output.getvalue().splitlines()]
+
+
+@pytest.mark.django_db
+def test_inventory_identifies_invalid_saved_installments_without_rewriting_them(tenant_a, product_a, client_a):
+    with tenant_context(tenant_a.pk):
+        loan = _loan(tenant_a, product_a, client_a, ref="RANG-HISTORIQUE")
+        first = loan.installments.order_by("number").first()
+        rank = loan.installments.order_by("-number").first().number + 1
+        bad = Installment.objects.create(
+            tenant=tenant_a, loan=loan, number=rank, due_date=first.due_date - timedelta(days=1),
+            principal_due=-110, interest_due=0, savings_due=0, total_due=-110,
+        )
+        records = inventory("--tenant", tenant_a.code, "--details")
+        assert {row["controle"] for row in records if row.get("objet") == str(bad.pk)} == {
+            "ECHEANCE_MONTANTS_INCOHERENTS", "ECHEANCE_DATE_INVERSEE",
+        }
+        bad.refresh_from_db()
+        assert bad.principal_due == -110
 
 
 @pytest.mark.django_db

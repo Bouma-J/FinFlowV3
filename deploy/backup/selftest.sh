@@ -28,6 +28,8 @@ fi
 mkdir -p "$_tmp"
 TEST_ROOT="$(mktemp -d "${_tmp}/finflow-backup-selftest.XXXXXX")"
 WORKDIR="$TEST_ROOT/instance"
+export COMPOSE_PROJECT_NAME="ffpra$(run_python -c 'import uuid; print(uuid.uuid4().hex[:10])')"
+export FINFLOW_DRILL_PREFIX="$COMPOSE_PROJECT_NAME"
 mkdir -p "$WORKDIR"
 cleanup() {
   if [[ -n "${WORKDIR:-}" ]]; then
@@ -42,7 +44,6 @@ trap cleanup EXIT
 log "Atelier selftest : ${WORKDIR}"
 
 cat > "${WORKDIR}/docker-compose.yml" <<'YAML'
-name: ffbackupselftest
 services:
   db:
     image: ${POSTGRES_IMAGE}
@@ -104,13 +105,25 @@ printf 'ged-selftest' > "${WORKDIR}/selftest.txt"
 printf 'contrat-selftest' > "${WORKDIR}/contract.txt"
 docker compose --project-directory "$WORKDIR_HOST" exec -T db psql -U finflow -d finflow -v ON_ERROR_STOP=1 <<'SQL'
 CREATE TABLE django_content_type (id int, app_label text, model text);
-CREATE TABLE credits_creditapplication (id int, tenant_id int);
-CREATE TABLE documents_document (content_type_id int, object_id int, tenant_id int, file text, sha256 text, is_deleted boolean);
-CREATE TABLE contracts_generatedcontract (application_id int, tenant_id int, file text, signed_file text);
+CREATE TABLE credits_creditapplication (id int, tenant_id int, approval_snapshot jsonb);
+CREATE TABLE documents_document (id serial, content_type_id int, object_id int, tenant_id int, file text, sha256 text, is_deleted boolean);
+CREATE TABLE contracts_generatedcontract (id serial, application_id int, tenant_id int, file text, signed_file text);
+CREATE TABLE clients_client (id int, id_document_scan text);
+CREATE TABLE credits_financialdocument (id int, file text);
+CREATE TABLE guarantees_guarantee (id int, insurance_scan text);
+CREATE TABLE sureties_surety (id int, manager_id_document_scan text);
+CREATE TABLE collections_collectionaction (id int, attachment text);
+CREATE TABLE workflow_approvaltask (id int, decision_snapshot jsonb);
 INSERT INTO django_content_type VALUES (1,'credits','creditapplication');
-INSERT INTO credits_creditapplication VALUES (22,1);
-INSERT INTO documents_document VALUES (1,22,1,'selftest.txt',encode(sha256('ged-selftest'::bytea),'hex'),false);
-INSERT INTO contracts_generatedcontract VALUES (22,1,'contract.txt','~nas/selftest.txt');
+INSERT INTO credits_creditapplication VALUES (22,1,'{"analysis_documents":[{"file":"~nas/selftest.txt"}]}');
+INSERT INTO documents_document VALUES (DEFAULT,1,22,1,'selftest.txt',encode(sha256('ged-selftest'::bytea),'hex'),false);
+INSERT INTO contracts_generatedcontract VALUES (DEFAULT,22,1,'contract.txt','~nas/selftest.txt');
+INSERT INTO clients_client VALUES (1,'selftest.txt');
+INSERT INTO credits_financialdocument VALUES (1,'~nas/selftest.txt');
+INSERT INTO guarantees_guarantee VALUES (1,'contract.txt');
+INSERT INTO sureties_surety VALUES (1,'~nas/selftest.txt');
+INSERT INTO collections_collectionaction VALUES (1,'selftest.txt');
+INSERT INTO workflow_approvaltask VALUES (1,'{"contracts":[{"file":"contract.txt","signed_file":"~nas/selftest.txt"}]}');
 SQL
 docker run --rm --network "$NETWORK" -e MC_HOST_src="http://minioadmin:minioadmin@minio:9000" \
   -v "$(host_path "${WORKDIR}/contract.txt"):/data/contract.txt:ro" --entrypoint mcli "$MINIO_CLIENT_IMAGE" \
@@ -140,16 +153,27 @@ grep -q 'configuration NAS' "$TEST_ROOT/missing-nas.log" || die "Motif inattendu
 mv "$WORKDIR/.env.full" "$WORKDIR/.env"
 ok "Sauvegarde complète refusée pour une ancienne pièce NAS sans destination configurée"
 
+db_sql() { compose_in "$WORKDIR" exec -T db psql -U finflow -d finflow -v ON_ERROR_STOP=1 -c "$1"; }
+db_sql "UPDATE credits_financialdocument SET file='~nas/contract.txt'"
+if bash "${SCRIPT_DIR}/backup.sh" > "$TEST_ROOT/wrong-bucket.log" 2>&1; then
+  die "L'analyse financière référence une pièce absente du NAS."
+fi
+grep -q 'analyse financi' "$TEST_ROOT/wrong-bucket.log" || {
+  tail -n 8 "$TEST_ROOT/wrong-bucket.log" >&2
+  die "Motif inattendu pour le lien financier manquant."
+}
+db_sql "UPDATE credits_financialdocument SET file='~nas/selftest.txt'"
+ok "Pièce financière présente uniquement dans le mauvais bucket détectée"
+
 SNAP="$(bash "${SCRIPT_DIR}/backup.sh" | tail -n 1)"
 [[ -f "$SNAP" ]] || die "backup.sh n'a pas renvoyé une archive chiffrée"
 bash "${SCRIPT_DIR}/verify.sh" "$SNAP"
 
 bash "${SCRIPT_DIR}/restore.sh" --target drill --snapshot "$SNAP" --keep
-# restore.sh --keep laisse finflow-drill-db : on y lit le marqueur
-MARKER="$(docker exec -e PGPASSWORD=drill finflow-drill-db \
+MARKER="$(docker exec -e PGPASSWORD=drill "${FINFLOW_DRILL_PREFIX}-drill-db" \
   psql -U finflow -d finflow -tAc "SELECT label FROM restore_marker WHERE id=7")"
-docker rm -fv finflow-drill-db finflow-drill-minio >/dev/null 2>&1 || true
-docker network rm finflow-backup-drill >/dev/null 2>&1 || true
+docker rm -fv "${FINFLOW_DRILL_PREFIX}-drill-db" "${FINFLOW_DRILL_PREFIX}-drill-minio" >/dev/null
+docker network rm "${FINFLOW_DRILL_PREFIX}-backup-drill" >/dev/null
 
 [[ "${MARKER// /}" == "finflow-backup-selftest" ]] || die "Marqueur restauré incorrect : [${MARKER}]"
 ok "Selftest : dump → verify → restore drill, marqueur et GED OK"

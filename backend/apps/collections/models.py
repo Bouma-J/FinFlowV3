@@ -109,6 +109,11 @@ class CollectionCase(TenantScopedModel):
     stage_changed_at = models.DateTimeField(
         "dernier changement de stade", null=True, blank=True
     )
+    settlement_source = models.CharField(
+        "source de confirmation du solde du prêt", max_length=16, blank=True,
+        choices=[("CBS", "CBS"), ("LOCAL_STATEMENT", "Arrêté local rapproché")],
+    )
+    settled_on = models.DateField("date de confirmation du solde du prêt", null=True, blank=True, db_index=True)
     cbs_synced_at = models.DateTimeField(
         "dernière synchro CBS", null=True, blank=True
     )

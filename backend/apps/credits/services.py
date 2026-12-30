@@ -88,6 +88,19 @@ def _round_step(value, step=AMOUNT_STEP):
     return (Decimal(value) / step).quantize(Decimal(1), rounding=ROUND_HALF_UP) * step
 
 
+def amortizing_capital(payment, interest, balance, periods_left, round_amount):
+    if periods_left == 1:
+        return balance
+    capital = max(Decimal("0"), payment - interest)
+    if capital >= balance:
+        # L'arrondi de l'annuité peut solder le prêt avant son terme. Répartir
+        # le reliquat sur les derniers rangs au lieu de créer des échéances vides.
+        capital = round_amount(balance / periods_left)
+        if capital >= balance:
+            return Decimal("0")
+    return capital
+
+
 def _next_business_day(day):
     """Reporte une date tombant un samedi/dimanche au lundi suivant."""
     while day.weekday() >= 5:  # 5 = samedi, 6 = dimanche
@@ -182,22 +195,17 @@ def compute_amortization_schedule(
     period_rate = annual_rate / Decimal(100) / Decimal(per_year)
     daily_rate = annual_rate / Decimal(100) / Decimal(365)
     savings_flat = _round_step(principal * savings_rate / Decimal(100))
-    origin = start_date or date.today()
+    origin = start_date or timezone.localdate()
 
     if first_due_date:
         first = first_due_date
         if first <= origin:
             raise ValueError("La première échéance doit suivre la date de mise à disposition.")
     else:
-        first = _add_periods(origin, periodicity, 1)
+        first = _next_business_day(_add_periods(origin, periodicity, 1))
 
     # Longueur de la 1ʳᵉ période d'intérêts (convention CBS / dégressif).
     first_period_days = max((_add_periods(origin, periodicity, 1) - origin).days, 0)
-
-    def _due(n, nominal, last_n):
-        if n == 1 or n == last_n:
-            return nominal
-        return _next_business_day(nominal)
 
     def _row(n, due, principal_part, interest, balance):
         institution = principal_part + interest
@@ -209,7 +217,7 @@ def compute_amortization_schedule(
             "savings": savings_flat,
             "institution_due": institution,
             "total": institution + savings_flat,
-            "balance": balance if balance > 0 else Decimal("0"),
+            "balance": balance,
         }
 
     # ----- BULLET : une échéance au terme ----- #
@@ -253,19 +261,17 @@ def compute_amortization_schedule(
             RepaymentMechanism.CONSTANT,
         ):
             # Échéance constante : capital = annuité − intérêts (↑), intérêts ↓
-            if is_last:
-                principal_part = balance
-            else:
-                principal_part = payment - interest
-                if principal_part < 0:
-                    principal_part = Decimal("0")
+            principal_part = amortizing_capital(payment, interest, balance, count - n + 1, _round_step)
         else:  # filet de sécurité
             principal_part = balance if is_last else Decimal("0")
 
         balance = balance - principal_part
-        schedule.append(
-            _row(n, _due(n, nominal, count), principal_part, interest, balance)
-        )
+        due = nominal if n == 1 or is_last else _next_business_day(nominal)
+        # Si le report précédent dépasse le terme nominal, les deux rangs
+        # restent distincts et exigibles le même jour, dans l'ordre du prêt.
+        if schedule:
+            due = max(due, schedule[-1]["due_date"])
+        schedule.append(_row(n, due, principal_part, interest, balance))
         prev_nominal = nominal
     return schedule
 
@@ -527,6 +533,7 @@ def _assert_disbursement_prerequisites(application, *, check_review=True, fundin
     from apps.contracts.services import (
         missing_required_contracts,
         missing_surety_signed_contracts,
+        schedule_review_failures,
     )
     from apps.credits.instruction_policy import get_instruction_policy
     from apps.guarantees.formalization_services import (
@@ -562,6 +569,10 @@ def _assert_disbursement_prerequisites(application, *, check_review=True, fundin
             "La mise en place est impossible : contrats obligatoires non "
             "générés (" + ", ".join(missing) + ")."
         )
+
+    schedule_failures = schedule_review_failures(application, funding_on=funding_on)
+    if schedule_failures:
+        raise WorkflowError("Échéancier contractuel à revoir. " + " ".join(schedule_failures))
 
     policy = get_instruction_policy(application.tenant_id, application=application)
     if policy.require_surety_contracts:
@@ -796,10 +807,13 @@ def disburse_application(application, disburse_date=None, *, skip_cbs=False, use
 
 def book_confirmed_loan(application, prepared_schedule, disburse_date, cbs_result, mode, user):
     """Le dossier est verrouillé et la confirmation contrôlée par l'appelant."""
+    from .simulation import validate_setup_rows
     principal = prepared_schedule["principal"]
+    schedule = prepared_schedule["schedule"]
+    validate_setup_rows(principal, disburse_date, schedule)
     rate = prepared_schedule["rate"]
     savings_rate = prepared_schedule["savings_rate"]
-    first_due = prepared_schedule["first_due"]
+    first_due = schedule[0]["due_date"]
 
     loan_kwargs = {
         "tenant_id": application.tenant_id,
@@ -837,7 +851,6 @@ def book_confirmed_loan(application, prepared_schedule, disburse_date, cbs_resul
 
     loan = Loan.objects.create(**loan_kwargs)
 
-    schedule = prepared_schedule["schedule"]
     Installment.objects.bulk_create([
         Installment(
             loan=loan,
@@ -848,6 +861,7 @@ def book_confirmed_loan(application, prepared_schedule, disburse_date, cbs_resul
             interest_due=row["interest"],
             savings_due=row["savings"],
             total_due=row["total"],
+            status=Installment.Status.PAID if Decimal(row["total"]) == 0 else Installment.Status.PENDING,
         )
         for row in schedule
     ])

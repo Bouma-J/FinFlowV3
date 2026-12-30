@@ -101,6 +101,9 @@ def test_authorization_booking_recovery_and_reporting(tenant_a, client_a, produc
         assert [p["reference"] for p in rows[0]["loss_postings"]] == [data["reference"].upper(), "ENCAISSEMENT"]
         case.refresh_from_db()
         assert case.stage == "CLOSED" and case.days_overdue == 45
+        dashboard = services.agent_dashboard(user=None, tenant_id=tenant_a.pk, scope="team")
+        assert dashboard["closed_cases_this_month"] == dashboard["booked_losses_this_month"] == 1
+        assert dashboard["settled_this_month"] == dashboard["locally_settled_this_month"] == 0
 
 
 def test_local_write_off_reconciled_against_newer_capital(tenant_a, client_a, product_a):
@@ -164,3 +167,98 @@ def test_concurrent_restructure_is_single(tenant_a, client_a, product_a, with_ca
     with tenant_context(tenant_a.id):
         assert sorted(results) == [False, True]
         assert LoanRestructure.objects.filter(loan=loan, status="PENDING").count() == 1
+
+
+@pytest.mark.parametrize("operation", ["RESTRUCTURE", "LOSS"])
+def test_dation_opened_after_proposal_freezes_approval_and_posting(tenant_a, product_a, client_a, operation):
+    from apps.collections.financial_postings import reconcile_posting
+    from apps.collections.serializers import PostingInputSerializer
+    from apps.guarantees.process_services import cancel_dation_request, initiate_dation_request
+    from rest_framework.exceptions import PermissionDenied
+
+    with tenant_context(tenant_a.pk):
+        loan = _loan(tenant_a, product_a, client_a, ref="PAUSE")
+        case = CollectionCase.objects.create(tenant=tenant_a, loan=loan, overdue_amount=12000)
+        local_write_off_statement(loan)
+        maker, checker = loss_actors(loan)
+        if operation == "LOSS":
+            record = services.propose_write_off(case, user=maker, reason="Contentieux")
+            approve = services.approve_write_off
+            endpoint = "write-offs"
+        else:
+            record = services.propose_restructure(loan, user=maker, reason="Réaménagement", new_duration_months=6)
+            approve = services.approve_restructure
+            endpoint = "loan-restructures"
+        def start_dation():
+            return initiate_dation_request(client=client_a, application=loan.application, user=maker,
+                                          asset_value=Decimal("5000"), asset_description="Terrain")
+        first = start_dation()
+        with pytest.raises(PermissionDenied, match=first.reference):
+            approve(record, user=checker)
+        record.refresh_from_db()
+        assert record.status == "PENDING"
+        cancel_dation_request(first, user=maker)
+        record = approve(record, user=checker)
+        second = start_dation()
+        accountant, data = posting_fixture(loan)
+        form = PostingInputSerializer(data=data)
+        form.is_valid(raise_exception=True)
+        with pytest.raises(PermissionDenied, match=second.reference):
+            reconcile_posting(record, operation, user=accountant, data=form.validated_data)
+        url = f"/api/v1/{endpoint}/{record.pk}/confirm/"
+        api = _api(accountant, tenant_a)
+        blocked = api.post(url, data, format="json")
+        assert blocked.status_code == 403 and second.reference in str(blocked.data)
+        assert not record.postings.exists()
+        cancel_dation_request(second, user=maker)
+        confirmed = api.post(url, data, format="json")
+        assert confirmed.status_code == 200, confirmed.content
+        assert confirmed.data["status"] == ("BOOKED" if operation == "LOSS" else "CONFIRMED")
+
+
+def test_legacy_restructure_schedule_checked_at_approval_and_booking(tenant_a, product_a, client_a):
+    with tenant_context(tenant_a.pk):
+        loan = _loan(tenant_a, product_a, client_a, ref="HISTORICAL-PLAN")
+        local_write_off_statement(loan)
+        maker, checker = loss_actors(loan)
+        record = services.propose_restructure(loan, user=maker, reason="Réaménagement", new_duration_months=6)
+        rows = record.proposed_schedule["rows"]
+        for row in rows:
+            row.pop("institution_due")
+        principal = rows[-1]["principal"]
+        rows[-1]["principal"] = "-110.00"
+        record.save(update_fields=["proposed_schedule"])
+        with pytest.raises(ValueError, match="Échéancier de restructuration invalide"):
+            services.approve_restructure(record, user=checker)
+        rows[-1]["principal"] = principal
+        record.save(update_fields=["proposed_schedule"])
+        record = services.approve_restructure(record, user=checker)
+        original = services.schedule_evidence(loan)
+        record.proposed_schedule["rows"][-1]["due_date"] = rows[0]["due_date"]
+        record.save(update_fields=["proposed_schedule"])
+        accountant, data = posting_fixture(loan)
+        response = _api(accountant, tenant_a).post(f"/api/v1/loan-restructures/{record.pk}/confirm/", data, format="json")
+        assert response.status_code == 400 and "chronologie" in str(response.data)
+        record.refresh_from_db()
+        assert record.status == "APPROVED" and not record.postings.exists()
+        assert services.schedule_evidence(loan) == original
+
+
+def test_zero_interest_in_fine_restructure_only_last_installment_is_due(tenant_a, product_a, client_a):
+    from apps.collections.serializers import CollectionCaseSerializer
+    with tenant_context(tenant_a.pk):
+        loan = _loan(tenant_a, product_a, client_a, ref="IN-FINE")
+        case = CollectionCase.objects.create(tenant=tenant_a, loan=loan)
+        loan.application.repayment_mechanism = "IN_FINE"
+        loan.application.save(update_fields=["repayment_mechanism"])
+        local_write_off_statement(loan)
+        maker, checker = loss_actors(loan)
+        proposal = services.propose_restructure(loan, user=maker, reason="Réaménagement", new_duration_months=3, new_rate=0)
+        proposal = services.approve_restructure(proposal, user=checker)
+        accountant, data = posting_fixture(loan)
+        result = _api(accountant, tenant_a).post(f"/api/v1/loan-restructures/{proposal.pk}/confirm/", data, format="json")
+        assert result.status_code == 200, result.content
+        rows = list(loan.installments.order_by("number"))
+        assert [(row.total_due, row.status) for row in rows] == [(0, "PAID"), (0, "PAID"), (loan.principal, "PENDING")]
+        loan.installments.filter(total_due=0).update(status="PENDING")
+        assert CollectionCaseSerializer().get_next_due_date(case) == rows[-1].due_date

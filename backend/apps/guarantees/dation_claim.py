@@ -99,6 +99,6 @@ def dation_loan_claim(tenant_id, cbs_client_id, *, currency, application=None, c
     if total <= 0:
         raise CoreBankingError("Ce prêt ne présente pas de créance positive à recevoir en dation.")
     prior_booked = _prior_debt(loan, request, total, currency)
-    proof = {**origin, "prior_booked_debt": str(prior_booked), "loan_id": str(loan.pk), "client_id": str(client.pk), "currency": currency,
-             "as_of": today.isoformat(), "total": str(total)}
+    proof = {**origin, "prior_booked_debt": format(prior_booked, ".2f"), "loan_id": str(loan.pk), "client_id": str(client.pk), "currency": currency,
+             "as_of": today.isoformat(), "total": format(total, ".2f")}
     return {"total_outstanding": total, "currency": currency, "raw": {"loan_claim": proof}, "breakdown": []}

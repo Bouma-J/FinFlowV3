@@ -139,6 +139,8 @@ compose_in "$DIR" exec -T db \
 
 if [[ "${SKIP_MINIO:-0}" != "1" ]]; then
   load_nas_storage "$ENV_FILE"
+  compose_in "$DIR" exec -T db psql -XqAt -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" \
+    < "$SCRIPT_DIR/dossier-files.sql" > "$SNAP/references.jsonl"
   if [[ -z "$NAS_MC_HOST" ]]; then
     # Vérifier le dump figé : des fichiers historiques peuvent rester sur le
     # NAS après un retour au serveur, y compris dans les dossiers approuvés.
@@ -150,7 +152,7 @@ if [[ "${SKIP_MINIO:-0}" != "1" ]]; then
   NETWORK="$(compose_network "$DIR")"
   docker run --rm \
     --network "$NETWORK" \
-    -e MC_HOST_src="http://${MINIO_USER}:${MINIO_PASS}@minio:9000" \
+    -e MC_HOST_src="$(storage_mc_host http://minio:9000 "$MINIO_USER" "$MINIO_PASS")" \
     --user 0:0 \
     -v "$(host_path "${SNAP}/minio"):/backup" \
     --entrypoint mcli \
@@ -256,7 +258,9 @@ with open(path, "w", encoding="utf-8") as fh:
 print(path)
 PY
 if [[ -d "${SNAP}/minio" ]]; then
-  run_python "$(host_path "${SCRIPT_DIR}/objects.py")" record "$(host_path "$SNAP")"
+  run_python "$(host_path "${SCRIPT_DIR}/objects.py")" record "$(host_path "$SNAP")" \
+    --references "$(host_path "$SNAP/references.jsonl")"
+  rm -f "$SNAP/references.jsonl"
 fi
 
 chmod 600 "${SNAP}/manifest.json" "${SNAP}/postgres.dump" 2>/dev/null || true

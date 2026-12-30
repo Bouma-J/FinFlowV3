@@ -479,15 +479,14 @@ export default function App({ location }: { location: Location }) {
           }
         />
         <Route
-          path="/admin/consolidation"
+          path="/consolidation"
           element={
-            <AdminRoute>
-              <PermissionRoute anyOf={PERM_DASHBOARD}>
-                <GroupConsolidationPage />
-              </PermissionRoute>
-            </AdminRoute>
+            <PermissionRoute anyOf={PERM_DASHBOARD}>
+              <GroupConsolidationPage />
+            </PermissionRoute>
           }
         />
+        <Route path="/admin/consolidation" element={<Navigate to="/consolidation" replace />} />
         <Route
           path="/admin/agences"
           element={

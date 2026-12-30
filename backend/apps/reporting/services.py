@@ -282,7 +282,7 @@ def portfolio_kpis(loan_qs, installment_qs):
                               "remaining":booked-paid-released})
     installment_qs = installment_qs.filter(loan__status=Loan.Status.ACTIVE)
     remaining = installment_qs.filter(
-        status__in=OPEN_INSTALLMENT_STATUSES
+        status__in=OPEN_INSTALLMENT_STATUSES, total_due__gt=F("amount_paid"),
     ).values("loan__application__currency").order_by().annotate(
         total=Sum(
             ExpressionWrapper(
@@ -317,7 +317,7 @@ def portfolio_kpis(loan_qs, installment_qs):
         "disbursed_total": None if len(balances) > 1 else sum(row["disbursed"] for row in balances),
         "outstanding": None if len(balances) > 1 else sum(row["outstanding"] for row in balances),
         "overdue_installments": installment_qs.filter(
-            status=Installment.Status.OVERDUE
+            status=Installment.Status.OVERDUE, total_due__gt=F("amount_paid"),
         ).count(),
     }
 
@@ -395,15 +395,21 @@ def par_kpis(case_qs):
 
 
 def guarantee_kpis(guarantee_qs):
-    active = guarantee_qs.filter(status=Guarantee.Status.ACTIVE)
+    active = Q(status=Guarantee.Status.ACTIVE)
+    known_currency = ~Q(valuation_currency="")
+    rows = list(guarantee_qs.values(currency=F("valuation_currency")).order_by("currency").annotate(
+        count=Count("pk"), active_count=Count("pk", filter=active),
+        total_value=Sum("current_value", filter=known_currency),
+        active_value=Sum("current_value", filter=active & known_currency),
+    ))
+    active_rows = [row for row in rows if row["active_count"]]
+    # Les clients historiques peuvent encore consulter le total en devise unique.
     return {
-        "count": guarantee_qs.count(),
-        "active_count": active.count(),
-        "total_current_value": guarantee_qs.aggregate(
-            total=Sum("current_value")
-        )["total"]
-        or 0,
-        "active_value": active.aggregate(total=Sum("current_value"))["total"] or 0,
+        "count": sum(row["count"] for row in rows),
+        "active_count": sum(row["active_count"] for row in rows),
+        "total_current_value": rows[0]["total_value"] if len(rows) == 1 else (None if rows else 0),
+        "active_value": active_rows[0]["active_value"] if len(active_rows) == 1 else (None if active_rows else 0),
+        "by_currency": rows,
     }
 
 

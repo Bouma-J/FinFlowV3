@@ -59,6 +59,7 @@ def store_contract_version(
             raise ValidationError("La version du modèle applicable a changé. Reprenez la génération.")
         context = {**context, "template_revision": digest}
     current = _check_revision(versions, user, replaces, reason)
+    context = {**context, "rendered_variables": rendered.used_variables}
     contract = GeneratedContract(
         tenant_id=application.tenant_id, application=application, template=template,
         template_name=template.name, category=template.category,

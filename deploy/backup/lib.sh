@@ -129,6 +129,7 @@ resolve_passphrase() {
 load_nas_storage() {
   local file="$1" endpoint user secret
   NAS_MC_HOST=""
+  NAS_BUCKET=""
   endpoint="$(load_dotenv_value "$file" FINFLOW_NAS_S3_ENDPOINT_URL)"
   [[ -n "$endpoint" ]] || return 0
   user="$(load_dotenv_value "$file" FINFLOW_NAS_S3_ACCESS_KEY_ID)"
@@ -137,19 +138,22 @@ load_nas_storage() {
   NAS_BUCKET="${NAS_BUCKET:-finflow-documents-nas}"
   [[ -n "$user" && -n "$secret" && "$NAS_BUCKET" =~ ^[a-z0-9][a-z0-9.-]+[a-z0-9]$ ]] \
     || die "Paramètres du stockage NAS incomplets."
-  NAS_MC_HOST="$(FF_ENDPOINT="$endpoint" FF_USER="$user" FF_SECRET="$secret" run_python - <<'PY'
+  NAS_MC_HOST="$(storage_mc_host "$endpoint" "$user" "$secret")"
+}
+
+storage_mc_host() {
+  FF_ENDPOINT="$1" FF_USER="$2" FF_SECRET="$3" run_python - <<'PY'
 import os
 from urllib.parse import quote, urlsplit
 
 url = urlsplit(os.environ["FF_ENDPOINT"])
 if (url.scheme not in ("https", "http") or not url.hostname or url.username is not None
         or url.path not in ("", "/") or url.query or url.fragment):
-    raise SystemExit("Adresse du service NAS invalide.")
+    raise SystemExit("Adresse du service de stockage invalide.")
 user = quote(os.environ["FF_USER"], safe="")
 secret = quote(os.environ["FF_SECRET"], safe="")
 print(f"{url.scheme}://{user}:{secret}@{url.netloc}")
 PY
-)"
 }
 
 mktemp_host() {

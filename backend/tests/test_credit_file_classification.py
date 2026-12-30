@@ -34,7 +34,9 @@ def dossier(tenant_a, client_a, product_a, tmp_path, settings):
 
 
 def run_migration(dossier, *, apply=False):
-    call_command("migrate_credit_files", tenant=dossier.tenant.code, apply=apply, stdout=StringIO())
+    output = StringIO()
+    call_command("migrate_credit_files", tenant=dossier.tenant.code, apply=apply, stdout=output)
+    return output.getvalue()
 
 
 def read_bytes(key):
@@ -155,6 +157,47 @@ def test_migration_preserves_ged_history_and_readable_case_links(dossier, tenant
     run_migration(dossier, apply=True)
     piece.refresh_from_db()
     assert piece.file.name == expected_piece
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["visa-courant", "preuve-modifiee"])
+def test_migration_preserves_only_current_setup_then_disburses(dossier, stale):
+    from apps.credits.setup_authorization import review_is_current, authorization_failures
+    from apps.credits.models import Loan
+    from tests.setup_helpers import configure_local_cbs, prepare_setup
+
+    dossier.status = "APPROVED"
+    dossier.amount_approved = dossier.amount_requested
+    dossier.save(update_fields=["status", "amount_approved"])
+    connector = configure_local_cbs(dossier)
+    connector.mapping_rules["disbursement"]["execution_mode"] = "LOCAL"
+    connector.save(update_fields=["mapping_rules"])
+    key = default_storage.save(f"historique/{dossier.pk}/preuve.pdf", ContentFile(b"preuve signee"))
+    piece = CreditDocument.objects.create(tenant=dossier.tenant, application=dossier, file=key, label="Original")
+    executor = prepare_setup(dossier)
+    original_visa = dossier.setup_authorization.copy()
+    assert review_is_current(dossier) and not authorization_failures(dossier)
+    if stale:
+        CreditDocument.objects.filter(pk=piece.pk).update(label="Nouvelle affectation")
+    with tenant_context(None):
+        run_migration(dossier, apply=True)
+        replay = run_migration(dossier, apply=True)
+    assert (f"Contrôle final à renouveler : {dossier.reference}" in replay) == stale
+    dossier.refresh_from_db()
+    piece.refresh_from_db()
+    assert piece.file.name != key and read_bytes(piece.file.name) == b"preuve signee"
+    assert review_is_current(dossier) == (not stale)
+    assert bool(authorization_failures(dossier)) == stale
+    old_hash = original_visa.pop("evidence_fingerprint")
+    visa = dossier.setup_authorization.copy()
+    assert (visa.pop("evidence_fingerprint") == old_hash) == stale
+    assert original_visa == visa
+    api = APIClient()
+    api.force_authenticate(executor)
+    state = api.get(f"/api/v1/credit-applications/{dossier.pk}/setup-review/")
+    assert state.status_code == 200 and state.data["review_evidence_changed"] == stale
+    result = api.post(f"/api/v1/credit-applications/{dossier.pk}/disburse/", {}, format="json")
+    assert result.status_code == (400 if stale else 200), result.content
+    assert Loan.all_tenants.filter(application=dossier).exists() == (not stale)
 
 
 def test_migration_refuses_unreadable_source_and_keeps_reference(dossier):

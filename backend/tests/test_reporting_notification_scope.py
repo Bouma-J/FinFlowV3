@@ -156,3 +156,34 @@ def test_reporting_preserves_decision_during_bank_processing(tenant_a, client_a,
     assert {row["currency"]: row["approved"] for row in data["amounts_by_currency"]} == {"XOF": 20000, "EUR": 400}
     rows = build_group_breakdown({"tenant": tenant_a.pk}, dimension="country")
     assert {(row["currency"], row["amount_approved"]) for row in rows} == {("XOF", 20000), ("EUR", 400)}
+
+
+def test_guarantee_values_by_currency_live_and_snapshot(tenant_a, client_a):
+    from apps.guarantees.models import Guarantee
+    from apps.reporting.models import ReportingSnapshot
+
+    for code, amount, status in (("EUR", "100.25", "ACTIVE"), ("XOF", "100000", "ACTIVE"),
+                                 ("EUR", "75", "RELEASED"), ("", "500", "ACTIVE")):
+        Guarantee.all_tenants.create(tenant=tenant_a, client=client_a, guarantee_type="OTHER",
+                                     valuation_currency=code, current_value=amount, status=status)
+    refresh_all_snapshots()
+    reader = User.objects.create_user(username="gar-report", is_group_level=True)
+    api = api_for(reader, "reporting.view_dashboard", "guarantees.view_guarantee")
+    endpoint = "/api/v1/reporting/group-consolidation/"
+    for params in ({}, {"live": 1}):
+        response = api.get(endpoint, {**params, "tenant": str(tenant_a.pk)})
+        assert response.status_code == 200
+        data = response.json()["guarantees"]
+        assert data["count"] == 4 and data["active_count"] == 3
+        assert data["active_value"] is None and data["total_current_value"] is None
+        rows = {row["currency"]: row for row in data["by_currency"]}
+        assert Decimal(str(rows["EUR"]["active_value"])) == Decimal("100.25")
+        assert Decimal(str(rows["EUR"]["total_value"])) == Decimal("175.25")
+        assert Decimal(str(rows["XOF"]["active_value"])) == 100000
+        assert rows[""]["active_count"] == 1 and rows[""]["total_value"] is None
+    # Un ancien instantané présentant un total sans devise doit être recalculé.
+    snapshot = ReportingSnapshot.objects.get(tenant=tenant_a, kind="dashboard")
+    del snapshot.payload["guarantees"]["by_currency"]
+    snapshot.save(update_fields=["payload"])
+    response = api.get(endpoint, {"tenant": str(tenant_a.pk)}).json()
+    assert "_snapshot" not in response and len(response["guarantees"]["by_currency"]) == 3

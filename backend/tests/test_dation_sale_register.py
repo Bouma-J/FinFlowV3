@@ -134,7 +134,7 @@ def test_sale_costs_partial_allocation_and_evidenced_refund(register):
     assert declare(ctx, payload(ctx, "RETAIN", 21)).status_code == 400
     assert review(ctx, held.data, approve=False).status_code == 200
     balance = ctx.api.get(ctx.path).data["balances"][0]
-    assert (balance["applied"], balance["refunded"], balance["reserved"], balance["available"]) == ("30.00", "40.00", "0", "70.00")
+    assert (balance["applied"], balance["refunded"], balance["reserved"], balance["available"]) == ("30.00", "40.00", "0.00", "70.00")
     assert preservation_reason(Document.objects.get(pk=sale["basis"]))
     assert preservation_reason(Document.objects.get(pk=refund["evidence"]))
     assert ctx.api.delete(f"/api/v1/documents/{refund['evidence']}/").status_code == 400

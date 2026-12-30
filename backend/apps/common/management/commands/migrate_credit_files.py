@@ -9,14 +9,18 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import models, transaction
 from django.db.models import Q
 
+from apps.audit.events import log_workflow_event
 from apps.collections.models import CollectionAction
 from apps.common.attachment_storage import AttachmentStorage, file_reference, save_to_destination, split_reference
+from apps.common.tenancy import tenant_context
 from apps.contracts.models import GeneratedContract
+from apps.credits.governance import digest_evidence, setup_evidence
 from apps.credits.models import (
     CreditApplication, CreditDocument, ExternalBankAccount, FieldVisit, FieldVisitPhoto,
     FinancialDocument, StockPhoto,
 )
 from apps.credits.storage_paths import credit_storage_root, preview_credit_storage_paths
+from apps.credits.setup_authorization import ELIGIBLE_STATUSES, review_evidence_changed
 from apps.documents.credit_storage import CREDIT_DOCUMENT_TARGETS
 from apps.documents.ged_bridge import credit_document_origin_key
 from apps.documents.models import Document
@@ -172,6 +176,41 @@ def verify_copy(field, old, target, source_digest, apply):
     return fingerprint(storage, target)
 
 
+def preserve_setup_evidence(application, changes):
+    review = application.setup_review or {}
+    if review.get("status") != "VALIDATED" or not review.get("evidence_fingerprint"):
+        return
+    sections = {CreditDocument: "credit_documents", FinancialDocument: "analysis_documents",
+                GeneratedContract: "contracts"}
+    old_paths = {(sections[type(row)], str(row.pk), field.name, target): old
+                 for row, field, old, target in changes if type(row) in sections}
+    if not old_paths:
+        return
+    with tenant_context(application.tenant_id):
+        evidence = setup_evidence(application)
+    current_digest = digest_evidence(evidence)
+    # Reconstituer la preuve antérieure sur la même lecture : seuls les liens
+    # dont la copie a été vérifiée octet pour octet peuvent être neutralisés.
+    for section in sections.values():
+        for entry in evidence[section]:
+            for field in ("file", "signed_file"):
+                old = old_paths.get((section, entry["id"], field, entry.get(field)))
+                if old is not None:
+                    entry[field] = old
+    old_digest = digest_evidence(evidence)
+    if old_digest == current_digest or review["evidence_fingerprint"] != old_digest:
+        return
+    updates = {"setup_review": {**review, "evidence_fingerprint": current_digest}}
+    visa = application.setup_authorization or {}
+    if (visa.get("status") == "AUTHORIZED" and visa.get("reviewed_at") == review.get("reviewed_at")
+            and visa.get("evidence_fingerprint") == old_digest):
+        updates["setup_authorization"] = {**visa, "evidence_fingerprint": current_digest}
+    CreditApplication.all_tenants.filter(pk=application.pk).update(**updates)
+    application.setup_review = updates["setup_review"]
+    log_workflow_event(application, "RECLASSEMENT_PIECES",
+                       f"Reclassement vérifié à contenu identique. Empreinte {old_digest} → {current_digest}.")
+
+
 @transaction.atomic
 def migrate_application(app_id, apply, report):
     application = locked(CreditApplication.all_tenants.select_related("tenant"), apply).get(pk=app_id)
@@ -213,7 +252,10 @@ def migrate_application(app_id, apply, report):
             updated = manager.filter(pk=row.pk, **{field.name: old}).update(**{field.name: target})
             if updated != 1:
                 raise CommandError(f"Modification concurrente sur {row._meta.label} {row.pk}.")
-    return checked, len(changes)
+        preserve_setup_evidence(application, changes)
+    with tenant_context(application.tenant_id):
+        pending_review = application.status in ELIGIBLE_STATUSES and review_evidence_changed(application)
+    return checked, len(changes), application.reference if pending_review else None
 
 
 class Command(BaseCommand):
@@ -241,7 +283,7 @@ class Command(BaseCommand):
         for app_id in queryset.order_by("pk").values_list("pk", flat=True).iterator():
             try:
                 with nullcontext() if apply else preview_credit_storage_paths():
-                    checked, moves = migrate_application(app_id, apply, report)
+                    checked, moves, pending_review = migrate_application(app_id, apply, report)
             except Exception as exc:
                 # Le stockage peut être local ou distant (erreurs spécifiques au fournisseur).
                 self.stderr.write(f"Dossier {app_id} : {exc}")
@@ -249,6 +291,9 @@ class Command(BaseCommand):
                 continue
             total += checked
             changed += moves
+            if pending_review is not None:
+                self.stdout.write(f"Contrôle final à renouveler : {pending_review} ({app_id}). "
+                                  "Les preuves diffèrent de celles du dernier contrôle validé.")
         mode = "Application" if apply else "Simulation"
         self.stdout.write(f"{mode} : {total} lien(s) vérifié(s) dans les dossiers traités, "
                           f"{changed} lien(s) {'reclassé(s)' if apply else 'à reclasser'}.")

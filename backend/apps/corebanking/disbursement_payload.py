@@ -1,5 +1,8 @@
 """Payload Perfect construit exclusivement à partir du résolveur commun."""
+from datetime import date
 from decimal import Decimal
+
+from django.utils import timezone
 
 from apps.catalog.cbs_mapping import assert_application_cbs_mapping, lock_application_cbs_mapping
 from apps.catalog.cbs_resolve import resolve_currency_cbs, resolve_periodicity_cbs
@@ -49,18 +52,22 @@ def build_payload(application, *, connector=None):
             raise CoreBankingError(f"Correspondance CBS requise : {key}.")
     amount = reference_amount(application) or application.amount_requested
     configuration = application_configuration(application)
-    quote = quote_pricing(application, configuration=configuration)
+    authorized_start = ((application.setup_authorization or {}).get("schedule") or {}).get("start")
+    start = date.fromisoformat(authorized_start) if authorized_start else timezone.localdate()
+    quote = quote_pricing(application, configuration=configuration, as_of=start)
     if quote["failures"]:
         raise CoreBankingError("Tarification incompatible : " + " ".join(quote["failures"]))
     rate = quote["rates"]["interest_rate"]
-    configured = configuration["simulation"]["conventions"]["engine"] == "CONFIGURED"
     if amount is None or rate is None:
         raise CoreBankingError("Montant et taux approuvés requis pour la mise en place CBS.")
+    configured = configuration["simulation"]["conventions"]["engine"] == "CONFIGURED"
     return {
         "externalId": external_id(application, connector=resolved["connector_id"], requires_real=resolved["requires_real"]),
         "callbackUrl": build_callback_url(application),
         **{k: v for k, v in values.items() if k not in {"codeAdherent", "numManuel", "numPieceIdentite"} or v},
         "taux": float(Decimal(rate)),
+        # Pour BULLET, le connecteur confirme expressément que Perfect attend
+        # la durée en périodes jusqu'à l'unique paiement.
         "nombreEcheance": period_count(application.duration_months or 1, application.periodicity or "MONTHLY",
                                        tenant_id=None if configured else application.tenant_id),
         "montantDemande": float(Decimal(amount)),

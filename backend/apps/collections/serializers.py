@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.db.models import F
 from rest_framework import serializers
 
 from apps.common.storage_urls import file_download_url, presign_file_fields
@@ -464,7 +465,7 @@ class CollectionCaseListSerializer(serializers.ModelSerializer):
         if obj.loan.status != "ACTIVE":
             return None
         inst = (
-            obj.loan.installments.exclude(status=Installment.Status.PAID)
+            obj.loan.installments.filter(total_due__gt=F("amount_paid")).exclude(status=Installment.Status.PAID)
             .order_by("due_date")
             .first()
         )

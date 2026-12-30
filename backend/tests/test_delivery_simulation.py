@@ -54,7 +54,7 @@ def test_dossier_schedule_returns_saved_rows_or_financial_projection(tenant_a, c
     with tenant_context(tenant_a.pk):
         app = CreditApplication.objects.create(tenant=tenant_a, client=client_a, product=product_a,
             amount_requested=100000, amount_approved=90000, duration_months=2, interest_rate=12,
-            status="APPROVED", first_due_date=date(2027, 2, 1))
+            status=CreditApplication.Status.IN_APPROVAL, first_due_date=date(2027, 2, 1))
         config = resolve_context(tenant_a.pk, context_for(app))
         config["captured_at"] = "2027-01-01T00:00:00+00:00"
         config["simulation"] = {"conventions": rules(day_count="ACT360")}

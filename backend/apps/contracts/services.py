@@ -116,6 +116,78 @@ def missing_surety_signed_contracts(application) -> list[str]:
     return missing
 
 
+def schedule_review_failures(application, *, funding_on=None, signed_only=False):
+    """Compare les actes en vigueur aux conditions à autoriser ou au prêt comptabilisé."""
+    from decimal import Decimal
+    from django.core.exceptions import ValidationError
+    from django.utils import timezone
+    from apps.credits.simulation import (
+        dossier_schedule, prepare_setup_schedule, reserved_setup_schedule, setup_terms, validate_setup_rows,
+    )
+    from .context import fmt_amount_words, fmt_date, fmt_money, fmt_rate, schedule_variables
+    from .models import ContractCategory, GeneratedContract
+
+    contracts = application.generated_contracts.exclude(status=GeneratedContract.Status.CANCELLED)
+    if signed_only:
+        contracts = contracts.filter(status=GeneratedContract.Status.SIGNED)
+    relevant = []
+    schedule_keys = set(schedule_variables([])) | {"date_mise_a_disposition"}
+    financial_keys = schedule_keys | {
+        "montant_accorde", "montant_accorde_lettres", "taux", "taux_epargne", "devise",
+    }
+    for contract in contracts.select_related("template").only(
+        "category", "template_name", "context_snapshot", "status", "template__category",
+    ):
+        snapshot = contract.context_snapshot or {}
+        legacy_review = signed_only and "rendered_variables" not in snapshot and "echeancier" in snapshot
+        loan_contract = (contract.category or getattr(contract.template, "category", "")) == ContractCategory.LOAN
+        keys = financial_keys.intersection(snapshot.get("rendered_variables", []))
+        if loan_contract or legacy_review:
+            keys |= financial_keys - {"date_mise_a_disposition"}
+        if keys:
+            relevant.append((contract, snapshot, keys))
+    if not relevant:
+        return []
+    loan = getattr(application, "loan", None)
+    day = loan.disbursed_at if loan else funding_on or timezone.localdate()
+    if loan:
+        rows = dossier_schedule(application)["rows"]
+        try:
+            validate_setup_rows(loan.principal, day, rows)
+        except ValueError as exc:
+            return [f"Acte signé et prêt à rapprocher : {exc}"]
+        terms = None
+        principal, rate, savings_rate = loan.principal, loan.interest_rate, loan.mandatory_savings_rate
+    else:
+        try:
+            if application.status in {"CBS_PENDING", "CBS_REVIEW", "CBS_DECLINED"}:
+                day, plan = reserved_setup_schedule(application)
+            else:
+                plan = prepare_setup_schedule(application, day)
+        except (ValueError, ArithmeticError, ValidationError) as exc:
+            return [f"L’échéancier contractuel doit être vérifié : {exc}"]
+        rows = plan["schedule"]
+        terms = setup_terms(plan, day)
+        principal, rate, savings_rate = plan["principal"], plan["rate"], Decimal(plan["savings_rate"])
+    currency = application.currency or "XOF"
+    expected = {
+        **schedule_variables(rows), "date_mise_a_disposition": fmt_date(day),
+        "montant_accorde": fmt_money(principal), "taux": fmt_rate(rate),
+        "taux_epargne": fmt_rate(savings_rate) if savings_rate else "", "devise": currency,
+        "montant_accorde_lettres": fmt_amount_words(principal, "francs CFA" if currency == "XOF" else currency),
+    }
+    failures = []
+    for contract, snapshot, keys in relevant:
+        matches = rows and all(snapshot.get(key) == expected[key] for key in keys)
+        if terms and snapshot.get("setup_schedule") and keys & schedule_keys:
+            matches = matches and snapshot["setup_schedule"] == terms
+        if not matches:
+            label = contract.template_name or str(contract.pk)
+            failures.append(f"{label} : vérifier l’acte et rectifier sa version avant mise en place."
+                            if not loan else f"{label} : rapprocher l’acte signé et les échéances enregistrées.")
+    return failures
+
+
 def refresh_contract_status(application, user=None):
     """Passe le dossier en CONTRACT_GENERATED si tous les contrats requis sont là.
 

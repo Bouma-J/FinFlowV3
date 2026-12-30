@@ -23,10 +23,6 @@ _DENY_FINANCIAL = (
 )
 
 
-def _application_id(case: CollectionCase):
-    return getattr(getattr(case, "loan", None), "application_id", None)
-
-
 def _dations_for_application(application):
     if application is None:
         return []
@@ -37,24 +33,10 @@ def _dations_for_application(application):
     if not app_id:
         return []
     return list(
-        DationRequest.objects.filter(application_id=app_id).order_by(
+        DationRequest.all_tenants.filter(tenant_id=application.tenant_id, application_id=app_id).order_by(
             "-created_at"
         )
     )
-
-
-def _dations_for_case(case: CollectionCase):
-    app = getattr(getattr(case, "loan", None), "application", None)
-    if app is None:
-        app_id = _application_id(case)
-        if not app_id:
-            return []
-        return list(
-            DationRequest.objects.filter(application_id=app_id).order_by(
-                "-created_at"
-            )
-        )
-    return _dations_for_application(app)
 
 
 def serialize_dation_brief(dation) -> dict | None:
@@ -69,13 +51,6 @@ def serialize_dation_brief(dation) -> dict | None:
         "residual_balance": str(residual) if residual is not None else None,
         "covers_claim": dation.covers_claim(),
     }
-
-
-def open_dation_for_case(case: CollectionCase):
-    for dation in _dations_for_case(case):
-        if dation.status in _OPEN_DATION_STATUSES:
-            return dation
-    return None
 
 
 def _awaits_loan_reconciliation(dation):
@@ -101,73 +76,18 @@ def _awaits_loan_reconciliation(dation):
     return totals["extinguished"] >= balance
 
 
-def covering_completed_dation(case: CollectionCase):
-    completed = [
-        d
-        for d in _dations_for_case(case)
-        if d.status == DationRequest.Status.COMPLETED
-    ]
-    completed.sort(
-        key=lambda d: d.completed_at or d.created_at,
-        reverse=True,
-    )
-    for dation in completed:
-        if _awaits_loan_reconciliation(dation):
-            return dation
-    return None
-
-
 def financial_ops_block(case: CollectionCase) -> tuple[bool, str, object]:
-    """(gelé, motif, dation bloquante)."""
-    if case.loan.status == "CBS_REVIEW":
-        return True, "Décaissement en attente de rapprochement bancaire.", None
-    if case.stage == CollectionCase.Stage.CLOSED:
-        return False, "", None
-    open_dation = open_dation_for_case(case)
-    if open_dation is not None:
-        ref = open_dation.reference or "en cours"
-        return (
-            True,
-            (
-                f"Dation {ref} ({open_dation.get_status_display()}) : "
-                "restructuration et passage en perte suspendus "
-                "jusqu'à clôture, rejet ou annulation."
-            ),
-            open_dation,
-        )
-    covering = covering_completed_dation(case)
-    if covering is not None:
-        ref = covering.reference or "clôturée"
-        return (
-            True,
-            (
-                f"Dation {ref} décidée. Rapprochez les transferts et l’extinction comptabilisée "
-                "ou confirmez la clôture du prêt soldé."
-            ),
-            covering,
-        )
-    return False, "", None
+    return financial_ops_block_for_loan(case.loan)
 
 
 def financial_ops_block_for_loan(loan) -> tuple[bool, str, object]:
-    """Gel dation même hors dossier de recouvrement (fiche prêt)."""
+    """Le gel porte sur le prêt, même après régularisation du recouvrement."""
     if loan.status == "CBS_REVIEW":
         return True, "Décaissement en attente de rapprochement bancaire.", None
-    case = getattr(loan, "collection_case", None)
-    if case is not None:
-        return financial_ops_block(case)
-    app = getattr(loan, "application", None)
-    open_dation = None
-    covering = None
-    for dation in _dations_for_application(app):
-        if open_dation is None and dation.status in _OPEN_DATION_STATUSES:
-            open_dation = dation
-        if (
-            covering is None
-            and dation.status == DationRequest.Status.COMPLETED
-            and _awaits_loan_reconciliation(dation)
-        ):
-            covering = dation
+    if loan.status == "CLOSED":
+        return False, "", None
+    dations = _dations_for_application(loan.application)
+    open_dation = next((d for d in dations if d.status in _OPEN_DATION_STATUSES), None)
     if open_dation is not None:
         ref = open_dation.reference or "en cours"
         return (
@@ -179,6 +99,12 @@ def financial_ops_block_for_loan(loan) -> tuple[bool, str, object]:
             ),
             open_dation,
         )
+    completed = sorted(
+        (d for d in dations if d.status == DationRequest.Status.COMPLETED),
+        key=lambda d: d.completed_at or d.created_at,
+        reverse=True,
+    )
+    covering = next((d for d in completed if _awaits_loan_reconciliation(d)), None)
     if covering is not None:
         ref = covering.reference or "clôturée"
         return (
@@ -203,10 +129,11 @@ def require_financial_ops(user, case: CollectionCase) -> None:
 
 def require_loan_financial_ops(loan, *, user=None, operate_case: bool = False) -> None:
     """Gel dation. `operate_case` impose aussi le droit d'opérer le recouvrement."""
-    case = getattr(loan, "collection_case", None)
-    if operate_case and case is not None:
-        require_financial_ops(user, case)
-        return
+    if operate_case:
+        case = getattr(loan, "collection_case", None)
+        if case is not None:
+            require_financial_ops(user, case)
+            return
     blocked, reason, _ = financial_ops_block_for_loan(loan)
     if blocked:
         raise PermissionDenied(reason or _DENY_FINANCIAL)
