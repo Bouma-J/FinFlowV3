@@ -1,8 +1,17 @@
-# FinFlow — recette des corrections de cohérence
+# FinFlow — recette PostgreSQL des corrections de cohérence
 
-29 et 30 décembre 2026 · PostgreSQL 16.14 · Données de recette isolées · Version locale issue de `2ea5f2f`
+30 et 31 décembre 2026 · GitHub Actions · PostgreSQL 16 · Branche `main` · Commit testé `0bd0513`
 
-**Les 1 360 scénarios distincts ont réussi.** Ce décompte comprend 1 339 scénarios applicatifs et 21 parcours dans le navigateur. Les exercices de restauration sont documentés séparément. [Résultats détaillés par scénario](Resultats-coherence-credit-et-restauration-2026-12-29.csv)
+**GitHub Actions confirme 1 360 scénarios distincts réussis, sans échec, erreur ni scénario ignoré.** Le job de recette s’est exécuté en une tentative, du 30 décembre 2026 à 23 h 35 min 10 s au 31 décembre à 00 h 00 min 51 s UTC, soit 25 min 41 s. [Exécution GitHub Actions](https://github.com/Bouma-J/FinFlowV3/actions/runs/52856279924) · [Commit testé](https://github.com/Bouma-J/FinFlowV3/commit/0bd0513a3da68bfdfdcdc6a34a6a3441325f5bc4)
+
+| Suite | Scénarios réussis | Échecs | Erreurs | Ignorés |
+|---|---:|---:|---:|---:|
+| Application sur PostgreSQL avec stockage local | 1 338 | 0 | 0 | 0 |
+| Dépôt et relecture sur deux MinIO avec PostgreSQL | 1 | 0 | 0 | 0 |
+| Parcours navigateur sur PostgreSQL | 21 | 0 | 0 | 0 |
+| **Total** | **1 360** | **0** | **0** | **0** |
+
+Chaque ligne du CSV reprend l’identifiant, le résultat et la durée du scénario dans les rapports JUnit de cette exécution. Les exercices de restauration décrits plus bas ont été réalisés sur l’instance locale de recette. [Résultats détaillés par scénario](Resultats-coherence-credit-et-restauration-2026-12-29.csv) · [Archive des trois rapports JUnit](https://github.com/Bouma-J/FinFlowV3/actions/runs/52856279924/artifacts/18288868780)
 
 ## Crédit et après-vente
 
@@ -39,7 +48,7 @@ Le premier inventaire signale notamment les lignes de prêt négatives, les tota
 
 Les tests CBS ont utilisé des réponses bancaires de recette. Le rapprochement avec le CBS de la filiale et le décompte d’éventuels dossiers réels à reprendre nécessitent l’environnement de préproduction.
 
-## Exécutions PostgreSQL
+## Recette locale des 29 et 30 décembre 2026
 
 La suite applicative sur PostgreSQL 16.14 a terminé en **12 min 43 s**, avec **1 338 tests réussis et une exclusion conditionnelle**. Le scénario exclu exige deux magasins MinIO. Il a été exécuté avec ces deux magasins et a réussi, de même que les deux variantes du reclassement d’un dossier déjà visé. Le total applicatif est donc de **1 339 scénarios distincts vérifiés**. Un passage ciblé supplémentaire de 49 tests sur les contrats et le décaissement CBS est également au vert.
 
